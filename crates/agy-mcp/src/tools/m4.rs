@@ -1,7 +1,11 @@
 //! MCP tool parameter definitions, validators, and upload approval-retry cache for M4 tools.
 
 use crate::error::invalid_params_error;
-use crate::tools::{DownloadStateParam, RefTargetParam, parse_ref_target};
+use crate::tools::{
+    DownloadStateParam, RefTargetParam, define_wire_enum, map_invalid_field, parse_optional_field,
+    parse_ref_target, validate_max_bytes, validate_optional_range, validate_range,
+    validate_slice_len,
+};
 use agy_protocol::{
     ApprovalContinuation, ApprovalId, ConsoleInput, ConsoleLevel, DownloadsInput, EvalInput,
     HostGeneration, MAX_NATIVE_TO_EXT_BYTES, MAX_UPLOAD_FILES_PER_REQUEST, NetworkInput,
@@ -78,37 +82,22 @@ pub fn parse_approval_continuation(
     let Some(raw) = param else {
         return Ok(None);
     };
-    let approval_id = ApprovalId::new(&raw.approval_id)
-        .map_err(|err| invalid_params_error(format!("invalid approvalId: {err}")))?;
-    let operation_id = OperationId::new(&raw.operation_id)
-        .map_err(|err| invalid_params_error(format!("invalid operationId: {err}")))?;
+    let approval_id = map_invalid_field("approvalId", ApprovalId::new(&raw.approval_id))?;
+    let operation_id = map_invalid_field("operationId", OperationId::new(&raw.operation_id))?;
     Ok(Some(ApprovalContinuation {
         approval_id,
         operation_id,
     }))
 }
 
-/// Console severity filter for `browser_console`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum ConsoleLevelParam {
-    Debug,
-    Log,
-    Info,
-    Warn,
-    Error,
-}
-
-impl From<ConsoleLevelParam> for ConsoleLevel {
-    fn from(value: ConsoleLevelParam) -> Self {
-        match value {
-            ConsoleLevelParam::Debug => Self::Debug,
-            ConsoleLevelParam::Log => Self::Log,
-            ConsoleLevelParam::Info => Self::Info,
-            ConsoleLevelParam::Warn => Self::Warn,
-            ConsoleLevelParam::Error => Self::Error,
-        }
+define_wire_enum! {
+    /// Console severity filter for `browser_console`.
+    pub enum ConsoleLevelParam => ConsoleLevel {
+        Debug,
+        Log,
+        Info,
+        Warn,
+        Error,
     }
 }
 
@@ -298,18 +287,12 @@ fn parse_bounded_limit(
     max_value: u32,
 ) -> Result<u32, ProtocolError> {
     let limit = raw.unwrap_or(default_value);
-    if limit == 0 || limit > max_value {
-        return Err(invalid_params_error(format!(
-            "{field_name} must be in 1..={max_value}, got {limit}"
-        )));
-    }
+    validate_range(field_name, limit, 1, max_value)?;
     Ok(limit)
 }
 
 fn parse_since_seq(raw: Option<&str>) -> Result<Option<SequenceNumber>, ProtocolError> {
-    raw.map(SequenceNumber::new)
-        .transpose()
-        .map_err(|err| invalid_params_error(format!("invalid sinceSeq: {err}")))
+    parse_optional_field("sinceSeq", raw, SequenceNumber::new)
 }
 
 fn validate_non_empty_bounded(field_name: &str, value: &str) -> Result<(), ProtocolError> {
@@ -318,13 +301,7 @@ fn validate_non_empty_bounded(field_name: &str, value: &str) -> Result<(), Proto
             "{field_name} must be a non-empty string"
         )));
     }
-    if value.len() > MAX_NATIVE_TO_EXT_BYTES {
-        return Err(invalid_params_error(format!(
-            "{field_name} exceeds maximum length of {MAX_NATIVE_TO_EXT_BYTES} bytes (got {})",
-            value.len()
-        )));
-    }
-    Ok(())
+    validate_max_bytes(field_name, value, MAX_NATIVE_TO_EXT_BYTES)
 }
 
 /// Build the validated `ConsoleInput` wire payload.
@@ -354,28 +331,11 @@ pub fn build_network_input(params: &BrowserNetworkParams) -> Result<NetworkInput
         MAX_NETWORK_LIMIT,
     )?;
     let since_seq = parse_since_seq(params.since_seq.as_deref())?;
-    if let Some(ref pattern) = params.url_pattern
-        && pattern.len() > MAX_NATIVE_TO_EXT_BYTES
-    {
-        return Err(invalid_params_error(format!(
-            "urlPattern exceeds maximum length of {MAX_NATIVE_TO_EXT_BYTES} bytes (got {})",
-            pattern.len()
-        )));
+    if let Some(ref pattern) = params.url_pattern {
+        validate_max_bytes("urlPattern", pattern, MAX_NATIVE_TO_EXT_BYTES)?;
     }
-    if let Some(min_status) = params.status_min
-        && !(100..=599).contains(&min_status)
-    {
-        return Err(invalid_params_error(format!(
-            "statusMin must be in 100..=599, got {min_status}"
-        )));
-    }
-    if let Some(max_status) = params.status_max
-        && !(100..=599).contains(&max_status)
-    {
-        return Err(invalid_params_error(format!(
-            "statusMax must be in 100..=599, got {max_status}"
-        )));
-    }
+    validate_optional_range("statusMin", params.status_min, 100, 599)?;
+    validate_optional_range("statusMax", params.status_max, 100, 599)?;
     if let (Some(min_status), Some(max_status)) = (params.status_min, params.status_max)
         && min_status > max_status
     {
@@ -405,11 +365,7 @@ pub fn build_downloads_input(
         DEFAULT_DOWNLOADS_LIMIT,
         MAX_DOWNLOADS_LIMIT,
     )?;
-    let since_ms = params
-        .since_ms
-        .map(SafeU64::new)
-        .transpose()
-        .map_err(|err| invalid_params_error(format!("invalid sinceMs: {err}")))?;
+    let since_ms = parse_optional_field("sinceMs", params.since_ms, SafeU64::new)?;
     Ok(DownloadsInput {
         tab_id: params.tab_id,
         limit: Some(limit),
@@ -437,8 +393,7 @@ pub fn build_request_human_input(
     validate_non_empty_bounded("reason", &params.reason)?;
     validate_non_empty_bounded("prompt", &params.prompt)?;
     let clamped_timeout_ms = clamp_request_human_timeout_ms(params.timeout_ms);
-    let safe_timeout = SafeU64::new(clamped_timeout_ms)
-        .map_err(|err| invalid_params_error(format!("invalid timeoutMs: {err}")))?;
+    let safe_timeout = map_invalid_field("timeoutMs", SafeU64::new(clamped_timeout_ms))?;
     let ipc_deadline_ms = resolve_request_human_ipc_deadline_ms(clamped_timeout_ms);
     let input = RequestHumanInput {
         tab_id: params.tab_id,
@@ -452,12 +407,7 @@ pub fn build_request_human_input(
 
 /// Validate `browser_upload_files.paths` (`1..=64` non-empty, NUL-free strings).
 pub fn validate_upload_paths(paths: &[String]) -> Result<(), ProtocolError> {
-    if paths.is_empty() || paths.len() > MAX_UPLOAD_FILES_PER_REQUEST {
-        return Err(invalid_params_error(format!(
-            "paths must contain between 1 and {MAX_UPLOAD_FILES_PER_REQUEST} entries, got {}",
-            paths.len()
-        )));
-    }
+    validate_slice_len("paths", paths.len(), 1, MAX_UPLOAD_FILES_PER_REQUEST)?;
     for (idx, path) in paths.iter().enumerate() {
         if path.trim().is_empty() {
             return Err(invalid_params_error(format!(
@@ -478,12 +428,12 @@ pub fn build_upload_files_input(
     params: &BrowserUploadFilesParams,
     staging_ids: Vec<StagingId>,
 ) -> Result<UploadFilesInput, ProtocolError> {
-    if staging_ids.is_empty() || staging_ids.len() > MAX_UPLOAD_FILES_PER_REQUEST {
-        return Err(invalid_params_error(format!(
-            "stagingIds must contain between 1 and {MAX_UPLOAD_FILES_PER_REQUEST} entries, got {}",
-            staging_ids.len()
-        )));
-    }
+    validate_slice_len(
+        "stagingIds",
+        staging_ids.len(),
+        1,
+        MAX_UPLOAD_FILES_PER_REQUEST,
+    )?;
     let target = parse_ref_target(&params.target)?;
     Ok(UploadFilesInput {
         tab_id: params.tab_id,

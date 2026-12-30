@@ -87,6 +87,18 @@ impl Default for CorrelationTable {
     }
 }
 
+struct NewPendingRequest {
+    connection_id: ConnectionId,
+    client_session_id: String,
+    original_id: String,
+    command_name: CommandName,
+    mutating: bool,
+    is_upload_dispatch: bool,
+    session: Option<SessionHandle>,
+    received_at: Instant,
+    deadline_ms: u64,
+}
+
 impl CorrelationTable {
     /// Create an empty correlation table with a fresh random 8-hex host prefix.
     #[must_use]
@@ -131,6 +143,74 @@ impl CorrelationTable {
         self.by_client_id.contains_key(key) || self.local_stage_requests.contains_key(key)
     }
 
+    fn ensure_request_id_available(
+        &self,
+        key: &(ConnectionId, String),
+    ) -> Result<(), ProtocolError> {
+        if self.is_client_request_id_in_use(key) {
+            let duplicate_id = &key.1;
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidParams,
+                format!("duplicate in-flight request id {duplicate_id:?} for connection"),
+                false,
+                Outcome::NotStarted,
+            ));
+        }
+        Ok(())
+    }
+
+    fn insert_pending_request(
+        &mut self,
+        req: NewPendingRequest,
+    ) -> Result<RegisteredRequest, ProtocolError> {
+        let key = (req.connection_id.clone(), req.original_id.clone());
+        self.ensure_request_id_available(&key)?;
+        self.next_fwd_seq = self.next_fwd_seq.wrapping_add(1);
+        let forwarding_id = format!("fwd-{}-{}", self.host_prefix, self.next_fwd_seq);
+        let sent_flag = Arc::new(AtomicBool::new(false));
+        let deadline = req
+            .received_at
+            .checked_add(Duration::from_millis(req.deadline_ms))
+            .unwrap_or_else(|| req.received_at + Duration::from_secs(300));
+        let entry = PendingRequest {
+            forwarding_id: forwarding_id.clone(),
+            connection_id: req.connection_id,
+            client_session_id: req.client_session_id,
+            original_id: req.original_id,
+            command_name: req.command_name,
+            mutating: req.mutating,
+            is_upload_dispatch: req.is_upload_dispatch,
+            session: req.session,
+            sent: Arc::clone(&sent_flag),
+            deadline,
+        };
+        self.by_client_id.insert(key, forwarding_id.clone());
+        self.by_fwd_id.insert(forwarding_id.clone(), entry);
+        Ok(RegisteredRequest {
+            forwarding_id,
+            sent_flag,
+            deadline,
+        })
+    }
+
+    fn remove_matching<F>(&mut self, mut predicate: F) -> Vec<PendingRequest>
+    where
+        F: FnMut(&PendingRequest) -> bool,
+    {
+        let matched_ids: Vec<String> = self
+            .by_fwd_id
+            .iter()
+            .filter_map(|(id, entry)| predicate(entry).then_some(id.clone()))
+            .collect();
+        let mut removed = Vec::with_capacity(matched_ids.len());
+        for id in matched_ids {
+            if let Some(entry) = self.remove_by_forwarding_id(&id) {
+                removed.push(entry);
+            }
+        }
+        removed
+    }
+
     /// Reserve `(connection_id, original_id)` in the shared per-connection request-ID
     /// namespace for a locally handled `stage_files_request`.
     pub fn register_local_stage_request(
@@ -140,15 +220,7 @@ impl CorrelationTable {
         original_id: String,
     ) -> Result<(), ProtocolError> {
         let key = (connection_id, original_id);
-        if self.is_client_request_id_in_use(&key) {
-            let duplicate_id = &key.1;
-            return Err(ProtocolError::new(
-                ErrorCode::InvalidParams,
-                format!("duplicate in-flight request id {duplicate_id:?} for connection"),
-                false,
-                Outcome::NotStarted,
-            ));
-        }
+        self.ensure_request_id_available(&key)?;
         self.local_stage_requests.insert(key, client_session_id);
         Ok(())
     }
@@ -176,23 +248,7 @@ impl CorrelationTable {
         received_at: Instant,
         deadline_ms: u64,
     ) -> Result<RegisteredRequest, ProtocolError> {
-        let key = (connection_id.clone(), original_id.clone());
-        if self.is_client_request_id_in_use(&key) {
-            return Err(ProtocolError::new(
-                ErrorCode::InvalidParams,
-                format!("duplicate in-flight request id {original_id:?} for connection"),
-                false,
-                Outcome::NotStarted,
-            ));
-        }
-        self.next_fwd_seq = self.next_fwd_seq.wrapping_add(1);
-        let forwarding_id = format!("fwd-{}-{}", self.host_prefix, self.next_fwd_seq);
-        let sent_flag = Arc::new(AtomicBool::new(false));
-        let deadline = received_at
-            .checked_add(Duration::from_millis(deadline_ms))
-            .unwrap_or_else(|| received_at + Duration::from_secs(300));
-        let entry = PendingRequest {
-            forwarding_id: forwarding_id.clone(),
+        self.insert_pending_request(NewPendingRequest {
             connection_id,
             client_session_id,
             original_id,
@@ -200,15 +256,8 @@ impl CorrelationTable {
             mutating: is_mutating_command(command),
             is_upload_dispatch: false,
             session: None,
-            sent: Arc::clone(&sent_flag),
-            deadline,
-        };
-        self.by_client_id.insert(key, forwarding_id.clone());
-        self.by_fwd_id.insert(forwarding_id.clone(), entry);
-        Ok(RegisteredRequest {
-            forwarding_id,
-            sent_flag,
-            deadline,
+            received_at,
+            deadline_ms,
         })
     }
 
@@ -229,23 +278,7 @@ impl CorrelationTable {
         received_at: Instant,
         deadline_ms: u64,
     ) -> Result<RegisteredRequest, ProtocolError> {
-        let key = (connection_id.clone(), original_id.clone());
-        if self.is_client_request_id_in_use(&key) {
-            return Err(ProtocolError::new(
-                ErrorCode::InvalidParams,
-                format!("duplicate in-flight request id {original_id:?} for connection"),
-                false,
-                Outcome::NotStarted,
-            ));
-        }
-        self.next_fwd_seq = self.next_fwd_seq.wrapping_add(1);
-        let forwarding_id = format!("fwd-{}-{}", self.host_prefix, self.next_fwd_seq);
-        let sent_flag = Arc::new(AtomicBool::new(false));
-        let deadline = received_at
-            .checked_add(Duration::from_millis(deadline_ms))
-            .unwrap_or_else(|| received_at + Duration::from_secs(300));
-        let entry = PendingRequest {
-            forwarding_id: forwarding_id.clone(),
+        self.insert_pending_request(NewPendingRequest {
             connection_id,
             client_session_id,
             original_id,
@@ -253,15 +286,8 @@ impl CorrelationTable {
             mutating: true,
             is_upload_dispatch: true,
             session: Some(session),
-            sent: Arc::clone(&sent_flag),
-            deadline,
-        };
-        self.by_client_id.insert(key, forwarding_id.clone());
-        self.by_fwd_id.insert(forwarding_id.clone(), entry);
-        Ok(RegisteredRequest {
-            forwarding_id,
-            sent_flag,
-            deadline,
+            received_at,
+            deadline_ms,
         })
     }
 
@@ -376,47 +402,12 @@ impl CorrelationTable {
 
     /// Remove and return all requests whose deadline has expired as of `now`.
     pub fn expire_overdue(&mut self, now: Instant) -> Vec<PendingRequest> {
-        let expired_ids: Vec<String> = self
-            .by_fwd_id
-            .iter()
-            .filter_map(|(id, entry)| {
-                if entry.deadline <= now {
-                    Some(id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let mut removed = Vec::with_capacity(expired_ids.len());
-        for id in expired_ids {
-            if let Some(entry) = self.remove_by_forwarding_id(&id) {
-                removed.push(entry);
-            }
-        }
-        removed
+        self.remove_matching(|entry| entry.deadline <= now)
     }
 
     /// Remove all pending requests and resume relays belonging to `connection_id`.
     pub fn disconnect_client(&mut self, connection_id: &ConnectionId) -> Vec<PendingRequest> {
-        let fwd_ids: Vec<String> = self
-            .by_fwd_id
-            .iter()
-            .filter_map(|(fwd_id, entry)| {
-                if &entry.connection_id == connection_id {
-                    Some(fwd_id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let mut removed = Vec::with_capacity(fwd_ids.len());
-        for fwd_id in fwd_ids {
-            if let Some(entry) = self.remove_by_forwarding_id(&fwd_id) {
-                removed.push(entry);
-            }
-        }
+        let removed = self.remove_matching(|entry| &entry.connection_id == connection_id);
 
         self.local_stage_requests
             .retain(|(conn, _), _| conn != connection_id);
@@ -435,9 +426,11 @@ impl CorrelationTable {
     }
 }
 
-/// Build an `IPC_DISCONNECTED` response envelope for a pending request.
-#[must_use]
-pub fn disconnected_response(pending: &PendingRequest, reason: &str) -> ResponseEnvelope {
+fn pending_error_response(
+    pending: &PendingRequest,
+    code: ErrorCode,
+    message: &str,
+) -> ResponseEnvelope {
     let outcome = if !pending.was_sent() {
         Outcome::NotStarted
     } else {
@@ -447,36 +440,25 @@ pub fn disconnected_response(pending: &PendingRequest, reason: &str) -> Response
         v: PROTOCOL_VERSION_MAX,
         id: pending.original_id.clone(),
         body: ResponseBody::Error {
-            error: ProtocolError::new(
-                ErrorCode::IpcDisconnected,
-                reason.to_owned(),
-                false,
-                outcome,
-            ),
+            error: ProtocolError::new(code, message.to_owned(), false, outcome),
         },
     }
+}
+
+/// Build an `IPC_DISCONNECTED` response envelope for a pending request.
+#[must_use]
+pub fn disconnected_response(pending: &PendingRequest, reason: &str) -> ResponseEnvelope {
+    pending_error_response(pending, ErrorCode::IpcDisconnected, reason)
 }
 
 /// Build a `TIMEOUT` response envelope for an expired pending request.
 #[must_use]
 pub fn timeout_response(pending: &PendingRequest) -> ResponseEnvelope {
-    let outcome = if !pending.was_sent() {
-        Outcome::NotStarted
-    } else {
-        Outcome::Unknown
-    };
-    ResponseEnvelope {
-        v: PROTOCOL_VERSION_MAX,
-        id: pending.original_id.clone(),
-        body: ResponseBody::Error {
-            error: ProtocolError::new(
-                ErrorCode::Timeout,
-                "request deadline expired before extension responded",
-                false,
-                outcome,
-            ),
-        },
-    }
+    pending_error_response(
+        pending,
+        ErrorCode::Timeout,
+        "request deadline expired before extension responded",
+    )
 }
 
 /// Return `true` if a command may mutate browser or extension state.
@@ -684,6 +666,11 @@ mod tests {
         assert_eq!(table.expire_overdue(Instant::now()).len(), 1);
     }
 
+    fn assert_dup_invalid_params(err: ProtocolError) {
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+        assert_eq!(err.outcome, Outcome::NotStarted);
+    }
+
     #[test]
     fn shared_request_id_namespace_covers_stage_upload_and_ordinary_requests() {
         let mut table = CorrelationTable::new();
@@ -702,27 +689,23 @@ mod tests {
         table
             .register_local_stage_request(conn("c1"), "sess-1".to_owned(), "req-1".to_owned())
             .unwrap();
-        let dup_stage = table
-            .register_local_stage_request(conn("c1"), "sess-1".to_owned(), "req-1".to_owned())
-            .unwrap_err();
-        assert_eq!(dup_stage.code, ErrorCode::InvalidParams);
-        assert_eq!(dup_stage.outcome, Outcome::NotStarted);
-
-        let dup_upload = make_upload(&mut table, "c1", "req-1").unwrap_err();
-        assert_eq!(dup_upload.code, ErrorCode::InvalidParams);
-        assert_eq!(dup_upload.outcome, Outcome::NotStarted);
-
-        let dup_req = table
-            .register_request(
-                conn("c1"),
-                "sess-1".to_owned(),
-                "req-1".to_owned(),
-                &CommandRequest::BrowserStatus(StatusInput {}),
-                30_000,
-            )
-            .unwrap_err();
-        assert_eq!(dup_req.code, ErrorCode::InvalidParams);
-        assert_eq!(dup_req.outcome, Outcome::NotStarted);
+        assert_dup_invalid_params(
+            table
+                .register_local_stage_request(conn("c1"), "sess-1".to_owned(), "req-1".to_owned())
+                .unwrap_err(),
+        );
+        assert_dup_invalid_params(make_upload(&mut table, "c1", "req-1").unwrap_err());
+        assert_dup_invalid_params(
+            table
+                .register_request(
+                    conn("c1"),
+                    "sess-1".to_owned(),
+                    "req-1".to_owned(),
+                    &CommandRequest::BrowserStatus(StatusInput {}),
+                    30_000,
+                )
+                .unwrap_err(),
+        );
 
         // Different connection may use the same request ID concurrently.
         table
@@ -735,11 +718,11 @@ mod tests {
 
         // 2. Upload reserves "req-1" on c1; stage fails with InvalidParams (NotStarted).
         let up = make_upload(&mut table, "c1", "req-1").unwrap();
-        let stage_vs_upload = table
-            .register_local_stage_request(conn("c1"), "sess-1".to_owned(), "req-1".to_owned())
-            .unwrap_err();
-        assert_eq!(stage_vs_upload.code, ErrorCode::InvalidParams);
-        assert_eq!(stage_vs_upload.outcome, Outcome::NotStarted);
+        assert_dup_invalid_params(
+            table
+                .register_local_stage_request(conn("c1"), "sess-1".to_owned(), "req-1".to_owned())
+                .unwrap_err(),
+        );
         assert!(table.remove_by_forwarding_id(&up.forwarding_id).is_some());
 
         // 3. Ordinary request reserves "req-2" on c1; stage fails.
@@ -752,11 +735,11 @@ mod tests {
                 30_000,
             )
             .unwrap();
-        let stage_vs_req = table
-            .register_local_stage_request(conn("c1"), "sess-1".to_owned(), "req-2".to_owned())
-            .unwrap_err();
-        assert_eq!(stage_vs_req.code, ErrorCode::InvalidParams);
-        assert_eq!(stage_vs_req.outcome, Outcome::NotStarted);
+        assert_dup_invalid_params(
+            table
+                .register_local_stage_request(conn("c1"), "sess-1".to_owned(), "req-2".to_owned())
+                .unwrap_err(),
+        );
         assert!(table.remove_by_forwarding_id(&req2.forwarding_id).is_some());
 
         // 4. disconnect_client clears only the disconnected connection's local stage IDs.

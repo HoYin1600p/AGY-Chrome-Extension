@@ -1,7 +1,11 @@
 //! MCP tool parameter definitions and validators for the 8 M3 trusted action and wait tools.
 
 use crate::error::invalid_params_error;
-use crate::tools::{ApprovalContinuationParam, RefTargetParam, parse_ref_target};
+use crate::tools::{
+    ApprovalContinuationParam, RefTargetParam, check_finite_pair, define_wire_enum,
+    map_invalid_field, parse_optional_ref_target, parse_ref_target, validate_max_bytes,
+    validate_optional_range, validate_range, validate_slice_len,
+};
 use agy_protocol::{
     ApprovalId, ApprovalStatus, AttachmentGeneration, ClickInput, DEFAULT_COMMAND_DEADLINE_MS,
     DialogAction, DialogGeneration, DialogInput, DownloadState, ElementRef, ElementWaitState,
@@ -67,217 +71,100 @@ pub fn resolve_wait_ipc_deadline_ms(timeout_ms: u64) -> u64 {
         .clamp(MIN_WAIT_IPC_DEADLINE_MS, MAX_WAIT_IPC_DEADLINE_MS)
 }
 
-/// Mouse button for `browser_click`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum MouseButtonParam {
-    Left,
-    Middle,
-    Right,
-}
-
-impl From<MouseButtonParam> for MouseButton {
-    fn from(value: MouseButtonParam) -> Self {
-        match value {
-            MouseButtonParam::Left => Self::Left,
-            MouseButtonParam::Middle => Self::Middle,
-            MouseButtonParam::Right => Self::Right,
-        }
+define_wire_enum! {
+    /// Mouse button for `browser_click`.
+    pub enum MouseButtonParam => MouseButton {
+        Left,
+        Middle,
+        Right,
     }
 }
 
-/// Keyboard modifier for pointer and key input commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum KeyModifierParam {
-    Alt,
-    Control,
-    Meta,
-    Shift,
-}
-
-impl From<KeyModifierParam> for KeyModifier {
-    fn from(value: KeyModifierParam) -> Self {
-        match value {
-            KeyModifierParam::Alt => Self::Alt,
-            KeyModifierParam::Control => Self::Control,
-            KeyModifierParam::Meta => Self::Meta,
-            KeyModifierParam::Shift => Self::Shift,
-        }
+define_wire_enum! {
+    /// Keyboard modifier for pointer and key input commands.
+    pub enum KeyModifierParam => KeyModifier {
+        Alt,
+        Control,
+        Meta,
+        Shift,
     }
 }
 
-/// Form field control kind for `browser_fill_form`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum FormFieldKindParam {
-    Text,
-    Select,
-    Checkbox,
-    Radio,
-}
-
-impl From<FormFieldKindParam> for FormFieldKind {
-    fn from(value: FormFieldKindParam) -> Self {
-        match value {
-            FormFieldKindParam::Text => Self::Text,
-            FormFieldKindParam::Select => Self::Select,
-            FormFieldKindParam::Checkbox => Self::Checkbox,
-            FormFieldKindParam::Radio => Self::Radio,
-        }
+define_wire_enum! {
+    /// Form field control kind for `browser_fill_form`.
+    pub enum FormFieldKindParam => FormFieldKind {
+        Text,
+        Select,
+        Checkbox,
+        Radio,
     }
 }
 
-/// Pointer action for `browser_pointer`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum PointerActionParam {
-    Hover,
-    Move,
-    Drag,
-}
-
-impl From<PointerActionParam> for PointerAction {
-    fn from(value: PointerActionParam) -> Self {
-        match value {
-            PointerActionParam::Hover => Self::Hover,
-            PointerActionParam::Move => Self::Move,
-            PointerActionParam::Drag => Self::Drag,
-        }
+define_wire_enum! {
+    /// Pointer action for `browser_pointer`.
+    pub enum PointerActionParam => PointerAction {
+        Hover,
+        Move,
+        Drag,
     }
 }
 
-/// Scroll animation behavior for `browser_scroll`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum ScrollBehaviorParam {
-    Auto,
-    Smooth,
-    Instant,
-}
-
-impl From<ScrollBehaviorParam> for ScrollBehavior {
-    fn from(value: ScrollBehaviorParam) -> Self {
-        match value {
-            ScrollBehaviorParam::Auto => Self::Auto,
-            ScrollBehaviorParam::Smooth => Self::Smooth,
-            ScrollBehaviorParam::Instant => Self::Instant,
-        }
+define_wire_enum! {
+    /// Scroll animation behavior for `browser_scroll`.
+    pub enum ScrollBehaviorParam => ScrollBehavior {
+        Auto,
+        Smooth,
+        Instant,
     }
 }
 
-/// JavaScript dialog action for `browser_dialog`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum DialogActionParam {
-    Accept,
-    Dismiss,
-}
-
-impl From<DialogActionParam> for DialogAction {
-    fn from(value: DialogActionParam) -> Self {
-        match value {
-            DialogActionParam::Accept => Self::Accept,
-            DialogActionParam::Dismiss => Self::Dismiss,
-        }
+define_wire_enum! {
+    /// JavaScript dialog action for `browser_dialog`.
+    pub enum DialogActionParam => DialogAction {
+        Accept,
+        Dismiss,
     }
 }
 
-/// Full set of document load states supported by `browser_wait`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum WaitLoadStateParam {
-    Commit,
-    DomContentLoaded,
-    Load,
-    NetworkIdle,
-}
-
-impl From<WaitLoadStateParam> for LoadState {
-    fn from(value: WaitLoadStateParam) -> Self {
-        match value {
-            WaitLoadStateParam::Commit => Self::Commit,
-            WaitLoadStateParam::DomContentLoaded => Self::DomContentLoaded,
-            WaitLoadStateParam::Load => Self::Load,
-            WaitLoadStateParam::NetworkIdle => Self::NetworkIdle,
-        }
+define_wire_enum! {
+    /// Full set of document load states supported by `browser_wait`.
+    pub enum WaitLoadStateParam => LoadState {
+        Commit,
+        DomContentLoaded,
+        Load,
+        NetworkIdle,
     }
 }
 
-/// Target element state for `browser_wait` `ref_state` conditions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum ElementWaitStateParam {
-    Visible,
-    Hidden,
-    Attached,
-    Detached,
-    Enabled,
-}
-
-impl From<ElementWaitStateParam> for ElementWaitState {
-    fn from(value: ElementWaitStateParam) -> Self {
-        match value {
-            ElementWaitStateParam::Visible => Self::Visible,
-            ElementWaitStateParam::Hidden => Self::Hidden,
-            ElementWaitStateParam::Attached => Self::Attached,
-            ElementWaitStateParam::Detached => Self::Detached,
-            ElementWaitStateParam::Enabled => Self::Enabled,
-        }
+define_wire_enum! {
+    /// Target element state for `browser_wait` `ref_state` conditions.
+    pub enum ElementWaitStateParam => ElementWaitState {
+        Visible,
+        Hidden,
+        Attached,
+        Detached,
+        Enabled,
     }
 }
 
-/// Download state filter for `browser_wait` `download` conditions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum DownloadStateParam {
-    InProgress,
-    Complete,
-    Interrupted,
-}
-
-impl From<DownloadStateParam> for DownloadState {
-    fn from(value: DownloadStateParam) -> Self {
-        match value {
-            DownloadStateParam::InProgress => Self::InProgress,
-            DownloadStateParam::Complete => Self::Complete,
-            DownloadStateParam::Interrupted => Self::Interrupted,
-        }
+define_wire_enum! {
+    /// Download state filter for `browser_wait` `download` conditions.
+    pub enum DownloadStateParam => DownloadState {
+        InProgress,
+        Complete,
+        Interrupted,
     }
 }
 
-/// Approval grant lifecycle status for `browser_wait` `approval` conditions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalStatusParam {
-    Pending,
-    Approved,
-    Rejected,
-    Consumed,
-    Expired,
-    Invalidated,
-}
-
-impl From<ApprovalStatusParam> for ApprovalStatus {
-    fn from(value: ApprovalStatusParam) -> Self {
-        match value {
-            ApprovalStatusParam::Pending => Self::Pending,
-            ApprovalStatusParam::Approved => Self::Approved,
-            ApprovalStatusParam::Rejected => Self::Rejected,
-            ApprovalStatusParam::Consumed => Self::Consumed,
-            ApprovalStatusParam::Expired => Self::Expired,
-            ApprovalStatusParam::Invalidated => Self::Invalidated,
-        }
+define_wire_enum! {
+    /// Approval grant lifecycle status for `browser_wait` `approval` conditions.
+    pub enum ApprovalStatusParam => ApprovalStatus {
+        Pending,
+        Approved,
+        Rejected,
+        Consumed,
+        Expired,
+        Invalidated,
     }
 }
 
@@ -572,13 +459,19 @@ pub struct BrowserWaitParams {
 }
 
 fn validate_text_len(field_name: &str, value: &str) -> Result<(), ProtocolError> {
-    if value.len() > MAX_ACTION_TEXT_BYTES {
-        return Err(invalid_params_error(format!(
-            "{field_name} exceeds maximum length of {MAX_ACTION_TEXT_BYTES} bytes (got {})",
-            value.len()
-        )));
+    validate_max_bytes(field_name, value, MAX_ACTION_TEXT_BYTES)
+}
+
+fn validate_non_empty_max(
+    field_name: &str,
+    value: &str,
+    empty_msg: &str,
+    max_bytes: usize,
+) -> Result<(), ProtocolError> {
+    if value.is_empty() {
+        return Err(invalid_params_error(empty_msg));
     }
-    Ok(())
+    validate_max_bytes(field_name, value, max_bytes)
 }
 
 fn map_modifiers(mods: Option<&[KeyModifierParam]>) -> Option<Vec<KeyModifier>> {
@@ -587,13 +480,12 @@ fn map_modifiers(mods: Option<&[KeyModifierParam]>) -> Option<Vec<KeyModifier>> 
 
 /// Build the validated `ClickInput` wire payload.
 pub fn build_click_input(params: &BrowserClickParams) -> Result<ClickInput, ProtocolError> {
-    if let Some(count) = params.click_count
-        && !(MIN_CLICK_COUNT..=MAX_CLICK_COUNT).contains(&count)
-    {
-        return Err(invalid_params_error(format!(
-            "clickCount must be in {MIN_CLICK_COUNT}..={MAX_CLICK_COUNT}, got {count}"
-        )));
-    }
+    validate_optional_range(
+        "clickCount",
+        params.click_count,
+        MIN_CLICK_COUNT,
+        MAX_CLICK_COUNT,
+    )?;
     let target = parse_ref_target(&params.target)?;
     Ok(ClickInput {
         tab_id: params.tab_id,
@@ -608,14 +500,8 @@ pub fn build_click_input(params: &BrowserClickParams) -> Result<ClickInput, Prot
 /// Build the validated `TypeInput` wire payload.
 pub fn build_type_input(params: &BrowserTypeParams) -> Result<TypeInput, ProtocolError> {
     validate_text_len("text", &params.text)?;
-    if let Some(delay) = params.delay_ms
-        && delay > MAX_TYPE_DELAY_MS
-    {
-        return Err(invalid_params_error(format!(
-            "delayMs must be in 0..={MAX_TYPE_DELAY_MS}, got {delay}"
-        )));
-    }
-    let target = params.target.as_ref().map(parse_ref_target).transpose()?;
+    validate_optional_range("delayMs", params.delay_ms, 0, MAX_TYPE_DELAY_MS)?;
+    let target = parse_optional_ref_target(params.target.as_ref())?;
     Ok(TypeInput {
         tab_id: params.tab_id,
         target,
@@ -630,18 +516,13 @@ pub fn build_type_input(params: &BrowserTypeParams) -> Result<TypeInput, Protoco
 pub fn build_press_key_input(
     params: &BrowserPressKeyParams,
 ) -> Result<PressKeyInput, ProtocolError> {
-    if params.key.is_empty() {
-        return Err(invalid_params_error(
-            "browser_press_key requires a non-empty key",
-        ));
-    }
-    if params.key.len() > MAX_KEY_BYTES {
-        return Err(invalid_params_error(format!(
-            "key exceeds maximum length of {MAX_KEY_BYTES} bytes (got {})",
-            params.key.len()
-        )));
-    }
-    let target = params.target.as_ref().map(parse_ref_target).transpose()?;
+    validate_non_empty_max(
+        "key",
+        &params.key,
+        "browser_press_key requires a non-empty key",
+        MAX_KEY_BYTES,
+    )?;
+    let target = parse_optional_ref_target(params.target.as_ref())?;
     Ok(PressKeyInput {
         tab_id: params.tab_id,
         key: params.key.clone(),
@@ -650,53 +531,53 @@ pub fn build_press_key_input(
     })
 }
 
+fn validate_form_field(
+    idx: usize,
+    field: &FormFieldEntryParam,
+) -> Result<FormFieldEntry, ProtocolError> {
+    validate_text_len(&format!("fields[{idx}].value"), &field.value)?;
+    match field.kind {
+        FormFieldKindParam::Checkbox if field.value != "true" && field.value != "false" => {
+            return Err(invalid_params_error(format!(
+                "fields[{idx}]: checkbox value must be 'true' or 'false'"
+            )));
+        }
+        FormFieldKindParam::Radio if field.value == "false" => {
+            return Err(invalid_params_error(format!(
+                "fields[{idx}]: radio button value 'false' is not supported because checked radio buttons cannot be unchecked by clicking; select a different radio option instead"
+            )));
+        }
+        FormFieldKindParam::Radio if field.value != "true" => {
+            return Err(invalid_params_error(format!(
+                "fields[{idx}]: radio button value must be 'true'"
+            )));
+        }
+        _ => {}
+    }
+    Ok(FormFieldEntry {
+        target: parse_ref_target(&field.target)?,
+        kind: field.kind.into(),
+        value: field.value.clone(),
+    })
+}
+
 /// Build the validated `FillFormInput` wire payload.
 pub fn build_fill_form_input(
     params: &BrowserFillFormParams,
 ) -> Result<FillFormInput, ProtocolError> {
-    if !(MIN_FILL_FORM_FIELDS..=MAX_FILL_FORM_FIELDS).contains(&params.fields.len()) {
-        return Err(invalid_params_error(format!(
-            "fields must contain between {MIN_FILL_FORM_FIELDS} and {MAX_FILL_FORM_FIELDS} entries, got {}",
-            params.fields.len()
-        )));
-    }
-    let mut fields = Vec::with_capacity(params.fields.len());
-    for (idx, field) in params.fields.iter().enumerate() {
-        validate_text_len(&format!("fields[{idx}].value"), &field.value)?;
-        match field.kind {
-            FormFieldKindParam::Checkbox => {
-                if field.value != "true" && field.value != "false" {
-                    return Err(invalid_params_error(format!(
-                        "fields[{idx}]: checkbox value must be 'true' or 'false'"
-                    )));
-                }
-            }
-            FormFieldKindParam::Radio => {
-                if field.value == "false" {
-                    return Err(invalid_params_error(format!(
-                        "fields[{idx}]: radio button value 'false' is not supported because checked radio buttons cannot be unchecked by clicking; select a different radio option instead"
-                    )));
-                }
-                if field.value != "true" {
-                    return Err(invalid_params_error(format!(
-                        "fields[{idx}]: radio button value must be 'true'"
-                    )));
-                }
-            }
-            FormFieldKindParam::Text | FormFieldKindParam::Select => {}
-        }
-        let target = parse_ref_target(&field.target)?;
-        fields.push(FormFieldEntry {
-            target,
-            kind: field.kind.into(),
-            value: field.value.clone(),
-        });
-    }
-    let submit_target = params
-        .submit_target
-        .as_ref()
-        .map(parse_ref_target)
-        .transpose()?;
+    validate_slice_len(
+        "fields",
+        params.fields.len(),
+        MIN_FILL_FORM_FIELDS,
+        MAX_FILL_FORM_FIELDS,
+    )?;
+    let fields = params
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(idx, field)| validate_form_field(idx, field))
+        .collect::<Result<Vec<_>, _>>()?;
+    let submit_target = parse_optional_ref_target(params.submit_target.as_ref())?;
     Ok(FillFormInput {
         tab_id: params.tab_id,
         fields,
@@ -706,29 +587,25 @@ pub fn build_fill_form_input(
 
 /// Build the validated `PointerInput` wire payload.
 pub fn build_pointer_input(params: &BrowserPointerParams) -> Result<PointerInput, ProtocolError> {
-    if let Some(steps) = params.steps
-        && !(MIN_POINTER_STEPS..=MAX_POINTER_STEPS).contains(&steps)
-    {
-        return Err(invalid_params_error(format!(
-            "steps must be in {MIN_POINTER_STEPS}..={MAX_POINTER_STEPS}, got {steps}"
-        )));
-    }
-    if params.action == PointerActionParam::Drag && params.end_target.is_none() {
-        return Err(invalid_params_error(
-            "browser_pointer action 'drag' requires endTarget",
-        ));
-    }
-    if params.action != PointerActionParam::Drag && params.end_target.is_some() {
-        return Err(invalid_params_error(
-            "endTarget is only allowed when browser_pointer action is 'drag'",
-        ));
+    validate_optional_range("steps", params.steps, MIN_POINTER_STEPS, MAX_POINTER_STEPS)?;
+    match (
+        params.action == PointerActionParam::Drag,
+        params.end_target.is_some(),
+    ) {
+        (true, false) => {
+            return Err(invalid_params_error(
+                "browser_pointer action 'drag' requires endTarget",
+            ));
+        }
+        (false, true) => {
+            return Err(invalid_params_error(
+                "endTarget is only allowed when browser_pointer action is 'drag'",
+            ));
+        }
+        _ => {}
     }
     let target = parse_ref_target(&params.target)?;
-    let end_target = params
-        .end_target
-        .as_ref()
-        .map(parse_ref_target)
-        .transpose()?;
+    let end_target = parse_optional_ref_target(params.end_target.as_ref())?;
     Ok(PointerInput {
         tab_id: params.tab_id,
         action: params.action.into(),
@@ -741,12 +618,12 @@ pub fn build_pointer_input(params: &BrowserPointerParams) -> Result<PointerInput
 
 /// Build the validated `ScrollInput` wire payload.
 pub fn build_scroll_input(params: &BrowserScrollParams) -> Result<ScrollInput, ProtocolError> {
-    if !params.delta_x.is_finite() || !params.delta_y.is_finite() {
-        return Err(invalid_params_error(
-            "deltaX and deltaY must be finite numbers",
-        ));
-    }
-    let target = params.target.as_ref().map(parse_ref_target).transpose()?;
+    check_finite_pair(
+        params.delta_x,
+        params.delta_y,
+        "deltaX and deltaY must be finite numbers",
+    )?;
+    let target = parse_optional_ref_target(params.target.as_ref())?;
     Ok(ScrollInput {
         tab_id: params.tab_id,
         target,
@@ -758,8 +635,10 @@ pub fn build_scroll_input(params: &BrowserScrollParams) -> Result<ScrollInput, P
 
 /// Build the validated `DialogInput` wire payload.
 pub fn build_dialog_input(params: &BrowserDialogParams) -> Result<DialogInput, ProtocolError> {
-    let dialog_generation = DialogGeneration::new(&params.dialog_generation)
-        .map_err(|err| invalid_params_error(format!("invalid dialogGeneration: {err}")))?;
+    let dialog_generation = map_invalid_field(
+        "dialogGeneration",
+        DialogGeneration::new(&params.dialog_generation),
+    )?;
     if let Some(ref text) = params.prompt_text {
         validate_text_len("promptText", text)?;
     }
@@ -781,12 +660,11 @@ pub fn parse_wait_condition(
             state,
             expected_attachment_generation,
         } => {
-            let parsed_ref = ElementRef::new(element_ref)
-                .map_err(|err| invalid_params_error(format!("invalid condition ref: {err}")))?;
-            let parsed_att_gen = AttachmentGeneration::new(expected_attachment_generation)
-                .map_err(|err| {
-                    invalid_params_error(format!("invalid expectedAttachmentGeneration: {err}"))
-                })?;
+            let parsed_ref = map_invalid_field("condition ref", ElementRef::new(element_ref))?;
+            let parsed_att_gen = map_invalid_field(
+                "expectedAttachmentGeneration",
+                AttachmentGeneration::new(expected_attachment_generation),
+            )?;
             Ok(WaitCondition::RefState {
                 element_ref: parsed_ref,
                 state: (*state).into(),
@@ -794,24 +672,24 @@ pub fn parse_wait_condition(
             })
         }
         WaitConditionParam::Text { text, present } => {
-            if text.is_empty() {
-                return Err(invalid_params_error(
-                    "wait condition 'text' requires a non-empty text string",
-                ));
-            }
-            validate_text_len("condition.text", text)?;
+            validate_non_empty_max(
+                "condition.text",
+                text,
+                "wait condition 'text' requires a non-empty text string",
+                MAX_ACTION_TEXT_BYTES,
+            )?;
             Ok(WaitCondition::Text {
                 text: text.clone(),
                 present: *present,
             })
         }
         WaitConditionParam::Url { pattern, exact } => {
-            if pattern.is_empty() {
-                return Err(invalid_params_error(
-                    "wait condition 'url' requires a non-empty pattern",
-                ));
-            }
-            validate_text_len("condition.pattern", pattern)?;
+            validate_non_empty_max(
+                "condition.pattern",
+                pattern,
+                "wait condition 'url' requires a non-empty pattern",
+                MAX_ACTION_TEXT_BYTES,
+            )?;
             Ok(WaitCondition::Url {
                 pattern: pattern.clone(),
                 exact: *exact,
@@ -837,8 +715,7 @@ pub fn parse_wait_condition(
             approval_id,
             target_status,
         } => {
-            let parsed_id = ApprovalId::new(approval_id)
-                .map_err(|err| invalid_params_error(format!("invalid approvalId: {err}")))?;
+            let parsed_id = map_invalid_field("approvalId", ApprovalId::new(approval_id))?;
             Ok(WaitCondition::Approval {
                 approval_id: parsed_id,
                 target_status: target_status.map(Into::into),
@@ -850,14 +727,14 @@ pub fn parse_wait_condition(
 /// Build the validated `WaitInput` wire payload.
 pub fn build_wait_input(params: &BrowserWaitParams) -> Result<WaitInput, ProtocolError> {
     let timeout_ms = params.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
-    if !(MIN_WAIT_TIMEOUT_MS..=MAX_WAIT_TIMEOUT_MS).contains(&timeout_ms) {
-        return Err(invalid_params_error(format!(
-            "timeoutMs must be in {MIN_WAIT_TIMEOUT_MS}..={MAX_WAIT_TIMEOUT_MS}, got {timeout_ms}"
-        )));
-    }
+    validate_range(
+        "timeoutMs",
+        timeout_ms,
+        MIN_WAIT_TIMEOUT_MS,
+        MAX_WAIT_TIMEOUT_MS,
+    )?;
     let condition = parse_wait_condition(&params.condition)?;
-    let safe_timeout = SafeU64::new(timeout_ms)
-        .map_err(|err| invalid_params_error(format!("invalid timeoutMs: {err}")))?;
+    let safe_timeout = map_invalid_field("timeoutMs", SafeU64::new(timeout_ms))?;
     Ok(WaitInput {
         tab_id: params.tab_id,
         condition,

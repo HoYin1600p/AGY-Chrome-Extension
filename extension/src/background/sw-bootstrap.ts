@@ -13,6 +13,13 @@ import type { PolicyEngine } from "./policy-engine.js";
 import type { SettingsStore } from "./settings-store.js";
 import type { TargetResolver } from "./target-resolver.js";
 import {
+  collectStartupHandoffGrantIds,
+  emitSessionEventIfReady,
+  invalidatePendingSupersededGrants,
+  publishPendingStartupEntries,
+  reconcilePendingOrphanGrants,
+} from "./sw-bootstrap-helpers.js";
+import {
   type HumanHandoffManager,
   type SwMutableRefs,
   broadcastUiStateChanged,
@@ -55,79 +62,6 @@ export interface AuthorityBootstrapController {
   resumeGlobal: (
     expectedTransitionSeq: number,
   ) => Promise<"resumed" | "already_resumed" | "superseded">;
-}
-
-async function publishPendingStartupEntries(
-  entries: Map<string, { tabId: number; handoffId: string }>,
-  humanHandoff: HumanHandoffManager,
-): Promise<void> {
-  for (const [approvalId, entry] of Array.from(entries.entries())) {
-    try {
-      const outcome = await humanHandoff.publishLinkedApprovalForOpenHandoff(
-        entry.tabId,
-        entry.handoffId,
-        approvalId,
-      );
-      if (
-        outcome === "published" ||
-        outcome === "expired" ||
-        outcome === "unavailable" ||
-        outcome === "not_open"
-      ) {
-        entries.delete(approvalId);
-      }
-    } catch (err) {
-      console.warn(
-        "[agy-chrome] startup linked handoff grant publish failed; will retry",
-        err,
-      );
-    }
-  }
-}
-
-async function invalidatePendingSupersededGrants(
-  ids: Set<string>,
-  approvalStore: ApprovalStore,
-): Promise<void> {
-  for (const approvalId of Array.from(ids)) {
-    try {
-      await approvalStore.invalidateGrant(approvalId, "superseded");
-      ids.delete(approvalId);
-    } catch (err) {
-      console.warn(
-        "[agy-chrome] superseded handoff grant invalidation failed; will retry",
-        err,
-      );
-    }
-  }
-}
-
-async function reconcilePendingOrphanGrants(
-  orphanIds: Set<string>,
-  humanHandoff: HumanHandoffManager,
-  approvalStore: ApprovalStore,
-): Promise<void> {
-  if (orphanIds.size === 0) return;
-  try {
-    const currentLinkedIds = new Set<string>();
-    for (const record of humanHandoff.listOpenHandoffs()) {
-      if (record.approvalId) {
-        currentLinkedIds.add(record.approvalId);
-      }
-    }
-    await approvalStore.invalidateOrphanedCommandGrants(
-      "browser_request_human",
-      currentLinkedIds,
-      "orphaned_handoff_grant",
-      orphanIds,
-    );
-    orphanIds.clear();
-  } catch (err) {
-    console.warn(
-      "[agy-chrome] orphaned handoff grant reconciliation failed; will retry",
-      err,
-    );
-  }
 }
 
 export function createAuthorityBootstrapController(
@@ -308,23 +242,12 @@ export function createAuthorityBootstrapController(
         );
 
         // Reconcile startup unpublished linked grants and orphaned browser_request_human grants.
-        const hydratedLinkedIds = new Set<string>();
-        for (const record of humanHandoff.listOpenHandoffs()) {
-          if (record.approvalId) {
-            hydratedLinkedIds.add(record.approvalId);
-            pendingStartupPublishEntries.set(record.approvalId, {
-              tabId: record.tabId,
-              handoffId: record.handoffId,
-            });
-          }
-        }
-        for (const approvalId of deps.approvalStore.listPendingIdsForCommand(
-          "browser_request_human",
-        )) {
-          if (!hydratedLinkedIds.has(approvalId)) {
-            pendingStartupOrphanIds.add(approvalId);
-          }
-        }
+        collectStartupHandoffGrantIds(
+          humanHandoff,
+          deps.approvalStore,
+          pendingStartupPublishEntries,
+          pendingStartupOrphanIds,
+        );
         await reconcileStartupHandoffGrants();
 
         // Restore human-control suppression windows for any open handoffs before
@@ -364,18 +287,6 @@ export function createAuthorityBootstrapController(
     );
   }
 
-  function emitSessionPausedIfReady(reason: string): void {
-    const id = deps.refs.bridge?.getIdentity();
-    if (deps.refs.bridge?.getState() === "READY" && id) {
-      deps.emitBrokerEvent({
-        type: "session.paused",
-        profileId: id.profileId,
-        browserSessionId: id.browserSessionId,
-        reason,
-      });
-    }
-  }
-
   async function pauseGlobal(reason = "user_pause"): Promise<void> {
     await ensureAuthorityHydrated();
     const policyEngine = deps.getPolicyEngine();
@@ -383,7 +294,7 @@ export function createAuthorityBootstrapController(
     const myTransitionSeq = policyEngine.getAuthorityTransitionSeq();
     await getAuthorityPersistPromise(myTransitionSeq);
     if (policyEngine.getAuthorityTransitionSeq() !== myTransitionSeq) return;
-    emitSessionPausedIfReady(reason);
+    emitSessionEventIfReady(deps.refs, deps.emitBrokerEvent, "session.paused", reason);
     await syncAllLeasedOverlays();
     broadcastUiStateChanged();
   }
@@ -395,7 +306,7 @@ export function createAuthorityBootstrapController(
     deps.refs.handlers?.onEmergencyStop();
     void deps.attachmentCoordinator.emergencyDetachAll().catch(() => undefined);
     void syncAllLeasedOverlays();
-    emitSessionPausedIfReady(reason);
+    emitSessionEventIfReady(deps.refs, deps.emitBrokerEvent, "session.paused", reason);
     broadcastUiStateChanged();
   }
 
@@ -443,14 +354,7 @@ export function createAuthorityBootstrapController(
         "resumed_authority_epoch",
       )
       .catch(() => undefined);
-    const id = deps.refs.bridge?.getIdentity();
-    if (deps.refs.bridge?.getState() === "READY" && id) {
-      deps.emitBrokerEvent({
-        type: "session.resumed",
-        profileId: id.profileId,
-        browserSessionId: id.browserSessionId,
-      });
-    }
+    emitSessionEventIfReady(deps.refs, deps.emitBrokerEvent, "session.resumed");
     await syncAllLeasedOverlays();
     broadcastUiStateChanged();
     return "resumed";

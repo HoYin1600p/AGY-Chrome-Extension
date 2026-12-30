@@ -7,6 +7,36 @@ import type {
   ScreenshotFormat,
 } from "../shared/generated/protocol.js";
 import type { CdpPort } from "./debugger-transport.js";
+import {
+  buildReadHandlerDepsFromShared,
+  buildTabHandlerDepsFromShared,
+  resolveM1HandlerDefaults,
+} from "./m1-handlers-deps.js";
+import {
+  abortAllRequests,
+  abortMatchingSessionRequests,
+  abortRequestsForHandoff,
+  handleCancelEnvelope,
+  handleClientDisconnectedEnvelope,
+  handleSessionClosedEnvelope,
+  handleTabRemovedImpl,
+  handleTopFrameCommittedImpl,
+  sweepExpiredLeasesImpl,
+} from "./m1-handlers-lifecycle.js";
+import { reconcileTargetsAndLeases } from "./m1-handlers-reconcile.js";
+import {
+  DEFAULT_NAVIGATION_TIMEOUT_MS,
+  DEFAULT_SCREENSHOT_TIMEOUT_MS,
+  type InFlightRequest,
+  type M1HandlersOptions,
+  type M1SharedDeps,
+  type RequestCategory,
+  type RequestDispatchContext,
+  type TopFrameCommitRecord,
+  type WebNavigationApiLike,
+  inFlightKey,
+} from "./m1-handlers-shared.js";
+import { handleRequestEnvelope, handleUploadDispatchEnvelope } from "./m1-handlers-upload.js";
 import type {
   ActionExecutorPort,
   AttachmentCoordinatorPort,
@@ -43,37 +73,6 @@ import {
   type WindowsApiLike,
 } from "./tab-handlers.js";
 import { type OverlaySuppressor, TargetResolver } from "./target-resolver.js";
-import {
-  abortAllRequests,
-  abortMatchingSessionRequests,
-  abortRequestsForHandoff,
-  handleCancelEnvelope,
-  handleClientDisconnectedEnvelope,
-  handleSessionClosedEnvelope,
-  handleTabRemovedImpl,
-  handleTopFrameCommittedImpl,
-  sweepExpiredLeasesImpl,
-} from "./m1-handlers-lifecycle.js";
-import { reconcileTargetsAndLeases } from "./m1-handlers-reconcile.js";
-import {
-  DEFAULT_NAVIGATION_TIMEOUT_MS,
-  DEFAULT_SCREENSHOT_TIMEOUT_MS,
-  type InFlightRequest,
-  type M1HandlersOptions,
-  type M1SharedDeps,
-  type RequestCategory,
-  type RequestDispatchContext,
-  type TopFrameCommitRecord,
-  type WebNavigationApiLike,
-  assertLeaseOwnership,
-  assertRequestMutationAllowed,
-  assertRequestNotPaused,
-  buildTabRuntimeState,
-  defaultRandomHex,
-  getM4GateForEnvelope,
-  inFlightKey,
-} from "./m1-handlers-shared.js";
-import { handleRequestEnvelope, handleUploadDispatchEnvelope } from "./m1-handlers-upload.js";
 
 export {
   AGY_TAB_GROUP_COLOR,
@@ -178,6 +177,7 @@ export class M1Handlers {
   private readonly lastTopFrameCommitByTab = new Map<number, TopFrameCommitRecord>();
 
   constructor(options: M1HandlersOptions) {
+    const defaults = resolveM1HandlerDefaults(options);
     this.policy = options.policy;
     this.debuggerTransport = options.debuggerTransport;
     this.targetResolver =
@@ -210,26 +210,25 @@ export class M1Handlers {
     this.onTabClaimed = options.onTabClaimed;
     this.onTabReleased = options.onTabReleased;
     this.onLeaseChanged = options.onLeaseChanged;
-    this.tabsApi = options.tabsApi ?? globalThis.chrome?.tabs;
-    this.tabGroupsApi = options.tabGroupsApi ?? globalThis.chrome?.tabGroups;
-    this.windowsApi = options.windowsApi ?? globalThis.chrome?.windows;
-    this.webNavigationApi = options.webNavigationApi ?? globalThis.chrome?.webNavigation;
+    this.tabsApi = defaults.tabsApi;
+    this.tabGroupsApi = defaults.tabGroupsApi;
+    this.windowsApi = defaults.windowsApi;
+    this.webNavigationApi = defaults.webNavigationApi;
     this.onLeaseExpiryScheduled = options.onLeaseExpiryScheduled;
     this.onSessionDisplaced = options.onSessionDisplaced;
     this.getIdentity = options.getIdentity;
-    this.getHostGeneration = options.getHostGeneration ?? (() => null);
-    this.isConnected = options.isConnected ?? (() => false);
-    this.externalIsPaused = options.isPaused ?? (() => false);
-    this.getAutonomyMode = options.getAutonomyMode ?? (() => "confirm_sensitive");
-    this.getActiveDialogs = options.getActiveDialogs ?? (() => []);
-    this.getPendingApprovals = options.getPendingApprovals ?? (() => []);
-    this.useTabGroup = options.useTabGroup ?? true;
-    this.screenshotTimeoutMs = options.screenshotTimeoutMs ?? DEFAULT_SCREENSHOT_TIMEOUT_MS;
-    this.screenshotOrphanCeilingMs =
-      options.screenshotOrphanCeilingMs ?? Math.min(2_000, this.screenshotTimeoutMs);
-    this.navigationTimeoutMs = options.navigationTimeoutMs ?? DEFAULT_NAVIGATION_TIMEOUT_MS;
-    this.now = options.now ?? (() => Date.now());
-    this.randomHex = options.randomHex ?? defaultRandomHex;
+    this.getHostGeneration = defaults.getHostGeneration;
+    this.isConnected = defaults.isConnected;
+    this.externalIsPaused = defaults.externalIsPaused;
+    this.getAutonomyMode = defaults.getAutonomyMode;
+    this.getActiveDialogs = defaults.getActiveDialogs;
+    this.getPendingApprovals = defaults.getPendingApprovals;
+    this.useTabGroup = defaults.useTabGroup;
+    this.screenshotTimeoutMs = defaults.screenshotTimeoutMs;
+    this.screenshotOrphanCeilingMs = defaults.screenshotOrphanCeilingMs;
+    this.navigationTimeoutMs = defaults.navigationTimeoutMs;
+    this.now = defaults.now;
+    this.randomHex = defaults.randomHex;
   }
 
   private isEffectivelyPaused(): boolean {
@@ -284,61 +283,20 @@ export class M1Handlers {
   }
 
   private getTabHandlerDeps() {
-    const shared = this.getSharedDeps();
-    return {
-      policy: this.policy,
-      debuggerTransport: this.debuggerTransport,
-      attachmentCoordinator: this.attachmentCoordinator,
-      tabsApi: this.tabsApi,
+    return buildTabHandlerDepsFromShared(this.getSharedDeps(), {
       tabGroupsApi: this.tabGroupsApi,
       windowsApi: this.windowsApi,
-      targetResolver: this.targetResolver,
-      getIdentity: this.getIdentity,
-      isEffectivelyPaused: () => this.isEffectivelyPaused(),
-      assertMutationAllowed: (signal: AbortSignal) => assertRequestMutationAllowed(shared, signal),
-      assertOwnership: (tabId: number, env: Extract<Envelope, { kind: "request" }>) =>
-        assertLeaseOwnership(shared, tabId, env),
-      buildRuntimeState: (tabId: number, executing?: boolean) =>
-        buildTabRuntimeState(shared, tabId, executing),
       useTabGroup: this.useTabGroup,
       agyGroupIdByWindow: this.agyGroupIdByWindow,
-      tabClaimLocks: this.tabClaimLocks,
-      now: this.now,
       randomHex: this.randomHex,
-      onSessionDisplaced: this.onSessionDisplaced,
-      abortSessionRequests: (
-        csId: string,
-        sess: string,
-        reason: string,
-        options?: { tabId?: number; excludeRequestId?: string },
-      ) => this.abortSessionRequests(csId, sess, reason, options),
-      getM4GateForEnv: (env: Extract<Envelope, { kind: "request" }>) =>
-        getM4GateForEnvelope(shared, env),
-      getTabAuthorityRevision: (tabId: number) =>
-        this.humanHandoff?.getTabAuthorityRevision(tabId) ?? 0,
-      isTabBlocked: (tabId: number) => this.humanHandoff?.isAdmissionBlocked(tabId) === true,
-      redactor: this.redactor,
+      abortSessionRequests: (csId, sess, reason, options) =>
+        this.abortSessionRequests(csId, sess, reason, options),
       onTabClaimed: this.onTabClaimed,
-      onTabReleased: this.onTabReleased,
-      onLeaseChanged: this.onLeaseChanged,
-    };
+    });
   }
 
   private getReadHandlerDeps() {
-    const shared = this.getSharedDeps();
-    return {
-      policy: this.policy,
-      debuggerTransport: this.debuggerTransport,
-      tabsApi: this.tabsApi,
-      targetResolver: this.targetResolver,
-      attachmentCoordinator: this.attachmentCoordinator,
-      dialogCoordinator: this.dialogCoordinator,
-      tabScheduler: this.tabScheduler,
-      isEffectivelyPaused: () => this.isEffectivelyPaused(),
-      assertNotPaused: () => assertRequestNotPaused(shared),
-      assertMutationAllowed: (signal: AbortSignal) => assertRequestMutationAllowed(shared, signal),
-      assertOwnership: (tabId: number, env: Extract<Envelope, { kind: "request" }>) =>
-        assertLeaseOwnership(shared, tabId, env),
+    return buildReadHandlerDepsFromShared(this.getSharedDeps(), {
       activeScreenshotsByTab: this.activeScreenshotsByTab,
       inFlightCaptureTabs: this.inFlightCaptureTabs,
       screenshotGate: this.screenshotGate,
@@ -346,9 +304,7 @@ export class M1Handlers {
       screenshotOrphanCeilingMs: this.screenshotOrphanCeilingMs,
       getScreenshotDefaults: this.getScreenshotDefaults,
       overlaySuppressor: this.overlaySuppressor,
-      redactor: this.redactor,
-      now: this.now,
-    };
+    });
   }
 
   public isRequestInFlight(requestId: string, portGeneration?: number): boolean {
@@ -392,7 +348,7 @@ export class M1Handlers {
    * (`frameId === 0`) or root CDP `Page.frameNavigated` (`!parentId`), deduplicating
    * cross-source twin events for the same `(tabId, urlWithoutHash)` within 500ms.
    */
-  public async handleTopFrameCommitted(
+  public handleTopFrameCommitted(
     tabId: number,
     url: string,
     source: "webnav" | "cdp",
@@ -405,11 +361,11 @@ export class M1Handlers {
     this.tabScheduler?.onEmergencyStop();
   }
 
-  public async handleTabRemoved(tabId: number): Promise<void> {
+  public handleTabRemoved(tabId: number): Promise<void> {
     return handleTabRemovedImpl(this.getSharedDeps(), tabId);
   }
 
-  public async sweepExpiredLeases(
+  public sweepExpiredLeases(
     onLeaseExpired?: (lease: LeaseRecord) => void,
   ): Promise<LeaseRecord[]> {
     return sweepExpiredLeasesImpl(this.getSharedDeps(), onLeaseExpired);
@@ -420,7 +376,7 @@ export class M1Handlers {
    * Propagates `getTargets()` errors so `NativeBridge` retries rather than
    * treating a transient failure as an empty target list.
    */
-  public async reconcile(
+  public reconcile(
     isHostRestart = false,
     isPortCurrent?: () => boolean,
   ): Promise<void> {
@@ -437,20 +393,12 @@ export class M1Handlers {
   ): Promise<Envelope | null> {
     switch (env.kind) {
       case "ping":
-        return {
-          v: 1,
-          kind: "pong",
-          id: env.id,
-          timestampMs: this.now(),
-        };
-
+        return { v: 1, kind: "pong", id: env.id, timestampMs: this.now() };
       case "pong":
         return null;
-
       case "cancel":
         handleCancelEnvelope(this.inFlight, env, ctx);
         return null;
-
       case "resume_sessions_request": {
         const resumed = await this.policy.resumeClaims(
           env.clientSessionId,
@@ -465,21 +413,16 @@ export class M1Handlers {
           resumed,
         };
       }
-
       case "client_disconnected":
         await handleClientDisconnectedEnvelope(this.getSharedDeps(), env);
         return null;
-
       case "session_closed":
         await handleSessionClosedEnvelope(this.getSharedDeps(), env);
         return null;
-
       case "request":
         return handleRequestEnvelope(this.getSharedDeps(), env, ctx);
-
       case "upload_dispatch":
         return handleUploadDispatchEnvelope(this.getSharedDeps(), env, ctx);
-
       default:
         return null;
     }

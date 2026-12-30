@@ -133,31 +133,9 @@ fn handle_invalid_client_frame(
         error = %err,
         "rejecting invalid inbound IPC envelope"
     );
-    match envelope {
-        Envelope::Request(req) => {
-            send_error_response(
-                connection_id,
-                client_session_id,
-                req.id,
-                err,
-                nmh_writer,
-                correlation,
-                clients,
-                staging,
-            );
-        }
-        Envelope::UploadDispatch(upload) => {
-            send_error_response(
-                connection_id,
-                client_session_id,
-                upload.id,
-                err,
-                nmh_writer,
-                correlation,
-                clients,
-                staging,
-            );
-        }
+    let error_id = match envelope {
+        Envelope::Request(req) => Some(req.id),
+        Envelope::UploadDispatch(upload) => Some(upload.id),
         Envelope::StageFilesRequest(stage) => {
             send_stage_error(
                 connection_id,
@@ -169,9 +147,49 @@ fn handle_invalid_client_frame(
                 clients,
                 staging,
             );
+            return;
         }
-        _ => {}
+        _ => None,
+    };
+    if let Some(id) = error_id {
+        send_error_response(
+            connection_id,
+            client_session_id,
+            id,
+            err,
+            nmh_writer,
+            correlation,
+            clients,
+            staging,
+        );
     }
+}
+
+fn validate_client_request_scope(
+    req: &RequestEnvelope,
+    expected_profile_id: &ProfileId,
+) -> Result<(), ProtocolError> {
+    if req.connection_id.is_some() {
+        return Err(ProtocolError::new(
+            ErrorCode::InvalidParams,
+            "IPC client request must not supply connectionId",
+            false,
+            Outcome::NotStarted,
+        ));
+    }
+    if let Some(ref requested) = req.profile_id
+        && requested != expected_profile_id
+    {
+        return Err(ProtocolError::new(
+            ErrorCode::ProfileNotFound,
+            format!(
+                "requested profileId {requested} does not match connected profile {expected_profile_id}"
+            ),
+            false,
+            Outcome::NotStarted,
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -186,40 +204,12 @@ fn handle_client_request(
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
 ) {
-    if req.connection_id.is_some() {
+    if let Err(err) = validate_client_request_scope(&req, expected_profile_id) {
         send_error_response(
             connection_id,
             client_session_id,
             req.id,
-            ProtocolError::new(
-                ErrorCode::InvalidParams,
-                "IPC client request must not supply connectionId",
-                false,
-                Outcome::NotStarted,
-            ),
-            nmh_writer,
-            correlation,
-            clients,
-            staging,
-        );
-        return;
-    }
-
-    if let Some(ref requested) = req.profile_id
-        && requested != expected_profile_id
-    {
-        send_error_response(
-            connection_id,
-            client_session_id,
-            req.id,
-            ProtocolError::new(
-                ErrorCode::ProfileNotFound,
-                format!(
-                    "requested profileId {requested} does not match connected profile {expected_profile_id}"
-                ),
-                false,
-                Outcome::NotStarted,
-            ),
+            err,
             nmh_writer,
             correlation,
             clients,
@@ -332,51 +322,41 @@ fn handle_client_upload_request(
         deadline_ms,
         approval_continuation,
     } = upload;
-    let Some(session) = session else {
-        send_error_response(
-            connection_id,
-            client_session_id,
-            original_id,
+    let preparation: Result<
+        (
+            agy_protocol::SessionHandle,
+            crate::correlation::RegisteredRequest,
+        ),
+        ProtocolError,
+    > = (|| {
+        let session = session.ok_or_else(|| {
             ProtocolError::new(
                 ErrorCode::InvalidParams,
                 "browser_upload_files requires an active session handle",
                 false,
                 Outcome::NotStarted,
-            ),
-            nmh_writer,
-            correlation,
-            clients,
-            staging,
-        );
-        return;
-    };
-    if staging.store.is_none() {
-        send_error_response(
-            connection_id,
-            client_session_id,
-            original_id,
-            ProtocolError::new(
+            )
+        })?;
+        if staging.store.is_none() {
+            return Err(ProtocolError::new(
                 ErrorCode::FileAccessDenied,
                 "file staging store is not initialized",
                 false,
                 Outcome::NotStarted,
-            ),
-            nmh_writer,
-            correlation,
-            clients,
-            staging,
-        );
-        return;
-    }
-    let reg = match correlation.register_upload_dispatch_at(
-        connection_id.clone(),
-        client_session_id.to_owned(),
-        original_id.clone(),
-        session.clone(),
-        received_at,
-        deadline_ms.get(),
-    ) {
-        Ok(reg) => reg,
+            ));
+        }
+        let reg = correlation.register_upload_dispatch_at(
+            connection_id.clone(),
+            client_session_id.to_owned(),
+            original_id.clone(),
+            session.clone(),
+            received_at,
+            deadline_ms.get(),
+        )?;
+        Ok((session, reg))
+    })();
+    let (session, reg) = match preparation {
+        Ok(res) => res,
         Err(err) => {
             send_error_response(
                 connection_id,
@@ -436,55 +416,50 @@ fn handle_client_cancel(
     };
     // Queued `browser_upload_files` dispatches are already reserved in `correlation`
     // but have not been enqueued onto the NMH writer yet.
-    if let Some(pos) = staging.pending_upload_dispatches.iter().position(|w| {
+    let cancelled = if let Some(pos) = staging.pending_upload_dispatches.iter().position(|w| {
         w.forwarding_id == fwd_id
             && &w.connection_id == connection_id
             && w.client_session_id == client_session_id
     }) {
         let removed = staging.pending_upload_dispatches.remove(pos).unwrap();
         correlation.remove_by_forwarding_id(&removed.forwarding_id);
-        send_error_response(
-            &removed.connection_id,
-            &removed.client_session_id,
+        Some((
+            removed.connection_id,
+            removed.client_session_id,
             removed.request_id,
-            ProtocolError::new(
-                ErrorCode::Cancelled,
-                "upload dispatch cancelled before policy update completed",
-                false,
-                Outcome::NotStarted,
-            ),
+            "upload dispatch cancelled before policy update completed",
+        ))
+    } else if nmh_writer.cancel_normal_by_forwarding_id(&fwd_id) {
+        // Remove directly from the unsent NMH normal queue if it has not been dequeued yet.
+        let Some(removed) = correlation.remove_by_forwarding_id(&fwd_id) else {
+            return;
+        };
+        if removed.is_upload_dispatch
+            && let Some(ref store) = staging.store
+        {
+            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+            guard.settle_unsent_cancel(&fwd_id);
+        }
+        Some((
+            connection_id.clone(),
+            client_session_id.to_owned(),
+            removed.original_id,
+            "request cancelled before transmission to extension",
+        ))
+    } else {
+        None
+    };
+    if let Some((conn_id, sess_id, req_id, message)) = cancelled {
+        send_error_response(
+            &conn_id,
+            &sess_id,
+            req_id,
+            ProtocolError::new(ErrorCode::Cancelled, message, false, Outcome::NotStarted),
             nmh_writer,
             correlation,
             clients,
             staging,
         );
-        return;
-    }
-    // Remove directly from the unsent NMH normal queue if it has not been dequeued yet.
-    if nmh_writer.cancel_normal_by_forwarding_id(&fwd_id) {
-        if let Some(removed) = correlation.remove_by_forwarding_id(&fwd_id) {
-            if removed.is_upload_dispatch
-                && let Some(ref store) = staging.store
-            {
-                let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-                guard.settle_unsent_cancel(&fwd_id);
-            }
-            send_error_response(
-                connection_id,
-                client_session_id,
-                removed.original_id,
-                ProtocolError::new(
-                    ErrorCode::Cancelled,
-                    "request cancelled before transmission to extension",
-                    false,
-                    Outcome::NotStarted,
-                ),
-                nmh_writer,
-                correlation,
-                clients,
-                staging,
-            );
-        }
         return;
     }
     cancel.request_id = fwd_id;
@@ -503,31 +478,19 @@ fn cancel_local_stage_request(
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
 ) {
-    if let Some(pos) = staging.pending_stage_requests.iter().position(|w| {
+    let cancelled = if let Some(pos) = staging.pending_stage_requests.iter().position(|w| {
         &w.connection_id == connection_id
             && w.client_session_id == client_session_id
             && w.request_id == request_id
     }) {
         let removed = staging.pending_stage_requests.remove(pos).unwrap();
-        correlation.release_local_stage_request(&removed.connection_id, &removed.request_id);
-        send_stage_error(
-            &removed.connection_id,
-            &removed.client_session_id,
+        Some((
+            removed.connection_id,
+            removed.client_session_id,
             removed.request_id,
-            ProtocolError::new(
-                ErrorCode::Cancelled,
-                "file staging cancelled before worker start",
-                false,
-                Outcome::NotStarted,
-            ),
-            nmh_writer,
-            correlation,
-            clients,
-            staging,
-        );
-        return;
-    }
-    if let Some(task) = staging.active_tasks.values_mut().find(|t| {
+            "file staging cancelled before worker start",
+        ))
+    } else if let Some(task) = staging.active_tasks.values_mut().find(|t| {
         &t.connection_id == connection_id
             && t.client_session_id == client_session_id
             && t.request_id == request_id
@@ -537,18 +500,22 @@ fn cancel_local_stage_request(
     }) {
         task.cancelled = true;
         task.cancel.cancel();
-        let req_id = task.request_id.clone();
-        correlation.release_local_stage_request(connection_id, &req_id);
+        Some((
+            connection_id.clone(),
+            client_session_id.to_owned(),
+            task.request_id.clone(),
+            "file staging cancelled by client",
+        ))
+    } else {
+        None
+    };
+    if let Some((conn_id, sess_id, req_id, message)) = cancelled {
+        correlation.release_local_stage_request(&conn_id, &req_id);
         send_stage_error(
-            connection_id,
-            client_session_id,
+            &conn_id,
+            &sess_id,
             req_id,
-            ProtocolError::new(
-                ErrorCode::Cancelled,
-                "file staging cancelled by client",
-                false,
-                Outcome::NotStarted,
-            ),
+            ProtocolError::new(ErrorCode::Cancelled, message, false, Outcome::NotStarted),
             nmh_writer,
             correlation,
             clients,
@@ -574,29 +541,21 @@ fn handle_client_stage_request(
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
 ) {
-    if staging.store.is_none() {
-        send_stage_error(
-            connection_id,
-            client_session_id,
-            stage.id,
-            ProtocolError::new(
-                ErrorCode::FileAccessDenied,
-                "file staging store is not initialized",
-                false,
-                Outcome::NotStarted,
-            ),
-            nmh_writer,
-            correlation,
-            clients,
-            staging,
-        );
-        return;
-    }
-    if let Err(err) = correlation.register_local_stage_request(
-        connection_id.clone(),
-        client_session_id.to_owned(),
-        stage.id.clone(),
-    ) {
+    let reserve_res = if staging.store.is_none() {
+        Err(ProtocolError::new(
+            ErrorCode::FileAccessDenied,
+            "file staging store is not initialized",
+            false,
+            Outcome::NotStarted,
+        ))
+    } else {
+        correlation.register_local_stage_request(
+            connection_id.clone(),
+            client_session_id.to_owned(),
+            stage.id.clone(),
+        )
+    };
+    if let Err(err) = reserve_res {
         send_stage_error(
             connection_id,
             client_session_id,

@@ -181,59 +181,34 @@ impl ClientAccounting {
         if guard.closed {
             return false;
         }
-        match pool {
-            BudgetPool::Control => {
-                let Some(next_client) = guard.control.checked_add(byte_len) else {
-                    return false;
-                };
-                if next_client > self.global.limits.control_per_client {
-                    return false;
-                }
-                if !try_add_global(
-                    &self.global.control_global,
-                    byte_len,
-                    self.global.limits.control_global,
-                ) {
-                    return false;
-                }
-                guard.control = next_client;
-                true
-            }
-            BudgetPool::BulkResponse => {
-                let Some(next_client) = guard.bulk.checked_add(byte_len) else {
-                    return false;
-                };
-                if next_client > self.global.limits.bulk_per_client {
-                    return false;
-                }
-                if !try_add_global(
-                    &self.global.bulk_global,
-                    byte_len,
-                    self.global.limits.bulk_global,
-                ) {
-                    return false;
-                }
-                guard.bulk = next_client;
-                true
-            }
-            BudgetPool::BulkEvent => {
-                let Some(next_client) = guard.bulk.checked_add(byte_len) else {
-                    return false;
-                };
-                if next_client > self.global.limits.event_soft_per_client {
-                    return false;
-                }
-                if !try_add_global(
-                    &self.global.bulk_global,
-                    byte_len,
-                    self.global.limits.event_soft_global,
-                ) {
-                    return false;
-                }
-                guard.bulk = next_client;
-                true
-            }
+        let (client_cur, client_limit, global_counter, global_limit) = match pool {
+            BudgetPool::Control => (
+                &mut guard.control,
+                self.global.limits.control_per_client,
+                self.global.control_global.as_ref(),
+                self.global.limits.control_global,
+            ),
+            BudgetPool::BulkResponse => (
+                &mut guard.bulk,
+                self.global.limits.bulk_per_client,
+                self.global.bulk_global.as_ref(),
+                self.global.limits.bulk_global,
+            ),
+            BudgetPool::BulkEvent => (
+                &mut guard.bulk,
+                self.global.limits.event_soft_per_client,
+                self.global.bulk_global.as_ref(),
+                self.global.limits.event_soft_global,
+            ),
+        };
+        let Some(next_client) = client_cur.checked_add(byte_len) else {
+            return false;
+        };
+        if next_client > client_limit || !try_add_global(global_counter, byte_len, global_limit) {
+            return false;
         }
+        *client_cur = next_client;
+        true
     }
 
     fn release(&self, pool: BudgetPool, byte_len: usize) {
@@ -324,203 +299,42 @@ impl ClientHandle {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (mut read_half, mut write_half) = tokio::io::split(stream);
-        let (control_tx, mut control_rx) =
+        let (read_half, write_half) = tokio::io::split(stream);
+        let (control_tx, control_rx) =
             mpsc::channel::<OutboundFrame>(CLIENT_CONTROL_CHANNEL_CAPACITY);
-        let (response_tx, mut response_rx) =
+        let (response_tx, response_rx) =
             mpsc::channel::<OutboundFrame>(CLIENT_RESPONSE_CHANNEL_CAPACITY);
-        let (event_tx, mut event_rx) =
-            mpsc::channel::<OutboundFrame>(CLIENT_EVENT_CHANNEL_CAPACITY);
+        let (event_tx, event_rx) = mpsc::channel::<OutboundFrame>(CLIENT_EVENT_CHANNEL_CAPACITY);
 
         let accounting = Arc::new(ClientAccounting::new(global_budgets));
         let disconnect_sent = Arc::new(AtomicBool::new(false));
         let cancel = CancellationToken::new();
 
         // Reader task: stamps `received_at` immediately upon decode.
-        let r_conn_id = connection_id.clone();
-        let r_sess_id = client_session_id.clone();
-        let r_inbound_tx = inbound_tx;
-        let r_disconnect_tx = disconnect_tx.clone();
-        let r_disconnect_sent = Arc::clone(&disconnect_sent);
-        let r_accounting = Arc::clone(&accounting);
-        let r_cancel = cancel.clone();
-        let reader_task = tokio::spawn(async move {
-            let reason = loop {
-                tokio::select! {
-                    biased;
-                    _ = r_cancel.cancelled() => {
-                        break "connection closed".to_owned();
-                    }
-                    res = read_frame_async::<_, Envelope>(&mut read_half, MAX_IPC_FRAME_BYTES) => {
-                        match res {
-                            Ok(Some(envelope)) => {
-                                let received_at = Instant::now();
-                                if r_inbound_tx
-                                    .send(ClientInboundMessage {
-                                        connection_id: r_conn_id.clone(),
-                                        client_session_id: r_sess_id.clone(),
-                                        received_at,
-                                        envelope: Box::new(envelope),
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    break "broker stopped".to_owned();
-                                }
-                            }
-                            Ok(None) => {
-                                break "client closed connection".to_owned();
-                            }
-                            Err(err) => {
-                                warn!(
-                                    connection_id = %r_conn_id,
-                                    error = %err,
-                                    "ipc client reader error"
-                                );
-                                break format!("ipc read error: {err}");
-                            }
-                        }
-                    }
-                }
-            };
-            r_accounting.close_and_release_all();
-            r_cancel.cancel();
-            emit_disconnect_once(
-                &r_disconnect_sent,
-                &r_disconnect_tx,
-                r_conn_id,
-                r_sess_id,
-                reason,
-            );
-        });
+        let reader_task = tokio::spawn(run_client_reader(ReaderTaskArgs {
+            read_half,
+            connection_id: connection_id.clone(),
+            client_session_id: client_session_id.clone(),
+            inbound_tx,
+            disconnect_tx: disconnect_tx.clone(),
+            disconnect_sent: Arc::clone(&disconnect_sent),
+            accounting: Arc::clone(&accounting),
+            cancel: cancel.clone(),
+        }));
 
         // Writer task: strict priority `control` > `response` > `event`.
-        let w_conn_id = connection_id.clone();
-        let w_sess_id = client_session_id.clone();
-        let w_accounting = Arc::clone(&accounting);
-        let w_disconnect_tx = disconnect_tx;
-        let w_disconnect_sent = Arc::clone(&disconnect_sent);
-        let w_cancel = cancel.clone();
-        let writer_task = tokio::spawn(async move {
-            let _budget_guard = BudgetGuard {
-                accounting: Arc::clone(&w_accounting),
-            };
-            let mut control_open = true;
-            let mut response_open = true;
-            let mut event_open = true;
-
-            loop {
-                // Non-blocking priority check first.
-                let popped = if control_open {
-                    match control_rx.try_recv() {
-                        Ok(item) => Some((BudgetPool::Control, item)),
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
-                            control_open = false;
-                            continue;
-                        }
-                        Err(mpsc::error::TryRecvError::Empty) => None,
-                    }
-                } else {
-                    None
-                };
-                let popped = popped.or_else(|| {
-                    if response_open {
-                        match response_rx.try_recv() {
-                            Ok(item) => Some((BudgetPool::BulkResponse, item)),
-                            Err(mpsc::error::TryRecvError::Disconnected) => {
-                                response_open = false;
-                                None
-                            }
-                            Err(mpsc::error::TryRecvError::Empty) => None,
-                        }
-                    } else {
-                        None
-                    }
-                });
-
-                let next_frame = if let Some(item) = popped {
-                    Some(item)
-                } else if !control_open && !response_open && !event_open {
-                    break;
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = w_cancel.cancelled() => break,
-                        item = control_rx.recv(), if control_open => match item {
-                            Some(frame) => Some((BudgetPool::Control, frame)),
-                            None => {
-                                control_open = false;
-                                continue;
-                            }
-                        },
-                        item = response_rx.recv(), if response_open => match item {
-                            Some(frame) => Some((BudgetPool::BulkResponse, frame)),
-                            None => {
-                                response_open = false;
-                                continue;
-                            }
-                        },
-                        item = event_rx.recv(), if event_open => match item {
-                            Some(frame) => Some((BudgetPool::BulkEvent, frame)),
-                            None => {
-                                event_open = false;
-                                continue;
-                            }
-                        },
-                    }
-                };
-
-                let Some((pool, frame)) = next_frame else {
-                    break;
-                };
-
-                w_accounting.release(pool, frame.byte_len);
-
-                let write_res = tokio::select! {
-                    biased;
-                    _ = w_cancel.cancelled() => break,
-                    res = tokio::time::timeout(
-                        CLIENT_WRITE_TIMEOUT,
-                        write_frame_async(&mut write_half, &frame.envelope, MAX_IPC_FRAME_BYTES),
-                    ) => res,
-                };
-
-                match write_res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        debug!(
-                            connection_id = %w_conn_id,
-                            error = %err,
-                            "ipc client write failed; cancelling reader"
-                        );
-                        w_cancel.cancel();
-                        emit_disconnect_once(
-                            &w_disconnect_sent,
-                            &w_disconnect_tx,
-                            w_conn_id.clone(),
-                            w_sess_id.clone(),
-                            format!("ipc write error: {err}"),
-                        );
-                        break;
-                    }
-                    Err(_elapsed) => {
-                        warn!(
-                            connection_id = %w_conn_id,
-                            "ipc client write timed out; disconnecting slow peer"
-                        );
-                        w_cancel.cancel();
-                        emit_disconnect_once(
-                            &w_disconnect_sent,
-                            &w_disconnect_tx,
-                            w_conn_id.clone(),
-                            w_sess_id.clone(),
-                            "ipc write timed out".to_owned(),
-                        );
-                        break;
-                    }
-                }
-            }
-        });
+        let writer_task = tokio::spawn(run_client_writer(WriterTaskArgs {
+            write_half,
+            connection_id: connection_id.clone(),
+            client_session_id: client_session_id.clone(),
+            control_rx,
+            response_rx,
+            event_rx,
+            accounting: Arc::clone(&accounting),
+            disconnect_tx,
+            disconnect_sent: Arc::clone(&disconnect_sent),
+            cancel: cancel.clone(),
+        }));
 
         Self {
             connection_id,
@@ -536,93 +350,70 @@ impl ClientHandle {
         }
     }
 
-    /// Try to enqueue a small critical control frame (`pong`, `session_closed`,
-    /// `host.draining`, `session.paused`, `session.resumed`, `dialog.opened`,
-    /// `dialog.closed`, compact errors) on the reserved `2 MiB / 6 MiB` control lane.
-    pub fn try_send_control(&self, envelope: Envelope) -> bool {
+    fn try_send_on_lane(
+        &self,
+        pool: BudgetPool,
+        tx: &mpsc::Sender<OutboundFrame>,
+        envelope: Envelope,
+    ) -> bool {
         if self.accounting.is_closed() {
             return false;
         }
         let Some(byte_len) = validate_outbound_ipc(&envelope) else {
             return false;
         };
-        if !self.accounting.reserve(BudgetPool::Control, byte_len) {
-            warn!(
-                connection_id = %self.connection_id,
-                bytes = byte_len,
-                "ipc client reserved control byte budget exceeded"
-            );
+        if !self.accounting.reserve(pool, byte_len) {
+            match pool {
+                BudgetPool::Control => warn!(
+                    connection_id = %self.connection_id,
+                    bytes = byte_len,
+                    "ipc client reserved control byte budget exceeded"
+                ),
+                BudgetPool::BulkResponse => warn!(
+                    connection_id = %self.connection_id,
+                    bytes = byte_len,
+                    "ipc client bulk response budget exceeded"
+                ),
+                BudgetPool::BulkEvent => debug!(
+                    connection_id = %self.connection_id,
+                    "dropping broadcast event for slow client (event soft cap full)"
+                ),
+            }
             return false;
         }
-        match self
-            .control_tx
-            .try_send(OutboundFrame { envelope, byte_len })
-        {
+        match tx.try_send(OutboundFrame { envelope, byte_len }) {
             Ok(()) => true,
             Err(_) => {
-                self.accounting.release(BudgetPool::Control, byte_len);
+                self.accounting.release(pool, byte_len);
+                if matches!(pool, BudgetPool::BulkEvent) {
+                    debug!(
+                        connection_id = %self.connection_id,
+                        "dropping broadcast event for slow client (event channel full)"
+                    );
+                }
                 false
             }
         }
+    }
+
+    /// Try to enqueue a small critical control frame (`pong`, `session_closed`,
+    /// `host.draining`, `session.paused`, `session.resumed`, `dialog.opened`,
+    /// `dialog.closed`, compact errors) on the reserved `2 MiB / 6 MiB` control lane.
+    pub fn try_send_control(&self, envelope: Envelope) -> bool {
+        self.try_send_on_lane(BudgetPool::Control, &self.control_tx, envelope)
     }
 
     /// Try to enqueue a command or staging response on the `30 MiB / 90 MiB`
     /// bulk pool (can consume the `9 MiB / 27 MiB` headroom reserved above the
     /// event soft cap).
     pub fn try_send_response(&self, envelope: Envelope) -> bool {
-        if self.accounting.is_closed() {
-            return false;
-        }
-        let Some(byte_len) = validate_outbound_ipc(&envelope) else {
-            return false;
-        };
-        if !self.accounting.reserve(BudgetPool::BulkResponse, byte_len) {
-            warn!(
-                connection_id = %self.connection_id,
-                bytes = byte_len,
-                "ipc client bulk response budget exceeded"
-            );
-            return false;
-        }
-        match self
-            .response_tx
-            .try_send(OutboundFrame { envelope, byte_len })
-        {
-            Ok(()) => true,
-            Err(_) => {
-                self.accounting.release(BudgetPool::BulkResponse, byte_len);
-                false
-            }
-        }
+        self.try_send_on_lane(BudgetPool::BulkResponse, &self.response_tx, envelope)
     }
 
     /// Try to enqueue a droppable non-critical browser event inside the
     /// `21 MiB / 63 MiB` soft cap of the bulk pool.
     pub fn try_send_event(&self, envelope: Envelope) -> bool {
-        if self.accounting.is_closed() {
-            return false;
-        }
-        let Some(byte_len) = validate_outbound_ipc(&envelope) else {
-            return false;
-        };
-        if !self.accounting.reserve(BudgetPool::BulkEvent, byte_len) {
-            debug!(
-                connection_id = %self.connection_id,
-                "dropping broadcast event for slow client (event soft cap full)"
-            );
-            return false;
-        }
-        match self.event_tx.try_send(OutboundFrame { envelope, byte_len }) {
-            Ok(()) => true,
-            Err(_) => {
-                self.accounting.release(BudgetPool::BulkEvent, byte_len);
-                debug!(
-                    connection_id = %self.connection_id,
-                    "dropping broadcast event for slow client (event channel full)"
-                );
-                false
-            }
-        }
+        self.try_send_on_lane(BudgetPool::BulkEvent, &self.event_tx, envelope)
     }
 
     /// Cancel reader/writer tasks and release all remaining queued byte budgets immediately.
@@ -653,6 +444,183 @@ impl ClientHandle {
         cancel.cancel();
         reader_task.abort();
         accounting.close_and_release_all();
+    }
+}
+
+struct ReaderTaskArgs<R> {
+    read_half: R,
+    connection_id: ConnectionId,
+    client_session_id: String,
+    inbound_tx: mpsc::Sender<ClientInboundMessage>,
+    disconnect_tx: mpsc::UnboundedSender<ClientDisconnectNotice>,
+    disconnect_sent: Arc<AtomicBool>,
+    accounting: Arc<ClientAccounting>,
+    cancel: CancellationToken,
+}
+
+async fn run_client_reader<R>(mut args: ReaderTaskArgs<R>)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let reason = loop {
+        tokio::select! {
+            biased;
+            _ = args.cancel.cancelled() => break "connection closed".to_owned(),
+            res = read_frame_async::<_, Envelope>(&mut args.read_half, MAX_IPC_FRAME_BYTES) => {
+                match res {
+                    Ok(Some(envelope)) => {
+                        let received_at = Instant::now();
+                        let msg = ClientInboundMessage {
+                            connection_id: args.connection_id.clone(),
+                            client_session_id: args.client_session_id.clone(),
+                            received_at,
+                            envelope: Box::new(envelope),
+                        };
+                        if args.inbound_tx.send(msg).await.is_err() {
+                            break "broker stopped".to_owned();
+                        }
+                    }
+                    Ok(None) => break "client closed connection".to_owned(),
+                    Err(err) => {
+                        warn!(
+                            connection_id = %args.connection_id,
+                            error = %err,
+                            "ipc client reader error"
+                        );
+                        break format!("ipc read error: {err}");
+                    }
+                }
+            }
+        }
+    };
+    args.accounting.close_and_release_all();
+    args.cancel.cancel();
+    emit_disconnect_once(
+        &args.disconnect_sent,
+        &args.disconnect_tx,
+        args.connection_id,
+        args.client_session_id,
+        reason,
+    );
+}
+
+struct WriterTaskArgs<W> {
+    write_half: W,
+    connection_id: ConnectionId,
+    client_session_id: String,
+    control_rx: mpsc::Receiver<OutboundFrame>,
+    response_rx: mpsc::Receiver<OutboundFrame>,
+    event_rx: mpsc::Receiver<OutboundFrame>,
+    accounting: Arc<ClientAccounting>,
+    disconnect_tx: mpsc::UnboundedSender<ClientDisconnectNotice>,
+    disconnect_sent: Arc<AtomicBool>,
+    cancel: CancellationToken,
+}
+
+fn try_pop_lane(
+    rx: &mut mpsc::Receiver<OutboundFrame>,
+    open: &mut bool,
+    pool: BudgetPool,
+) -> Option<(BudgetPool, OutboundFrame)> {
+    if !*open {
+        return None;
+    }
+    match rx.try_recv() {
+        Ok(item) => Some((pool, item)),
+        Err(mpsc::error::TryRecvError::Disconnected) => {
+            *open = false;
+            None
+        }
+        Err(mpsc::error::TryRecvError::Empty) => None,
+    }
+}
+
+async fn next_outbound_frame<W>(
+    args: &mut WriterTaskArgs<W>,
+    open: &mut [bool; 3],
+) -> Option<(BudgetPool, OutboundFrame)> {
+    loop {
+        if let Some(item) = try_pop_lane(&mut args.control_rx, &mut open[0], BudgetPool::Control)
+            .or_else(|| {
+                try_pop_lane(
+                    &mut args.response_rx,
+                    &mut open[1],
+                    BudgetPool::BulkResponse,
+                )
+            })
+        {
+            return Some(item);
+        }
+        if !open[0] && !open[1] && !open[2] {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = args.cancel.cancelled() => return None,
+            item = args.control_rx.recv(), if open[0] => match item {
+                Some(frame) => return Some((BudgetPool::Control, frame)),
+                None => open[0] = false,
+            },
+            item = args.response_rx.recv(), if open[1] => match item {
+                Some(frame) => return Some((BudgetPool::BulkResponse, frame)),
+                None => open[1] = false,
+            },
+            item = args.event_rx.recv(), if open[2] => match item {
+                Some(frame) => return Some((BudgetPool::BulkEvent, frame)),
+                None => open[2] = false,
+            },
+        }
+    }
+}
+
+async fn run_client_writer<W>(mut args: WriterTaskArgs<W>)
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let _budget_guard = BudgetGuard {
+        accounting: Arc::clone(&args.accounting),
+    };
+    let mut open = [true, true, true];
+
+    while let Some((pool, frame)) = next_outbound_frame(&mut args, &mut open).await {
+        args.accounting.release(pool, frame.byte_len);
+
+        let write_res = tokio::select! {
+            biased;
+            _ = args.cancel.cancelled() => break,
+            res = tokio::time::timeout(
+                CLIENT_WRITE_TIMEOUT,
+                write_frame_async(&mut args.write_half, &frame.envelope, MAX_IPC_FRAME_BYTES),
+            ) => res,
+        };
+
+        let disconnect_reason = match write_res {
+            Ok(Ok(())) => continue,
+            Ok(Err(err)) => {
+                debug!(
+                    connection_id = %args.connection_id,
+                    error = %err,
+                    "ipc client write failed; cancelling reader"
+                );
+                format!("ipc write error: {err}")
+            }
+            Err(_elapsed) => {
+                warn!(
+                    connection_id = %args.connection_id,
+                    "ipc client write timed out; disconnecting slow peer"
+                );
+                "ipc write timed out".to_owned()
+            }
+        };
+        args.cancel.cancel();
+        emit_disconnect_once(
+            &args.disconnect_sent,
+            &args.disconnect_tx,
+            args.connection_id,
+            args.client_session_id,
+            disconnect_reason,
+        );
+        break;
     }
 }
 
@@ -725,6 +693,54 @@ mod tests {
         })
     }
 
+    fn sample_screenshot_response(id: String, data_base64: String, byte_length: u32) -> Envelope {
+        Envelope::Response(ResponseEnvelope {
+            v: PROTOCOL_VERSION_MAX,
+            id,
+            body: ResponseBody::Ok {
+                result: Box::new(CommandResponse::BrowserScreenshot(ScreenshotOutput {
+                    tab_id: 1,
+                    document_generation: DocumentGeneration::from_u64(1),
+                    format: ScreenshotFormat::Png,
+                    width: 1280,
+                    height: 720,
+                    device_pixel_ratio: 1.0,
+                    mime_type: "image/png".to_owned(),
+                    data_base64,
+                    annotated: false,
+                    byte_length,
+                })),
+            },
+        })
+    }
+
+    fn spawn_test_handle(
+        conn_id: &str,
+        session_id: &str,
+        budgets: SharedClientBudgets,
+        duplex_buf: usize,
+    ) -> (ClientHandle, tokio::io::DuplexStream) {
+        let (server_end, client_end) = tokio::io::duplex(duplex_buf);
+        let (inbound_tx, _inbound_rx) = mpsc::channel(8);
+        let (disconnect_tx, _disconnect_rx) = mpsc::unbounded_channel();
+        let handle = ClientHandle::spawn(
+            ConnectionId::new(conn_id).unwrap(),
+            session_id.to_owned(),
+            server_end,
+            inbound_tx,
+            disconnect_tx,
+            budgets,
+        );
+        (handle, client_end)
+    }
+
+    async fn abort_and_assert_zero_budgets(handle: ClientHandle, budgets: &SharedClientBudgets) {
+        handle.abort();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(budgets.control_bytes(), 0);
+        assert_eq!(budgets.bulk_bytes(), 0);
+    }
+
     #[tokio::test]
     async fn abort_releases_global_bytes_and_event_saturation_never_starves_control_or_response() {
         let budgets = SharedClientBudgets::new(LaneBudgets {
@@ -735,18 +751,8 @@ mod tests {
             event_soft_per_client: 600,
             event_soft_global: 600,
         });
-        let (server_end, _stalled_peer) = tokio::io::duplex(64);
-        let (inbound_tx, _inbound_rx) = mpsc::channel(8);
-        let (disconnect_tx, _disconnect_rx) = mpsc::unbounded_channel();
-
-        let handle = ClientHandle::spawn(
-            ConnectionId::new("conn_budget_1").unwrap(),
-            "sess-1".to_owned(),
-            server_end,
-            inbound_tx,
-            disconnect_tx,
-            budgets.clone(),
-        );
+        let (handle, _stalled_peer) =
+            spawn_test_handle("conn_budget_1", "sess-1", budgets.clone(), 64);
 
         let mut rejected_event = false;
         for i in 1..=20 {
@@ -761,50 +767,21 @@ mod tests {
         assert!(handle.try_send_control(sample_pong("ctrl-ok")));
         assert!(handle.try_send_response(sample_event(999, 512)));
 
-        handle.abort();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(budgets.control_bytes(), 0);
-        assert_eq!(budgets.bulk_bytes(), 0);
+        abort_and_assert_zero_budgets(handle, &budgets).await;
     }
 
     #[tokio::test]
     async fn bulk_pool_fits_exact_8mib_screenshot_and_multiple_responses() {
         let budgets = SharedClientBudgets::default();
-        let (server_end, mut client_end) = tokio::io::duplex(64 * 1024);
-        let (inbound_tx, _inbound_rx) = mpsc::channel(8);
-        let (disconnect_tx, _disconnect_rx) = mpsc::unbounded_channel();
-
-        let handle = ClientHandle::spawn(
-            ConnectionId::new("conn_big_resp").unwrap(),
-            "sess-big".to_owned(),
-            server_end,
-            inbound_tx,
-            disconnect_tx,
-            budgets.clone(),
-        );
+        let (handle, mut client_end) =
+            spawn_test_handle("conn_big_resp", "sess-big", budgets.clone(), 64 * 1024);
 
         // Build screenshot responses whose base64 payload matches the 8 MiB boundary (~8.39 MB JSON).
         let target_b64 = 8_388_608usize;
+        let byte_length = u32::try_from(target_b64 * 3 / 4).unwrap();
         let b64 = "A".repeat(target_b64);
         for i in 1..=3 {
-            let env = Envelope::Response(ResponseEnvelope {
-                v: PROTOCOL_VERSION_MAX,
-                id: format!("shot-{i}"),
-                body: ResponseBody::Ok {
-                    result: Box::new(CommandResponse::BrowserScreenshot(ScreenshotOutput {
-                        tab_id: 1,
-                        document_generation: DocumentGeneration::from_u64(1),
-                        format: ScreenshotFormat::Png,
-                        width: 1280,
-                        height: 720,
-                        device_pixel_ratio: 1.0,
-                        mime_type: "image/png".to_owned(),
-                        data_base64: b64.clone(),
-                        annotated: false,
-                        byte_length: u32::try_from(target_b64 * 3 / 4).unwrap(),
-                    })),
-                },
-            });
+            let env = sample_screenshot_response(format!("shot-{i}"), b64.clone(), byte_length);
             assert!(
                 handle.try_send_response(env),
                 "response #{i} (~8.39 MB) must fit inside 30 MiB bulk pool"
@@ -827,10 +804,7 @@ mod tests {
             }
         }
 
-        handle.abort();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(budgets.control_bytes(), 0);
-        assert_eq!(budgets.bulk_bytes(), 0);
+        abort_and_assert_zero_budgets(handle, &budgets).await;
     }
 
     #[test]
@@ -852,18 +826,8 @@ mod tests {
     #[tokio::test]
     async fn exact_8mib_screenshot_fits_when_event_soft_cap_is_saturated() {
         let budgets = SharedClientBudgets::default();
-        let (server_end, _stalled_peer) = tokio::io::duplex(64);
-        let (inbound_tx, _inbound_rx) = mpsc::channel(8);
-        let (disconnect_tx, _disconnect_rx) = mpsc::unbounded_channel();
-
-        let handle = ClientHandle::spawn(
-            ConnectionId::new("conn_sat_shot").unwrap(),
-            "sess-sat".to_owned(),
-            server_end,
-            inbound_tx,
-            disconnect_tx,
-            budgets.clone(),
-        );
+        let (handle, _stalled_peer) =
+            spawn_test_handle("conn_sat_shot", "sess-sat", budgets.clone(), 64);
 
         // Fill the 21 MiB event soft cap using large event frames.
         let mut rejected_event = false;
@@ -878,32 +842,16 @@ mod tests {
         // Exact 8 MiB base64 screenshot JSON (~8,388,892 bytes) MUST still fit
         // in the reserved 9 MiB bulk response headroom.
         let target_b64 = 8_388_608usize;
-        let shot = Envelope::Response(ResponseEnvelope {
-            v: PROTOCOL_VERSION_MAX,
-            id: "shot-at-cap".to_owned(),
-            body: ResponseBody::Ok {
-                result: Box::new(CommandResponse::BrowserScreenshot(ScreenshotOutput {
-                    tab_id: 1,
-                    document_generation: DocumentGeneration::from_u64(1),
-                    format: ScreenshotFormat::Png,
-                    width: 1280,
-                    height: 720,
-                    device_pixel_ratio: 1.0,
-                    mime_type: "image/png".to_owned(),
-                    data_base64: "A".repeat(target_b64),
-                    annotated: false,
-                    byte_length: u32::try_from(target_b64 * 3 / 4).unwrap(),
-                })),
-            },
-        });
+        let shot = sample_screenshot_response(
+            "shot-at-cap".to_owned(),
+            "A".repeat(target_b64),
+            u32::try_from(target_b64 * 3 / 4).unwrap(),
+        );
         assert!(
             handle.try_send_response(shot),
             "8 MiB-base64 screenshot must fit even when event soft cap is saturated"
         );
 
-        handle.abort();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(budgets.control_bytes(), 0);
-        assert_eq!(budgets.bulk_bytes(), 0);
+        abort_and_assert_zero_budgets(handle, &budgets).await;
     }
 }

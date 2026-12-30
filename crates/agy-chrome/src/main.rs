@@ -49,21 +49,12 @@ enum Commands {
         #[arg(long = "extension-id", required = true, value_delimiter = ',')]
         extension_ids: Vec<String>,
 
-        /// Browser(s) to register (defaults to detected installed browsers, or Chrome).
-        #[arg(long = "browser", value_delimiter = ',')]
-        browsers: Vec<BrowserKind>,
-
-        /// Custom browser --user-data-dir target.
-        #[arg(long)]
-        user_data_dir: Option<PathBuf>,
+        #[command(flatten)]
+        target: TargetManifestArgs,
 
         /// Path to the agy-chrome binary (defaults to the current executable).
         #[arg(long)]
         binary_path: Option<PathBuf>,
-
-        /// Override manifest output directory (useful for isolated tests).
-        #[arg(long)]
-        manifest_dir: Option<PathBuf>,
 
         /// Skip modifying Windows HKCU Registry keys.
         #[arg(long)]
@@ -76,17 +67,8 @@ enum Commands {
 
     /// Remove Native Messaging host registrations idempotently.
     Uninstall {
-        /// Browser(s) to unregister (defaults to all supported browsers).
-        #[arg(long = "browser", value_delimiter = ',')]
-        browsers: Vec<BrowserKind>,
-
-        /// Custom browser --user-data-dir target.
-        #[arg(long)]
-        user_data_dir: Option<PathBuf>,
-
-        /// Override manifest directory.
-        #[arg(long)]
-        manifest_dir: Option<PathBuf>,
+        #[command(flatten)]
+        target: TargetManifestArgs,
 
         /// Skip modifying Windows HKCU Registry keys.
         #[arg(long)]
@@ -103,13 +85,8 @@ enum Commands {
         #[arg(long = "extension-id", value_delimiter = ',')]
         extension_ids: Vec<String>,
 
-        /// Browser(s) to inspect.
-        #[arg(long = "browser", value_delimiter = ',')]
-        browsers: Vec<BrowserKind>,
-
-        /// Custom browser --user-data-dir target.
-        #[arg(long)]
-        user_data_dir: Option<PathBuf>,
+        #[command(flatten)]
+        target: TargetManifestArgs,
 
         /// Path to the agy-chrome binary (defaults to the current executable).
         #[arg(long)]
@@ -118,10 +95,6 @@ enum Commands {
         /// Override runtime directory scanned for live profiles.
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
-
-        /// Override manifest directory.
-        #[arg(long)]
-        manifest_dir: Option<PathBuf>,
 
         /// Skip reading Windows HKCU Registry keys.
         #[arg(long)]
@@ -145,6 +118,21 @@ enum Commands {
 
     /// Print version information.
     Version,
+}
+
+#[derive(Debug, Args)]
+struct TargetManifestArgs {
+    /// Browser(s) to target (defaults to detected browsers for install, or all for uninstall).
+    #[arg(long = "browser", value_delimiter = ',')]
+    browsers: Vec<BrowserKind>,
+
+    /// Custom browser --user-data-dir target.
+    #[arg(long)]
+    user_data_dir: Option<PathBuf>,
+
+    /// Override manifest directory.
+    #[arg(long)]
+    manifest_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -210,10 +198,30 @@ fn default_binary_path() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|err| format!("failed to resolve current executable: {err}"))
 }
 
+fn resolve_binary_or_default(binary_path: Option<PathBuf>) -> Result<PathBuf, String> {
+    match binary_path {
+        Some(p) => Ok(p),
+        None => default_binary_path(),
+    }
+}
+
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value)
         .map_err(|err| format!("failed to serialize JSON output: {err}"))?;
     println!("{text}");
+    Ok(())
+}
+
+fn print_or_json<T: serde::Serialize>(
+    json: bool,
+    value: &T,
+    render_text: impl FnOnce(&T),
+) -> Result<(), String> {
+    if json {
+        print_json(value)?;
+    } else {
+        render_text(value);
+    }
     Ok(())
 }
 
@@ -253,34 +261,140 @@ async fn run_profiles_mode(runtime_dir: Option<PathBuf>, json: bool) -> Result<(
     };
     let live = discover_profiles(&dirs).await;
     let candidates: Vec<_> = live.iter().map(|p| p.descriptor.to_candidate()).collect();
+    let payload = serde_json::json!({
+        "count": candidates.len(),
+        "profiles": &candidates,
+    });
+    print_or_json(json, &payload, |_| {
+        if candidates.is_empty() {
+            println!("No connected Chrome profiles found.");
+            return;
+        }
+        for entry in &candidates {
+            let label = entry.profile_label.as_deref().unwrap_or("-");
+            println!(
+                "{}  session={}  gen={}  browser={}  ext={}  label={}  pid={}",
+                entry.profile_id,
+                entry.browser_session_id,
+                entry.host_generation,
+                entry.browser_name,
+                entry.extension_version,
+                label,
+                entry.pid
+            );
+        }
+    })
+}
 
-    if json {
-        print_json(&serde_json::json!({
-            "count": candidates.len(),
-            "profiles": candidates,
-        }))?;
-        return Ok(());
-    }
+fn run_install_mode(
+    extension_ids: Vec<String>,
+    target: TargetManifestArgs,
+    binary_path: Option<PathBuf>,
+    skip_registry: bool,
+    json: bool,
+) -> Result<(), String> {
+    let bin = resolve_binary_or_default(binary_path)?;
+    let report = install_dev(&InstallOptions {
+        binary_path: bin,
+        extension_ids,
+        browsers: target.browsers,
+        user_data_dir: target.user_data_dir,
+        manifest_dir_override: target.manifest_dir,
+        skip_registry,
+    })
+    .map_err(|err| format!("install failed: {err}"))?;
 
-    if candidates.is_empty() {
-        println!("No connected Chrome profiles found.");
-        return Ok(());
-    }
-
-    for entry in &candidates {
-        let label = entry.profile_label.as_deref().unwrap_or("-");
+    print_or_json(json, &report, |report| {
         println!(
-            "{}  session={}  gen={}  browser={}  ext={}  label={}  pid={}",
-            entry.profile_id,
-            entry.browser_session_id,
-            entry.host_generation,
-            entry.browser_name,
-            entry.extension_version,
-            label,
-            entry.pid
+            "Installed {} for {} origin(s):",
+            report.host_name,
+            report.allowed_origins.len()
         );
-    }
-    Ok(())
+        for reg in &report.registrations {
+            println!(
+                "  - {}: {}",
+                reg.browser.display_name(),
+                reg.manifest_path.display()
+            );
+        }
+    })
+}
+
+fn run_uninstall_mode(
+    target: TargetManifestArgs,
+    skip_registry: bool,
+    json: bool,
+) -> Result<(), String> {
+    let report = uninstall_dev(&UninstallOptions {
+        browsers: target.browsers,
+        user_data_dir: target.user_data_dir,
+        manifest_dir_override: target.manifest_dir,
+        skip_registry,
+    })
+    .map_err(|err| format!("uninstall failed: {err}"))?;
+
+    print_or_json(json, &report, |report| {
+        println!(
+            "Removed {} manifest(s) and {} registry key(s).",
+            report.removed_manifests.len(),
+            report.removed_registry_keys.len()
+        );
+    })
+}
+
+async fn run_doctor_mode(
+    extension_ids: Vec<String>,
+    target: TargetManifestArgs,
+    binary_path: Option<PathBuf>,
+    runtime_dir: Option<PathBuf>,
+    skip_registry: bool,
+    json: bool,
+) -> Result<(), String> {
+    let bin = Some(resolve_binary_or_default(binary_path)?);
+    let runtime_dirs_override = resolve_runtime_dir(runtime_dir)?.map(|d| vec![d]);
+    let report = run_doctor(&DoctorOptions {
+        binary_path: bin,
+        expected_extension_ids: extension_ids,
+        browsers: target.browsers,
+        user_data_dir: target.user_data_dir,
+        runtime_dirs_override,
+        manifest_dir_override: target.manifest_dir,
+        skip_registry,
+    })
+    .await;
+
+    print_or_json(json, &report, |report| {
+        println!("Doctor status: {}", if report.ok { "OK" } else { "ISSUES" });
+        println!(
+            "Binary: {} (exists={}, executable={})",
+            report
+                .binary
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<none>".to_owned()),
+            report.binary.exists,
+            report.binary.executable
+        );
+        println!("NMH registrations: {}", report.nmh_registrations.len());
+        for reg in &report.nmh_registrations {
+            let status = if reg.issues.is_empty() {
+                "OK".to_owned()
+            } else {
+                reg.issues.join("; ")
+            };
+            println!(
+                "  - {}: {} ({})",
+                reg.browser.display_name(),
+                reg.manifest_path.display(),
+                status
+            );
+        }
+        println!("Live profiles: {}", report.live_profiles.count);
+        for warning in &report.warnings {
+            println!("Warning: {warning}");
+        }
+    })
 }
 
 async fn dispatch() -> Result<(), String> {
@@ -304,132 +418,33 @@ async fn dispatch() -> Result<(), String> {
         } => run_native_host_mode(origin, runtime_dir).await,
         Commands::Install {
             extension_ids,
-            browsers,
-            user_data_dir,
+            target,
             binary_path,
-            manifest_dir,
             skip_registry,
             json,
-        } => {
-            let bin = match binary_path {
-                Some(p) => p,
-                None => default_binary_path()?,
-            };
-            let report = install_dev(&InstallOptions {
-                binary_path: bin,
-                extension_ids,
-                browsers,
-                user_data_dir,
-                manifest_dir_override: manifest_dir,
-                skip_registry,
-            })
-            .map_err(|err| format!("install failed: {err}"))?;
-
-            if json {
-                print_json(&report)?;
-            } else {
-                println!(
-                    "Installed {} for {} origin(s):",
-                    report.host_name,
-                    report.allowed_origins.len()
-                );
-                for reg in &report.registrations {
-                    println!(
-                        "  - {}: {}",
-                        reg.browser.display_name(),
-                        reg.manifest_path.display()
-                    );
-                }
-            }
-            Ok(())
-        }
+        } => run_install_mode(extension_ids, target, binary_path, skip_registry, json),
         Commands::Uninstall {
-            browsers,
-            user_data_dir,
-            manifest_dir,
+            target,
             skip_registry,
             json,
-        } => {
-            let report = uninstall_dev(&UninstallOptions {
-                browsers,
-                user_data_dir,
-                manifest_dir_override: manifest_dir,
-                skip_registry,
-            })
-            .map_err(|err| format!("uninstall failed: {err}"))?;
-
-            if json {
-                print_json(&report)?;
-            } else {
-                println!(
-                    "Removed {} manifest(s) and {} registry key(s).",
-                    report.removed_manifests.len(),
-                    report.removed_registry_keys.len()
-                );
-            }
-            Ok(())
-        }
+        } => run_uninstall_mode(target, skip_registry, json),
         Commands::Doctor {
             extension_ids,
-            browsers,
-            user_data_dir,
+            target,
             binary_path,
             runtime_dir,
-            manifest_dir,
             skip_registry,
             json,
         } => {
-            let bin = match binary_path {
-                Some(p) => Some(p),
-                None => Some(default_binary_path()?),
-            };
-            let runtime_dirs_override = resolve_runtime_dir(runtime_dir)?.map(|d| vec![d]);
-            let report = run_doctor(&DoctorOptions {
-                binary_path: bin,
-                expected_extension_ids: extension_ids,
-                browsers,
-                user_data_dir,
-                runtime_dirs_override,
-                manifest_dir_override: manifest_dir,
+            run_doctor_mode(
+                extension_ids,
+                target,
+                binary_path,
+                runtime_dir,
                 skip_registry,
-            })
-            .await;
-
-            if json {
-                print_json(&report)?;
-            } else {
-                println!("Doctor status: {}", if report.ok { "OK" } else { "ISSUES" });
-                println!(
-                    "Binary: {} (exists={}, executable={})",
-                    report
-                        .binary
-                        .path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "<none>".to_owned()),
-                    report.binary.exists,
-                    report.binary.executable
-                );
-                println!("NMH registrations: {}", report.nmh_registrations.len());
-                for reg in &report.nmh_registrations {
-                    let status = if reg.issues.is_empty() {
-                        "OK".to_owned()
-                    } else {
-                        reg.issues.join("; ")
-                    };
-                    println!(
-                        "  - {}: {} ({})",
-                        reg.browser.display_name(),
-                        reg.manifest_path.display(),
-                        status
-                    );
-                }
-                println!("Live profiles: {}", report.live_profiles.count);
-                for warning in &report.warnings {
-                    println!("Warning: {warning}");
-                }
-            }
-            Ok(())
+                json,
+            )
+            .await
         }
         Commands::Profiles { runtime_dir, json } => run_profiles_mode(runtime_dir, json).await,
         Commands::Version => {
