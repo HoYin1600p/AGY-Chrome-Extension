@@ -233,12 +233,14 @@ fn handle_client_request(
             connection_id,
             client_session_id,
             received_at,
-            req.id,
-            req.profile_id,
-            req.session,
-            upload_input,
-            req.deadline_ms,
-            req.approval_continuation,
+            ClientUploadRequest {
+                original_id: req.id,
+                profile_id: req.profile_id,
+                session: req.session,
+                upload_input,
+                deadline_ms: req.deadline_ms,
+                approval_continuation: req.approval_continuation,
+            },
             nmh_writer,
             correlation,
             clients,
@@ -302,22 +304,34 @@ fn handle_client_request(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_client_upload_request(
-    connection_id: &ConnectionId,
-    client_session_id: &str,
-    received_at: Instant,
+struct ClientUploadRequest {
     original_id: String,
     profile_id: Option<ProfileId>,
     session: Option<agy_protocol::SessionHandle>,
     upload_input: UploadFilesInput,
     deadline_ms: agy_protocol::SafeU64,
     approval_continuation: Option<agy_protocol::ApprovalContinuation>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_client_upload_request(
+    connection_id: &ConnectionId,
+    client_session_id: &str,
+    received_at: Instant,
+    upload: ClientUploadRequest,
     nmh_writer: &NmhWriter,
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
 ) {
+    let ClientUploadRequest {
+        original_id,
+        profile_id,
+        session,
+        upload_input,
+        deadline_ms,
+        approval_continuation,
+    } = upload;
     let Some(session) = session else {
         send_error_response(
             connection_id,
