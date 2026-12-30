@@ -581,4 +581,41 @@ describe("action-scroll", () => {
       ).toEqual([]);
     }
   });
+
+  it("retries bounded readback when a non-zero wheel scroll commits late on a background tab", async () => {
+    const h = makeHarness(makeTarget(0, 0, false), { pageX: 0, pageY: 0 });
+    (h.deps.targetResolver.getStrictViewport as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce({
+        pageX: 0,
+        pageY: 0,
+        viewportWidth: 800,
+        viewportHeight: 600,
+        devicePixelRatio: 1,
+        zoom: 1,
+      })
+      .mockResolvedValueOnce({
+        pageX: 0,
+        pageY: 250,
+        viewportWidth: 800,
+        viewportHeight: 600,
+        devicePixelRatio: 1,
+        zoom: 1,
+      });
+
+    const res = await executeScroll(
+      h.ctx,
+      h.deps,
+      { tabId: 4, deltaX: 0, deltaY: 250, behavior: "instant" },
+      LEASE,
+      {
+        heldInputs: h.heldInputs,
+        requester: { clientSessionId: "client-1" },
+        cachedMeta: { url: "https://example.com", title: "Scroll" },
+      },
+    );
+
+    expect(h.deps.targetResolver.getStrictViewport).toHaveBeenCalledTimes(2);
+    expect(res.value).toEqual({ scrollX: 0, scrollY: 250 });
+    expect(res.delta.summary).not.toContain("zero-delta");
+  });
 });

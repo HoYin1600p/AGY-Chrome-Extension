@@ -22,6 +22,8 @@ import { type LeaseRecord, PolicyError, makeProtocolError } from "./min-policy.j
 
 const SMOOTH_SCROLL_STEPS = 5;
 const SMOOTH_SCROLL_STEP_DELAY_MS = 30;
+const SCROLL_COMMIT_RETRY_COUNT = 5;
+const SCROLL_COMMIT_RETRY_DELAY_MS = 50;
 
 export interface ScrollExecutionResult {
   readonly scrollX: number;
@@ -29,7 +31,7 @@ export interface ScrollExecutionResult {
 }
 
 const TWO_FRAME_BOUNDED_EXPR =
-  "document.hidden ? new Promise((r) => setTimeout(r, 32)) : new Promise((r) => { const t = setTimeout(r, 100); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(); })); })";
+  "document.hidden ? new Promise((r) => setTimeout(r, 50)) : new Promise((r) => { const t = setTimeout(r, 100); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(); })); })";
 
 async function waitTwoFramesBounded(ctx: OperationContext): Promise<void> {
   if (ctx.isTerminated()) {
@@ -54,6 +56,108 @@ async function waitTwoFramesBounded(ctx: OperationContext): Promise<void> {
     },
     { kind: "other" },
   );
+}
+
+async function readScrollOffsetOnce(
+  ctx: OperationContext,
+  deps: ActionDispatchDeps,
+  initialTarget: {
+    readonly isScrollableElement: boolean;
+    readonly containerBackendNodeId?: number;
+    readonly recipient: import("./m3-ports.js").ValidatedRecipient;
+  },
+  target: ScrollInput["target"],
+  liveDocGen: string,
+): Promise<ScrollExecutionResult | null> {
+  try {
+    if (initialTarget.isScrollableElement) {
+      if (
+        initialTarget.containerBackendNodeId !== undefined &&
+        typeof deps.actionTarget.readContainerScroll === "function"
+      ) {
+        const containerMetrics = await deps.actionTarget.readContainerScroll(
+          ctx.tabId,
+          initialTarget.recipient,
+          initialTarget.containerBackendNodeId,
+          ctx,
+        );
+        return { scrollX: containerMetrics.scrollLeft, scrollY: containerMetrics.scrollTop };
+      }
+      const afterTarget = await deps.actionTarget.inspectScrollTarget(
+        ctx.tabId,
+        resolveLiveDocGen(deps.policy, ctx.tabId, liveDocGen),
+        target ?? null,
+        ctx,
+      );
+      return { scrollX: afterTarget.scrollLeft, scrollY: afterTarget.scrollTop };
+    }
+    const metrics = await deps.targetResolver.getStrictViewport(
+      ctx.tabId,
+      ctx.scopedCdp,
+      ctx.signal,
+    );
+    return { scrollX: metrics.pageX, scrollY: metrics.pageY };
+  } catch {
+    return null;
+  }
+}
+
+async function readSettledScrollOffsets(
+  ctx: OperationContext,
+  deps: ActionDispatchDeps,
+  initialTarget: {
+    readonly isScrollableElement: boolean;
+    readonly containerBackendNodeId?: number;
+    readonly recipient: import("./m3-ports.js").ValidatedRecipient;
+  },
+  params: ScrollInput,
+  liveDocGen: string,
+  beforeX: number,
+  beforeY: number,
+): Promise<ScrollExecutionResult> {
+  await waitTwoFramesBounded(ctx);
+  if (ctx.isTerminated() || deps.dialogCoordinator.hasActiveDialog(ctx.tabId)) {
+    return { scrollX: beforeX, scrollY: beforeY };
+  }
+  let afterX = beforeX;
+  let afterY = beforeY;
+  const firstRead = await readScrollOffsetOnce(ctx, deps, initialTarget, params.target, liveDocGen);
+  if (firstRead) {
+    afterX = firstRead.scrollX;
+    afterY = firstRead.scrollY;
+  }
+  if ((params.deltaX !== 0 || params.deltaY !== 0) && afterX === beforeX && afterY === beforeY) {
+    for (let attempt = 0; attempt < SCROLL_COMMIT_RETRY_COUNT; attempt++) {
+      if (ctx.isTerminated() || deps.dialogCoordinator.hasActiveDialog(ctx.tabId)) {
+        break;
+      }
+      await ctx
+        .trackRawOperation(
+          "scroll_readback_settle",
+          () => delayWithAbort(SCROLL_COMMIT_RETRY_DELAY_MS, ctx.signal),
+          { kind: "other" },
+        )
+        .catch(() => undefined);
+      if (ctx.isTerminated() || deps.dialogCoordinator.hasActiveDialog(ctx.tabId)) {
+        break;
+      }
+      const nextRead = await readScrollOffsetOnce(
+        ctx,
+        deps,
+        initialTarget,
+        params.target,
+        liveDocGen,
+      );
+      if (nextRead) {
+        afterX = nextRead.scrollX;
+        afterY = nextRead.scrollY;
+      }
+      if (afterX !== beforeX || afterY !== beforeY) {
+        break;
+      }
+    }
+  }
+  return { scrollX: afterX, scrollY: afterY };
 }
 
 /**
@@ -276,45 +380,17 @@ export async function executeScroll(
   let afterY = beforeY;
 
   if (!dialogOpened && !deps.dialogCoordinator.hasActiveDialog(ctx.tabId)) {
-    await waitTwoFramesBounded(ctx);
-    if (!ctx.isTerminated() && !deps.dialogCoordinator.hasActiveDialog(ctx.tabId)) {
-      try {
-        if (initialTarget.isScrollableElement) {
-          if (
-            initialTarget.containerBackendNodeId !== undefined &&
-            typeof deps.actionTarget.readContainerScroll === "function"
-          ) {
-            const containerMetrics = await deps.actionTarget.readContainerScroll(
-              ctx.tabId,
-              initialTarget.recipient,
-              initialTarget.containerBackendNodeId,
-              ctx,
-            );
-            afterX = containerMetrics.scrollLeft;
-            afterY = containerMetrics.scrollTop;
-          } else {
-            const afterTarget = await deps.actionTarget.inspectScrollTarget(
-              ctx.tabId,
-              resolveLiveDocGen(deps.policy, ctx.tabId, liveDocGen),
-              params.target ?? null,
-              ctx,
-            );
-            afterX = afterTarget.scrollLeft;
-            afterY = afterTarget.scrollTop;
-          }
-        } else {
-          const metrics = await deps.targetResolver.getStrictViewport(
-            ctx.tabId,
-            ctx.scopedCdp,
-            ctx.signal,
-          );
-          afterX = metrics.pageX;
-          afterY = metrics.pageY;
-        }
-      } catch {
-        // Keep pre-scroll offsets if bounded readback fails transiently.
-      }
-    }
+    const settled = await readSettledScrollOffsets(
+      ctx,
+      deps,
+      initialTarget,
+      params,
+      liveDocGen,
+      beforeX,
+      beforeY,
+    );
+    afterX = settled.scrollX;
+    afterY = settled.scrollY;
   }
 
   const zeroDeltaScroll =
