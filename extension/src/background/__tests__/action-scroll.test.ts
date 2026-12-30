@@ -618,4 +618,85 @@ describe("action-scroll", () => {
     expect(res.value).toEqual({ scrollX: 0, scrollY: 250 });
     expect(res.delta.summary).not.toContain("zero-delta");
   });
+
+  it("uses instant window.scrollBy fallback only when a hidden root viewport wheel stays unchanged with scrollable room", async () => {
+    // Hidden tab: wheel never moves viewport, fallback scrolls it to y=250.
+    const hHidden = makeHarness(makeTarget(0, 0, false), { pageX: 0, pageY: 0 });
+    let fallbackCalled = false;
+    hHidden.ctx.scopedCdp.sendCommand = vi.fn(
+      async (_t: chrome.debugger.DebuggerSession, method: string, params?: Record<string, unknown>) => {
+        hHidden.calls.push({ method, params: params ?? {} });
+        if (method === "Runtime.evaluate") {
+          const expr = String(params?.expression ?? "");
+          if (expr.includes("document.hidden")) {
+            return { result: { value: true } };
+          }
+          if (expr.includes("window.scrollBy")) {
+            fallbackCalled = true;
+            return { result: { value: undefined } };
+          }
+        }
+        return {};
+      },
+    ) as never;
+    (hHidden.deps.targetResolver.getStrictViewport as ReturnType<typeof vi.fn>).mockImplementation(
+      async () => ({
+        pageX: 0,
+        pageY: fallbackCalled ? 250 : 0,
+        viewportWidth: 800,
+        viewportHeight: 600,
+        devicePixelRatio: 1,
+        zoom: 1,
+      }),
+    );
+
+    const hiddenRes = await executeScroll(
+      hHidden.ctx,
+      hHidden.deps,
+      { tabId: 4, deltaX: 0, deltaY: 250, behavior: "instant" },
+      LEASE,
+      {
+        heldInputs: hHidden.heldInputs,
+        requester: { clientSessionId: "client-1" },
+        cachedMeta: { url: "https://example.com", title: "Scroll" },
+      },
+    );
+    expect(fallbackCalled).toBe(true);
+    expect(hiddenRes.value).toEqual({ scrollX: 0, scrollY: 250 });
+    expect(hiddenRes.delta.summary).not.toContain("zero-delta");
+
+    // Visible tab: unchanged (0, 0) must NOT invoke window.scrollBy fallback.
+    const hVisible = makeHarness(makeTarget(0, 0, false), { pageX: 0, pageY: 0 });
+    let visibleFallbackCalled = false;
+    hVisible.ctx.scopedCdp.sendCommand = vi.fn(
+      async (_t: chrome.debugger.DebuggerSession, method: string, params?: Record<string, unknown>) => {
+        hVisible.calls.push({ method, params: params ?? {} });
+        if (method === "Runtime.evaluate") {
+          const expr = String(params?.expression ?? "");
+          if (expr.includes("document.hidden")) {
+            return { result: { value: false } };
+          }
+          if (expr.includes("window.scrollBy")) {
+            visibleFallbackCalled = true;
+          }
+        }
+        return {};
+      },
+    ) as never;
+
+    const visibleRes = await executeScroll(
+      hVisible.ctx,
+      hVisible.deps,
+      { tabId: 4, deltaX: 0, deltaY: 250, behavior: "instant" },
+      LEASE,
+      {
+        heldInputs: hVisible.heldInputs,
+        requester: { clientSessionId: "client-1" },
+        cachedMeta: { url: "https://example.com", title: "Scroll" },
+      },
+    );
+    expect(visibleFallbackCalled).toBe(false);
+    expect(visibleRes.value).toEqual({ scrollX: 0, scrollY: 0 });
+    expect(visibleRes.delta.summary).toContain("zero-delta");
+  });
 });

@@ -22,8 +22,8 @@ import { type LeaseRecord, PolicyError, makeProtocolError } from "./min-policy.j
 
 const SMOOTH_SCROLL_STEPS = 5;
 const SMOOTH_SCROLL_STEP_DELAY_MS = 30;
-const SCROLL_COMMIT_RETRY_COUNT = 5;
-const SCROLL_COMMIT_RETRY_DELAY_MS = 50;
+const SCROLL_COMMIT_RETRY_COUNT = 3;
+const SCROLL_COMMIT_RETRY_DELAY_MS = 40;
 
 export interface ScrollExecutionResult {
   readonly scrollX: number;
@@ -31,17 +31,17 @@ export interface ScrollExecutionResult {
 }
 
 const TWO_FRAME_BOUNDED_EXPR =
-  "document.hidden ? new Promise((r) => setTimeout(r, 50)) : new Promise((r) => { const t = setTimeout(r, 100); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(); })); })";
+  "document.hidden ? new Promise((r) => setTimeout(() => r(true), 50)) : new Promise((r) => { const t = setTimeout(() => r(false), 100); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(false); })); })";
 
-async function waitTwoFramesBounded(ctx: OperationContext): Promise<void> {
+async function waitTwoFramesBounded(ctx: OperationContext): Promise<boolean> {
   if (ctx.isTerminated()) {
-    return;
+    return false;
   }
-  await ctx.trackRawOperation(
+  return ctx.trackRawOperation(
     "scroll_readback_rAF",
     async () => {
-      await ctx.scopedCdp
-        .sendCommand(
+      const res = await ctx.scopedCdp
+        .sendCommand<{ result?: { value?: unknown } }>(
           { tabId: ctx.tabId },
           "Runtime.evaluate",
           {
@@ -53,9 +53,55 @@ async function waitTwoFramesBounded(ctx: OperationContext): Promise<void> {
           ctx.signal,
         )
         .catch(() => undefined);
+      return res?.result?.value === true;
     },
     { kind: "other" },
   );
+}
+
+function hasScrollableRoom(
+  beforeX: number,
+  beforeY: number,
+  maxLeft: number,
+  maxTop: number,
+  deltaX: number,
+  deltaY: number,
+): boolean {
+  return (
+    (deltaY > 0 && beforeY < maxTop) ||
+    (deltaY < 0 && beforeY > 0) ||
+    (deltaX > 0 && beforeX < maxLeft) ||
+    (deltaX < 0 && beforeX > 0)
+  );
+}
+
+async function applyHiddenViewportScrollFallback(
+  ctx: OperationContext,
+  deltaX: number,
+  deltaY: number,
+): Promise<void> {
+  const dx = Number.isFinite(deltaX) ? deltaX : 0;
+  const dy = Number.isFinite(deltaY) ? deltaY : 0;
+  await ctx
+    .trackRawOperation(
+      "scroll_hidden_fallback",
+      async () => {
+        await ctx.scopedCdp
+          .sendCommand(
+            { tabId: ctx.tabId },
+            "Runtime.evaluate",
+            {
+              expression: `window.scrollBy({ left: ${dx}, top: ${dy}, behavior: "instant" })`,
+              returnByValue: true,
+            },
+            ctx.getAttachmentGeneration(),
+            ctx.signal,
+          )
+          .catch(() => undefined);
+      },
+      { kind: "other" },
+    )
+    .catch(() => undefined);
 }
 
 async function readScrollOffsetOnce(
@@ -108,6 +154,8 @@ async function readSettledScrollOffsets(
   initialTarget: {
     readonly isScrollableElement: boolean;
     readonly containerBackendNodeId?: number;
+    readonly maxScrollLeft: number;
+    readonly maxScrollTop: number;
     readonly recipient: import("./m3-ports.js").ValidatedRecipient;
   },
   params: ScrollInput,
@@ -115,7 +163,7 @@ async function readSettledScrollOffsets(
   beforeX: number,
   beforeY: number,
 ): Promise<ScrollExecutionResult> {
-  await waitTwoFramesBounded(ctx);
+  const wasHidden = await waitTwoFramesBounded(ctx);
   if (ctx.isTerminated() || deps.dialogCoordinator.hasActiveDialog(ctx.tabId)) {
     return { scrollX: beforeX, scrollY: beforeY };
   }
@@ -154,6 +202,36 @@ async function readSettledScrollOffsets(
       }
       if (afterX !== beforeX || afterY !== beforeY) {
         break;
+      }
+    }
+    if (
+      wasHidden &&
+      afterX === beforeX &&
+      afterY === beforeY &&
+      !initialTarget.isScrollableElement &&
+      initialTarget.recipient.sessionId === null &&
+      hasScrollableRoom(
+        beforeX,
+        beforeY,
+        initialTarget.maxScrollLeft,
+        initialTarget.maxScrollTop,
+        params.deltaX,
+        params.deltaY,
+      ) &&
+      !ctx.isTerminated() &&
+      !deps.dialogCoordinator.hasActiveDialog(ctx.tabId)
+    ) {
+      await applyHiddenViewportScrollFallback(ctx, params.deltaX, params.deltaY);
+      const fallbackRead = await readScrollOffsetOnce(
+        ctx,
+        deps,
+        initialTarget,
+        params.target,
+        liveDocGen,
+      );
+      if (fallbackRead) {
+        afterX = fallbackRead.scrollX;
+        afterY = fallbackRead.scrollY;
       }
     }
   }
