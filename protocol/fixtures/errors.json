@@ -1,0 +1,69 @@
+[
+  {
+    "code": "NO_CONNECTED_PROFILE",
+    "message": "No Chrome profile is currently connected to the native host.",
+    "outcome": "not_started",
+    "retryable": true
+  },
+  {
+    "code": "DIALOG_GENERATION_MISMATCH",
+    "details": {
+      "currentGeneration": "4",
+      "providedGeneration": "3"
+    },
+    "message": "Active dialog generation does not match the request.",
+    "outcome": "not_started",
+    "retryable": false
+  },
+  {
+    "code": "APPROVAL_PENDING",
+    "details": {
+      "approvalId": "appr_0123456789abcdef0123456789abcdef",
+      "expiresAtMs": 1767000120000,
+      "operationId": "op_0123456789abcdef0123456789abcdef"
+    },
+    "message": "Action requires human approval before execution.",
+    "outcome": "not_started",
+    "retryable": false
+  },
+  {
+    "code": "SCREENSHOT_UNAVAILABLE",
+    "details": {
+      "reason": "redacted_after_read"
+    },
+    "message": "Screenshot capture completed but encoding failed.",
+    "outcome": "completed",
+    "retryable": false
+  },
+  {
+    "code": "TIMEOUT",
+    "details": {
+      "deadlineMs": 30000
+    },
+    "message": "Command timed out while awaiting execution acknowledgement.",
+    "outcome": "unknown",
+    "retryable": false
+  },
+  {
+    "code": "ATTACH_BLOCKED_BY_EXTENSION_FRAME",
+    "message": "Debugger attachment was blocked by an embedded extension frame.",
+    "outcome": "not_started",
+    "retryable": false
+  },
+  {
+    "code": "FILE_SCHEME_ACCESS_REQUIRED",
+    "message": "Enable file URL access for the extension before uploading local files.",
+    "outcome": "not_started",
+    "retryable": false
+  },
+  {
+    "code": "PAYLOAD_TOO_LARGE",
+    "details": {
+      "maxBytes": 524288,
+      "sizeBytes": 600000
+    },
+    "message": "Frame payload exceeds the native-to-extension size limit.",
+    "outcome": "not_started",
+    "retryable": false
+  }
+]

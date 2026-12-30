@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agy-chrome-control": {
+      "command": "agy-chrome",
+      "args": ["mcp"]
+    }
+  }
+}

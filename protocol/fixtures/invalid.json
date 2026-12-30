@@ -1,0 +1,667 @@
+[
+  {
+    "id": "unknown_key_ref_target_ref",
+    "reason": "RefTarget::Ref must reject unknown fields",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "tabId": 1,
+        "target": {
+          "expectedAttachmentGeneration": "2",
+          "extra": true,
+          "ref": "@e1",
+          "type": "ref"
+        }
+      },
+      "tool": "browser_click"
+    }
+  },
+  {
+    "id": "ref_target_missing_expected_attachment_generation",
+    "reason": "RefTarget::Ref requires expectedAttachmentGeneration",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "tabId": 1,
+        "target": {
+          "ref": "@e1",
+          "type": "ref"
+        }
+      },
+      "tool": "browser_click"
+    }
+  },
+  {
+    "id": "unknown_key_ref_target_coords",
+    "reason": "RefTarget::Coords must reject unknown fields",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "tabId": 1,
+        "target": {
+          "expectedDocumentGeneration": "1",
+          "extra": true,
+          "type": "coords",
+          "x": 10,
+          "y": 20
+        }
+      },
+      "tool": "browser_click"
+    }
+  },
+  {
+    "id": "unknown_key_wait_condition",
+    "reason": "WaitCondition must reject unknown fields",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "condition": {
+          "active": true,
+          "extra": true,
+          "kind": "dialog"
+        },
+        "tabId": 1
+      },
+      "tool": "browser_wait"
+    }
+  },
+  {
+    "id": "unknown_key_command_request",
+    "reason": "CommandRequest envelope must reject unknown fields",
+    "schema": "commands.input",
+    "value": {
+      "extra": true,
+      "params": {},
+      "tool": "browser_status"
+    }
+  },
+  {
+    "id": "unknown_key_command_response",
+    "reason": "CommandResponse envelope must reject unknown fields",
+    "schema": "commands.output",
+    "value": {
+      "data": {
+        "closed": false,
+        "released": true,
+        "tabId": 1
+      },
+      "extra": true,
+      "tool": "browser_tab_release"
+    }
+  },
+  {
+    "id": "unknown_key_bridge_event",
+    "reason": "BridgeEvent must reject unknown fields",
+    "schema": "envelope.output",
+    "value": {
+      "event": {
+        "browserSessionId": "bsess_01",
+        "extra": true,
+        "profileId": "default",
+        "type": "session.resumed"
+      },
+      "kind": "event",
+      "seq": "1",
+      "timestampMs": 1767000000000,
+      "v": 1
+    }
+  },
+  {
+    "id": "approval_pending_missing_details",
+    "reason": "APPROVAL_PENDING requires details conforming to ApprovalPendingDetails",
+    "schema": "envelope.output",
+    "value": {
+      "body": {
+        "error": {
+          "code": "APPROVAL_PENDING",
+          "message": "Approval required.",
+          "outcome": "not_started",
+          "retryable": false
+        },
+        "status": "error"
+      },
+      "id": "req_bad_appr_1",
+      "kind": "response",
+      "v": 1
+    }
+  },
+  {
+    "id": "approval_pending_missing_expires_at_ms",
+    "reason": "APPROVAL_PENDING details must include expiresAtMs",
+    "schema": "envelope.output",
+    "value": {
+      "body": {
+        "error": {
+          "code": "APPROVAL_PENDING",
+          "details": {
+            "approvalId": "appr_01",
+            "operationId": "op_01"
+          },
+          "message": "Approval required.",
+          "outcome": "not_started",
+          "retryable": false
+        },
+        "status": "error"
+      },
+      "id": "req_bad_appr_2",
+      "kind": "response",
+      "v": 1
+    }
+  },
+  {
+    "id": "approval_pending_numeric_details",
+    "reason": "APPROVAL_PENDING details must be an ApprovalPendingDetails object, not a number",
+    "schema": "envelope.output",
+    "value": {
+      "body": {
+        "error": {
+          "code": "APPROVAL_PENDING",
+          "details": 42,
+          "message": "Approval required.",
+          "outcome": "not_started",
+          "retryable": false
+        },
+        "status": "error"
+      },
+      "id": "req_bad_appr_3",
+      "kind": "response",
+      "v": 1
+    }
+  },
+  {
+    "id": "approval_pending_array_details",
+    "reason": "APPROVAL_PENDING details must be an object, not a positional array",
+    "schema": "envelope.output",
+    "value": {
+      "body": {
+        "error": {
+          "code": "APPROVAL_PENDING",
+          "details": ["appr_01", "op_01", 1767000120000],
+          "message": "Approval required.",
+          "outcome": "not_started",
+          "retryable": false
+        },
+        "status": "error"
+      },
+      "id": "req_bad_appr_4",
+      "kind": "response",
+      "v": 1
+    }
+  },
+  {
+    "id": "upload_files_empty_staging_ids",
+    "reason": "UploadFilesInput.stagingIds must contain at least 1 item",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "stagingIds": [],
+        "tabId": 1,
+        "target": {
+          "expectedAttachmentGeneration": "2",
+          "ref": "@e1",
+          "type": "ref"
+        }
+      },
+      "tool": "browser_upload_files"
+    }
+  },
+  {
+    "id": "upload_files_duplicate_staging_ids",
+    "reason": "UploadFilesInput.stagingIds must be unique",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "stagingIds": ["stg_01", "stg_01"],
+        "tabId": 1,
+        "target": {
+          "expectedAttachmentGeneration": "2",
+          "ref": "@e1",
+          "type": "ref"
+        }
+      },
+      "tool": "browser_upload_files"
+    }
+  },
+  {
+    "id": "stage_files_response_empty_staged",
+    "reason": "StageFilesBody::Ok.staged must contain at least 1 item",
+    "schema": "envelope.output",
+    "value": {
+      "body": {
+        "staged": [],
+        "status": "ok"
+      },
+      "id": "req_stage_empty",
+      "kind": "stage_files_response",
+      "v": 1
+    }
+  },
+  {
+    "id": "auth_error_invalid_code",
+    "reason": "AuthErrorEnvelope only allows AUTH_FAILED or PROTOCOL_VERSION_MISMATCH",
+    "schema": "envelope.output",
+    "value": {
+      "code": "TAB_NOT_FOUND",
+      "kind": "auth_error",
+      "message": "Not an auth error code.",
+      "v": 1
+    }
+  },
+  {
+    "id": "tab_summary_title_over_2048",
+    "reason": "TabSummary.title must not exceed 2048 Unicode scalar values",
+    "schema": "commands.output",
+    "value": {
+      "data": {
+        "tabs": [
+          {
+            "active": true,
+            "controlled": false,
+            "runtimeState": {
+              "attachment": "detached",
+              "execution": "idle",
+              "humanAuthority": "active"
+            },
+            "tabId": 1,
+            "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "titleTruncated": true,
+            "url": "https://example.com/",
+            "urlTruncated": false,
+            "windowId": 1
+          }
+        ]
+      },
+      "tool": "browser_tab_list"
+    }
+  },
+  {
+    "id": "hello_disjoint_version_range",
+    "reason": "HelloEnvelope version range [2, 2] does not intersect supported [1, 1]",
+    "schema": "envelope.rust_only",
+    "value": {
+      "capabilities": [],
+      "clientName": "agy-mcp",
+      "clientNonce": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "clientVersion": "0.1.0",
+      "kind": "hello",
+      "maxProtocolVersion": 2,
+      "minProtocolVersion": 2,
+      "v": 1
+    }
+  },
+  {
+    "id": "envelope_version_2",
+    "reason": "Only protocol version 1 is accepted",
+    "schema": "envelope.input",
+    "value": {
+      "id": "p1",
+      "kind": "ping",
+      "timestampMs": 1000,
+      "v": 2
+    }
+  },
+  {
+    "id": "envelope_version_999",
+    "reason": "Only protocol version 1 is accepted",
+    "schema": "envelope.input",
+    "value": {
+      "id": "p1",
+      "kind": "ping",
+      "timestampMs": 1000,
+      "v": 999
+    }
+  },
+  {
+    "id": "tab_id_overflow_u32",
+    "reason": "tabId exceeds u32::MAX",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "tabId": 4294967296
+      },
+      "tool": "browser_tab_claim"
+    }
+  },
+  {
+    "id": "settings_screenshot_max_dimension_overflow_u32",
+    "reason": "screenshotMaxDimension exceeds 16384 and u32::MAX",
+    "schema": "settings",
+    "value": {
+      "autonomyMode": "confirm_sensitive",
+      "captureResponseBodies": false,
+      "domainRules": {
+        "allow": [],
+        "block": []
+      },
+      "onboardingCompleted": false,
+      "screenshotDefaultFormat": "jpeg",
+      "screenshotMaxDimension": 4294967296,
+      "showCursorFeedback": true,
+      "showTakeoverHud": true,
+      "uploadAllowedRoots": []
+    }
+  },
+  {
+    "id": "settings_screenshot_max_dimension_zero",
+    "reason": "screenshotMaxDimension must be >= 1",
+    "schema": "settings",
+    "value": {
+      "autonomyMode": "confirm_sensitive",
+      "captureResponseBodies": false,
+      "domainRules": {
+        "allow": [],
+        "block": []
+      },
+      "onboardingCompleted": false,
+      "screenshotDefaultFormat": "jpeg",
+      "screenshotMaxDimension": 0,
+      "showCursorFeedback": true,
+      "showTakeoverHud": true,
+      "uploadAllowedRoots": []
+    }
+  },
+  {
+    "id": "settings_screenshot_max_dimension_above_cap",
+    "reason": "screenshotMaxDimension must be <= 16384",
+    "schema": "settings",
+    "value": {
+      "autonomyMode": "confirm_sensitive",
+      "captureResponseBodies": false,
+      "domainRules": {
+        "allow": [],
+        "block": []
+      },
+      "onboardingCompleted": false,
+      "screenshotDefaultFormat": "jpeg",
+      "screenshotMaxDimension": 16385,
+      "showCursorFeedback": true,
+      "showTakeoverHud": true,
+      "uploadAllowedRoots": []
+    }
+  },
+  {
+    "id": "screenshot_quality_101",
+    "reason": "quality must be in 1..=100",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "quality": 101,
+        "tabId": 1
+      },
+      "tool": "browser_screenshot"
+    }
+  },
+  {
+    "id": "screenshot_quality_0",
+    "reason": "quality must be in 1..=100",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "quality": 0,
+        "tabId": 1
+      },
+      "tool": "browser_screenshot"
+    }
+  },
+  {
+    "id": "screenshot_max_dimension_zero",
+    "reason": "ScreenshotInput.maxDimension must be in 1..=16384",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "maxDimension": 0,
+        "tabId": 1
+      },
+      "tool": "browser_screenshot"
+    }
+  },
+  {
+    "id": "screenshot_max_dimension_u32_max",
+    "reason": "ScreenshotInput.maxDimension must be in 1..=16384",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "maxDimension": 4294967295,
+        "tabId": 1
+      },
+      "tool": "browser_screenshot"
+    }
+  },
+  {
+    "id": "safe_u64_overflow_timestamp_ms",
+    "reason": "SafeU64 must reject 9007199254740992 (MAX_SAFE_INT + 1) identically in Rust and Ajv",
+    "schema": "envelope.input",
+    "value": {
+      "id": "p1",
+      "kind": "ping",
+      "timestampMs": 9007199254740992,
+      "v": 1
+    }
+  },
+  {
+    "id": "timestamp_ms_exceeds_safe_int",
+    "reason": "timestampMs exceeds JS safe integer / u64 bounds",
+    "schema": "envelope.input",
+    "value": {
+      "id": "p1",
+      "kind": "ping",
+      "timestampMs": 1e25,
+      "v": 1
+    }
+  },
+  {
+    "id": "host_generation_overflow_u64",
+    "reason": "hostGeneration exceeds u64::MAX (20 digits)",
+    "schema": "envelope.input",
+    "value": {
+      "capabilities": [],
+      "clientName": "agy-mcp",
+      "clientNonce": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "clientVersion": "0.1.0",
+      "hostGeneration": "18446744073709551616",
+      "kind": "hello",
+      "maxProtocolVersion": 1,
+      "minProtocolVersion": 1,
+      "v": 1
+    }
+  },
+  {
+    "id": "element_ref_overflow_u64",
+    "reason": "ElementRef numeric suffix exceeds u64::MAX",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "tabId": 1,
+        "target": {
+          "expectedAttachmentGeneration": "2",
+          "ref": "@e18446744073709551616",
+          "type": "ref"
+        }
+      },
+      "tool": "browser_click"
+    }
+  },
+  {
+    "id": "invalid_event_seq",
+    "reason": "Event seq must be a canonical unsigned decimal SequenceNumber",
+    "schema": "envelope.output",
+    "value": {
+      "event": {
+        "browserSessionId": "bsess_01",
+        "profileId": "default",
+        "type": "session.resumed"
+      },
+      "kind": "event",
+      "seq": "not-a-number",
+      "timestampMs": 1767000000000,
+      "v": 1
+    }
+  },
+  {
+    "id": "hello_missing_client_nonce",
+    "reason": "HelloEnvelope requires clientNonce",
+    "schema": "envelope.input",
+    "value": {
+      "capabilities": [],
+      "clientName": "agy-mcp",
+      "clientVersion": "0.1.0",
+      "kind": "hello",
+      "maxProtocolVersion": 1,
+      "minProtocolVersion": 1,
+      "v": 1
+    }
+  },
+  {
+    "id": "hello_invalid_client_nonce",
+    "reason": "HelloEnvelope.clientNonce must be 64 lowercase hex chars",
+    "schema": "envelope.input",
+    "value": {
+      "capabilities": [],
+      "clientName": "agy-mcp",
+      "clientNonce": "not-hex",
+      "clientVersion": "0.1.0",
+      "kind": "hello",
+      "maxProtocolVersion": 1,
+      "minProtocolVersion": 1,
+      "v": 1
+    }
+  },
+  {
+    "id": "hello_rejects_resume_credentials",
+    "reason": "resumeCredentials moved to auth_response and must be rejected on hello",
+    "schema": "envelope.input",
+    "value": {
+      "capabilities": [],
+      "clientName": "agy-mcp",
+      "clientNonce": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "clientVersion": "0.1.0",
+      "kind": "hello",
+      "maxProtocolVersion": 1,
+      "minProtocolVersion": 1,
+      "resumeCredentials": [
+        {
+          "resumeCredential": "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000",
+          "session": "sess_01"
+        }
+      ],
+      "v": 1
+    }
+  },
+  {
+    "id": "auth_response_invalid_resume_credential",
+    "reason": "ResumeCredentialClaim.resumeCredential must be 64 lowercase hex chars",
+    "schema": "envelope.input",
+    "value": {
+      "clientProof": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      "clientSessionId": "client_01",
+      "connectionId": "conn_01",
+      "kind": "auth_response",
+      "resumeCredentials": [
+        {
+          "resumeCredential": "not-64-hex",
+          "session": "sess_01"
+        }
+      ],
+      "v": 1
+    }
+  },
+  {
+    "id": "hello_ack_negotiated_version_2",
+    "reason": "HelloAckEnvelope.negotiatedVersion must be within 1..=1",
+    "schema": "envelope.output",
+    "value": {
+      "browserSessionId": "bsess_01",
+      "capabilities": [],
+      "connectionId": "conn_01",
+      "hostGeneration": "1",
+      "instanceId": "inst_host_01",
+      "kind": "hello_ack",
+      "negotiatedVersion": 2,
+      "profileId": "default",
+      "resumedSessions": [],
+      "v": 1
+    }
+  },
+  {
+    "id": "upload_files_rejects_resolved_staged_files",
+    "reason": "Caller-facing UploadFilesInput must reject host-only resolvedStagedFiles",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "resolvedStagedFiles": [
+          {
+            "byteSize": 10,
+            "fileName": "secret.txt",
+            "stagedPath": "/etc/passwd",
+            "stagingId": "stg_01"
+          }
+        ],
+        "stagingIds": ["stg_01"],
+        "tabId": 1,
+        "target": {
+          "expectedAttachmentGeneration": "2",
+          "ref": "@e1",
+          "type": "ref"
+        }
+      },
+      "tool": "browser_upload_files"
+    }
+  },
+  {
+    "id": "status_input_rejects_profile_id",
+    "reason": "StatusInput no longer accepts profileId (use RequestEnvelope.profileId)",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "profileId": "default"
+      },
+      "tool": "browser_status"
+    }
+  },
+  {
+    "id": "coords_missing_expected_document_generation",
+    "reason": "RefTarget::Coords requires expectedDocumentGeneration",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "tabId": 1,
+        "target": {
+          "type": "coords",
+          "x": 10,
+          "y": 20
+        }
+      },
+      "tool": "browser_click"
+    }
+  },
+  {
+    "id": "response_legacy_contradictory_shape",
+    "reason": "Legacy ok/result/error shape is rejected in favor of tagged body",
+    "schema": "envelope.output",
+    "value": {
+      "error": {
+        "code": "TIMEOUT",
+        "message": "err",
+        "outcome": "unknown",
+        "retryable": false
+      },
+      "id": "req_bad",
+      "kind": "response",
+      "ok": true,
+      "v": 1
+    }
+  },
+  {
+    "id": "response_unknown_status",
+    "reason": "ResponseBody.status must be ok or error",
+    "schema": "envelope.output",
+    "value": {
+      "body": {
+        "status": "partial"
+      },
+      "id": "req_bad",
+      "kind": "response",
+      "v": 1
+    }
+  }
+]

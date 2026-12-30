@@ -1,0 +1,863 @@
+[
+  {
+    "request": {
+      "params": {},
+      "tool": "browser_status"
+    },
+    "response": {
+      "data": {
+        "activeDialogs": [
+          {
+            "dialog": {
+              "dialogGeneration": "2",
+              "dialogType": "confirm",
+              "hasBrowserHandler": true,
+              "message": {
+                "boundary": "untrusted_status_dlg_01",
+                "content": "Proceed with submission?",
+                "origin": "https://example.com"
+              },
+              "url": "https://example.com/form"
+            },
+            "tabId": 42
+          }
+        ],
+        "activeProfileId": "default",
+        "autonomyMode": "confirm_sensitive",
+        "browserSessionId": "bsess_01",
+        "connected": true,
+        "controlledTabs": [
+          {
+            "active": true,
+            "controlled": true,
+            "leaseGeneration": "3",
+            "runtimeState": {
+              "activeDialogGeneration": "2",
+              "attachment": "attached",
+              "execution": "idle",
+              "humanAuthority": "active"
+            },
+            "tabId": 42,
+            "title": "Example",
+            "titleTruncated": false,
+            "url": "https://example.com/",
+            "urlTruncated": false,
+            "windowId": 1
+          }
+        ],
+        "hostGeneration": "1",
+        "instanceId": "inst_host_01",
+        "paused": false,
+        "pendingApprovals": [],
+        "profileId": "default",
+        "profileLabel": "Work",
+        "profiles": [
+          {
+            "browserName": "Google Chrome",
+            "browserSessionId": "bsess_01",
+            "connected": true,
+            "extensionVersion": "0.1.0",
+            "hostGeneration": "1",
+            "isDefault": true,
+            "profileId": "default",
+            "profileLabel": "Work"
+          }
+        ],
+        "protocolVersion": 1
+      },
+      "tool": "browser_status"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "includeAll": true
+      },
+      "tool": "browser_tab_list"
+    },
+    "response": {
+      "data": {
+        "tabs": [
+          {
+            "active": true,
+            "controlled": true,
+            "groupId": 5,
+            "leaseGeneration": "3",
+            "runtimeState": {
+              "attachment": "attached",
+              "execution": "idle",
+              "humanAuthority": "active"
+            },
+            "tabId": 42,
+            "title": "Example",
+            "titleTruncated": false,
+            "url": "https://example.com/",
+            "urlTruncated": false,
+            "windowId": 1
+          }
+        ]
+      },
+      "tool": "browser_tab_list"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "active": true,
+        "claim": true,
+        "url": "https://example.com/start"
+      },
+      "tool": "browser_tab_open"
+    },
+    "response": {
+      "data": {
+        "lease": {
+          "attachmentGeneration": "1",
+          "browserSessionId": "bsess_01",
+          "documentGeneration": "1",
+          "leaseGeneration": "4",
+          "profileId": "default",
+          "resumeCredential": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "sessionHandle": "sess_01",
+          "tabId": 43
+        },
+        "tab": {
+          "active": true,
+          "controlled": true,
+          "leaseGeneration": "4",
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "tabId": 43,
+          "title": "Start",
+          "titleTruncated": false,
+          "url": "https://example.com/start",
+          "urlTruncated": false,
+          "windowId": 1
+        }
+      },
+      "tool": "browser_tab_open"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "reason": "resume task",
+        "tabId": 42,
+        "takeover": false
+      },
+      "tool": "browser_tab_claim"
+    },
+    "response": {
+      "data": {
+        "lease": {
+          "attachmentGeneration": "2",
+          "browserSessionId": "bsess_01",
+          "documentGeneration": "5",
+          "leaseGeneration": "5",
+          "profileId": "default",
+          "resumeCredential": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+          "sessionHandle": "sess_02",
+          "tabId": 42
+        },
+        "tab": {
+          "active": true,
+          "controlled": true,
+          "leaseGeneration": "5",
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "tabId": 42,
+          "title": "Example",
+          "titleTruncated": false,
+          "url": "https://example.com/",
+          "urlTruncated": false,
+          "windowId": 1
+        }
+      },
+      "tool": "browser_tab_claim"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "closeTab": false,
+        "tabId": 42
+      },
+      "tool": "browser_tab_release"
+    },
+    "response": {
+      "data": {
+        "closed": false,
+        "released": true,
+        "tabId": 42
+      },
+      "tool": "browser_tab_release"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "includeHidden": false,
+        "interactiveOnly": true,
+        "maxDepth": 8,
+        "maxNodes": 200,
+        "tabId": 42
+      },
+      "tool": "browser_snapshot"
+    },
+    "response": {
+      "data": {
+        "attachmentGeneration": "2",
+        "content": {
+          "boundary": "untrusted_9f86d081884c",
+          "content": "[@e1] button \"Continue\"",
+          "origin": "https://example.com"
+        },
+        "documentGeneration": "5",
+        "nodeCount": 1,
+        "refs": [
+          {
+            "documentGeneration": "5",
+            "frameId": "root",
+            "name": {
+              "boundary": "untrusted_ref_name_01",
+              "content": "Continue",
+              "origin": "https://example.com"
+            },
+            "origin": "https://example.com",
+            "ref": "@e1",
+            "role": "button"
+          }
+        ],
+        "tabId": 42,
+        "title": "Example",
+        "titleTruncated": false,
+        "truncated": false,
+        "url": "https://example.com/",
+        "urlTruncated": false
+      },
+      "tool": "browser_snapshot"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "maxBytes": 4096,
+        "tabId": 42,
+        "target": {
+          "expectedAttachmentGeneration": "2",
+          "expectedDocumentGeneration": "5",
+          "ref": "@e1",
+          "type": "ref"
+        }
+      },
+      "tool": "browser_read_text"
+    },
+    "response": {
+      "data": {
+        "byteLength": 8,
+        "content": {
+          "boundary": "untrusted_4e07408562be",
+          "content": "Continue",
+          "origin": "https://example.com"
+        },
+        "documentGeneration": "5",
+        "tabId": 42,
+        "truncated": false
+      },
+      "tool": "browser_read_text"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "annotate": true,
+        "format": "jpeg",
+        "fullPage": false,
+        "maxDimension": 1280,
+        "quality": 80,
+        "tabId": 42
+      },
+      "tool": "browser_screenshot"
+    },
+    "response": {
+      "data": {
+        "annotated": true,
+        "byteLength": 4,
+        "dataBase64": "/9j/2w==",
+        "devicePixelRatio": 2.0,
+        "documentGeneration": "5",
+        "format": "jpeg",
+        "height": 720,
+        "mimeType": "image/jpeg",
+        "tabId": 42,
+        "width": 1280
+      },
+      "tool": "browser_screenshot"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "clear": false,
+        "level": "warn",
+        "limit": 50,
+        "sinceSeq": "0",
+        "tabId": 42
+      },
+      "tool": "browser_console"
+    },
+    "response": {
+      "data": {
+        "entries": [
+          {
+            "level": "warn",
+            "lineNumber": 18,
+            "seq": "1",
+            "text": {
+              "boundary": "untrusted_console_01",
+              "content": "Deprecated API notice",
+              "origin": "https://example.com"
+            },
+            "timestampMs": 1767000001000,
+            "url": "https://example.com/app.js"
+          }
+        ],
+        "nextSeq": "2",
+        "tabId": 42,
+        "truncated": false
+      },
+      "tool": "browser_console"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "includeBodies": false,
+        "limit": 50,
+        "sinceSeq": "0",
+        "statusMin": 200,
+        "tabId": 42
+      },
+      "tool": "browser_network"
+    },
+    "response": {
+      "data": {
+        "bodiesEnabled": false,
+        "entries": [
+          {
+            "errorText": {
+              "boundary": "untrusted_net_err_01",
+              "content": "net::ERR_ABORTED",
+              "origin": "https://example.com"
+            },
+            "method": "GET",
+            "mimeType": "application/json",
+            "requestId": "net_1",
+            "resourceType": "Fetch",
+            "seq": "1",
+            "status": 200,
+            "timestampMs": 1767000002000,
+            "url": "https://example.com/api/status"
+          }
+        ],
+        "nextSeq": "2",
+        "tabId": 42,
+        "truncated": false
+      },
+      "tool": "browser_network"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "action": "goto",
+        "tabId": 42,
+        "url": "https://example.com/form",
+        "waitUntil": "dom_content_loaded"
+      },
+      "tool": "browser_navigate"
+    },
+    "response": {
+      "data": {
+        "delta": {
+          "documentGeneration": "6",
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "summary": "Navigated to /form",
+          "title": "Form",
+          "titleTruncated": false,
+          "url": "https://example.com/form",
+          "urlTruncated": false
+        },
+        "tabId": 42
+      },
+      "tool": "browser_navigate"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "button": "left",
+        "clickCount": 1,
+        "modifiers": ["shift"],
+        "tabId": 42,
+        "target": {
+          "expectedDocumentGeneration": "6",
+          "type": "coords",
+          "x": 150.0,
+          "y": 220.5
+        }
+      },
+      "tool": "browser_click"
+    },
+    "response": {
+      "data": {
+        "delta": {
+          "documentGeneration": "6",
+          "focusedRef": "@e2",
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "summary": "Clicked viewport coordinates",
+          "title": "Form",
+          "titleTruncated": false,
+          "url": "https://example.com/form",
+          "urlTruncated": false
+        },
+        "hitPoint": {
+          "x": 150.0,
+          "y": 220.5
+        },
+        "tabId": 42
+      },
+      "tool": "browser_click"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "clearFirst": true,
+        "delayMs": 0,
+        "submit": false,
+        "tabId": 42,
+        "target": {
+          "expectedAttachmentGeneration": "2",
+          "ref": "@e2",
+          "type": "ref"
+        },
+        "text": "hello world"
+      },
+      "tool": "browser_type"
+    },
+    "response": {
+      "data": {
+        "charsTyped": 11,
+        "delta": {
+          "documentGeneration": "6",
+          "focusedRef": "@e2",
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "summary": "Typed 11 characters",
+          "title": "Form",
+          "titleTruncated": false,
+          "url": "https://example.com/form",
+          "urlTruncated": false
+        },
+        "tabId": 42
+      },
+      "tool": "browser_type"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "key": "Enter",
+        "modifiers": ["control"],
+        "tabId": 42
+      },
+      "tool": "browser_press_key"
+    },
+    "response": {
+      "data": {
+        "delta": {
+          "documentGeneration": "6",
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "summary": "Pressed Control+Enter",
+          "title": "Form",
+          "titleTruncated": false,
+          "url": "https://example.com/form",
+          "urlTruncated": false
+        },
+        "tabId": 42
+      },
+      "tool": "browser_press_key"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "fields": [
+          {
+            "kind": "text",
+            "target": {
+              "expectedAttachmentGeneration": "2",
+              "ref": "@e2",
+              "type": "ref"
+            },
+            "value": "sample"
+          },
+          {
+            "kind": "checkbox",
+            "target": {
+              "expectedAttachmentGeneration": "2",
+              "ref": "@e3",
+              "type": "ref"
+            },
+            "value": "true"
+          }
+        ],
+        "submitTarget": {
+          "expectedAttachmentGeneration": "2",
+          "ref": "@e4",
+          "type": "ref"
+        },
+        "tabId": 42
+      },
+      "tool": "browser_fill_form"
+    },
+    "response": {
+      "data": {
+        "delta": {
+          "documentGeneration": "7",
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "summary": "Filled 2 fields and submitted",
+          "title": "Submitted",
+          "titleTruncated": false,
+          "url": "https://example.com/submitted",
+          "urlTruncated": false
+        },
+        "filledCount": 2,
+        "tabId": 42
+      },
+      "tool": "browser_fill_form"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "action": "drag",
+        "endTarget": {
+          "expectedDocumentGeneration": "7",
+          "type": "coords",
+          "x": 320.0,
+          "y": 400.0
+        },
+        "steps": 6,
+        "tabId": 42,
+        "target": {
+          "expectedAttachmentGeneration": "2",
+          "ref": "@e5",
+          "type": "ref"
+        }
+      },
+      "tool": "browser_pointer"
+    },
+    "response": {
+      "data": {
+        "delta": {
+          "documentGeneration": "7",
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "summary": "Dragged element",
+          "title": "Submitted",
+          "titleTruncated": false,
+          "url": "https://example.com/submitted",
+          "urlTruncated": false
+        },
+        "endPoint": {
+          "x": 320.0,
+          "y": 400.0
+        },
+        "startPoint": {
+          "x": 120.0,
+          "y": 200.0
+        },
+        "tabId": 42
+      },
+      "tool": "browser_pointer"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "behavior": "instant",
+        "deltaX": 0.0,
+        "deltaY": 480.0,
+        "tabId": 42
+      },
+      "tool": "browser_scroll"
+    },
+    "response": {
+      "data": {
+        "delta": {
+          "documentGeneration": "7",
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "summary": "Scrolled down 480px",
+          "title": "Submitted",
+          "titleTruncated": false,
+          "url": "https://example.com/submitted",
+          "urlTruncated": false
+        },
+        "scrollX": 0.0,
+        "scrollY": 480.0,
+        "tabId": 42
+      },
+      "tool": "browser_scroll"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "action": "accept",
+        "dialogGeneration": "2",
+        "promptText": "yes",
+        "tabId": 42
+      },
+      "tool": "browser_dialog"
+    },
+    "response": {
+      "data": {
+        "delta": {
+          "documentGeneration": "7",
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "summary": "Accepted dialog generation 2",
+          "title": "Submitted",
+          "titleTruncated": false,
+          "url": "https://example.com/submitted",
+          "urlTruncated": false
+        },
+        "dialogGeneration": "2",
+        "handled": true,
+        "tabId": 42
+      },
+      "tool": "browser_dialog"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "dispatchEvents": false,
+        "stagingIds": ["stg_01", "stg_02"],
+        "tabId": 42,
+        "target": {
+          "expectedAttachmentGeneration": "2",
+          "ref": "@e6",
+          "type": "ref"
+        }
+      },
+      "tool": "browser_upload_files"
+    },
+    "response": {
+      "data": {
+        "delta": {
+          "documentGeneration": "7",
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "summary": "Attached 2 staged files",
+          "title": "Submitted",
+          "titleTruncated": false,
+          "url": "https://example.com/submitted",
+          "urlTruncated": false
+        },
+        "fileCount": 2,
+        "tabId": 42
+      },
+      "tool": "browser_upload_files"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "limit": 20,
+        "state": "complete",
+        "tabId": 42
+      },
+      "tool": "browser_downloads"
+    },
+    "response": {
+      "data": {
+        "downloads": [
+          {
+            "attributionConfidence": "exact",
+            "bytesReceived": 1024,
+            "endedAtMs": 1767000009000,
+            "filename": {
+              "boundary": "untrusted_dl_01",
+              "content": "report-1.csv",
+              "origin": "https://example.com"
+            },
+            "id": "dl_1",
+            "mimeType": "text/csv",
+            "startedAtMs": 1767000008000,
+            "state": "complete",
+            "tabId": 42,
+            "totalBytes": 1024,
+            "url": "https://example.com/report-1.csv"
+          },
+          {
+            "attributionConfidence": "high",
+            "bytesReceived": 2048,
+            "filename": {
+              "boundary": "untrusted_dl_02",
+              "content": "report-2.csv",
+              "origin": "https://example.com"
+            },
+            "id": "dl_2",
+            "startedAtMs": 1767000008500,
+            "state": "complete",
+            "tabId": 42,
+            "url": "https://example.com/report-2.csv"
+          },
+          {
+            "attributionConfidence": "ambiguous",
+            "bytesReceived": 512,
+            "filename": {
+              "boundary": "untrusted_dl_03",
+              "content": "report-3.csv",
+              "origin": "https://example.com"
+            },
+            "id": "dl_3",
+            "startedAtMs": 1767000008700,
+            "state": "complete",
+            "tabId": 42,
+            "url": "https://example.com/report-3.csv"
+          },
+          {
+            "attributionConfidence": "profile_wide",
+            "bytesReceived": 4096,
+            "filename": {
+              "boundary": "untrusted_dl_04",
+              "content": "archive.zip",
+              "origin": "https://example.com"
+            },
+            "id": "dl_4",
+            "startedAtMs": 1767000008900,
+            "state": "complete",
+            "tabId": 42,
+            "url": "https://example.com/archive.zip"
+          }
+        ]
+      },
+      "tool": "browser_downloads"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "awaitPromise": true,
+        "expression": "document.title",
+        "returnByValue": true,
+        "tabId": 42
+      },
+      "tool": "browser_eval"
+    },
+    "response": {
+      "data": {
+        "documentGeneration": "7",
+        "result": {
+          "boundary": "untrusted_6b86b273ff34",
+          "content": "\"Submitted\"",
+          "origin": "https://example.com"
+        },
+        "tabId": 42
+      },
+      "tool": "browser_eval"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "condition": {
+          "expectedAttachmentGeneration": "2",
+          "kind": "ref_state",
+          "ref": "@e7",
+          "state": "visible"
+        },
+        "tabId": 42,
+        "timeoutMs": 5000
+      },
+      "tool": "browser_wait"
+    },
+    "response": {
+      "data": {
+        "elapsedMs": 145,
+        "matchedValue": {
+          "boundary": "untrusted_wait_01",
+          "content": "visible",
+          "origin": "https://example.com"
+        },
+        "satisfied": true,
+        "tabId": 42
+      },
+      "tool": "browser_wait"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "prompt": "Complete verification in the active tab, then approve.",
+        "reason": "verification_required",
+        "requireApproval": true,
+        "tabId": 42,
+        "timeoutMs": 60000
+      },
+      "tool": "browser_request_human"
+    },
+    "response": {
+      "data": {
+        "approvalId": "appr_02",
+        "elapsedMs": 4200,
+        "note": "approved by user",
+        "status": "approved",
+        "tabId": 42
+      },
+      "tool": "browser_request_human"
+    }
+  }
+]

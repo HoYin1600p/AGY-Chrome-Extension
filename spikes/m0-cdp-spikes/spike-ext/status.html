@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>AGY M0 CDP Spike Status</title>
+  <link rel="stylesheet" href="status.css" />
+</head>
+<body>
+  <main>
+    <h1>AGY M0 CDP Spike Runner</h1>
+    <p>Manual trigger page for local fixture-server runs (strict CSP, zero inline scripts).</p>
+
+    <form id="run-form">
+      <label>
+        Origin A
+        <input id="origin-a" type="url" placeholder="http://127.0.0.1:PORT_A" required />
+      </label>
+      <label>
+        Origin B
+        <input id="origin-b" type="url" placeholder="http://127.0.0.1:PORT_B" required />
+      </label>
+      <button id="run-btn" type="submit">Run All 4 Automated Spikes</button>
+    </form>
+
+    <section>
+      <h2>Latest Report</h2>
+      <pre id="report-output">No report recorded yet.</pre>
+    </section>
+
+    <section>
+      <h2>Manual Check: Password-Manager Iframe Attach Block</h2>
+      <ul id="manual-list"></ul>
+    </section>
+  </main>
+  <script type="module" src="status.js"></script>
+</body>
+</html>

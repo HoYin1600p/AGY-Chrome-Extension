@@ -1,0 +1,26 @@
+{
+  "name": "agy-chrome-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cross-platform Chrome MV3 extension + Rust native host & MCP server for Antigravity.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HoYin1600p/AGY-Chrome-Extension"
+  },
+  "scripts": {
+    "codegen:rust": "cargo run -p agy-protocol --features schema-gen --bin agy-schema-gen -- --out-dir protocol/schema",
+    "codegen:rust:check": "cargo run -p agy-protocol --features schema-gen --bin agy-schema-gen -- --out-dir protocol/schema --check",
+    "codegen:ts": "node scripts/generate-ts-protocol.mjs",
+    "codegen:ts:check": "node scripts/generate-ts-protocol.mjs --check",
+    "codegen": "npm run codegen:rust && npm run codegen:ts",
+    "codegen:check": "npm run codegen:rust:check && npm run codegen:ts:check",
+    "verify:contracts": "node scripts/verify-contracts.mjs",
+    "verify:plugin": "node scripts/verify-plugin.mjs",
+    "package:release": "node scripts/package-release.mjs",
+    "ext:typecheck": "npm --prefix extension run typecheck",
+    "ext:lint": "npm --prefix extension run lint",
+    "ext:test": "npm --prefix extension test",
+    "ext:build": "npm --prefix extension run build"
+  }
+}

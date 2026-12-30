@@ -1,0 +1,19 @@
+# Rust
+/target
+
+# Node / Extension
+**/node_modules
+extension/dist
+extension/dist-cws
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
+
+# Secrets, private keys & release archives
+*.pem
+*.crx
+*.zip
+*.tar.gz
+*.sha256

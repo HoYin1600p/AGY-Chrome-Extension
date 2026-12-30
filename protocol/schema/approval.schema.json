@@ -1,0 +1,41 @@
+{
+  "$defs": {
+    "ApprovalId": {
+      "description": "Unique identifier for a single-use human approval grant.",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+      "type": "string"
+    },
+    "OperationId": {
+      "description": "Unique identifier for an individual operation / side-effecting call.",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+      "type": "string"
+    },
+    "SafeU64": {
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "$id": "urn:agy-chrome:schema:approval.v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Typed `details` payload required for `APPROVAL_PENDING` errors.",
+  "properties": {
+    "approvalId": {
+      "$ref": "#/$defs/ApprovalId"
+    },
+    "expiresAtMs": {
+      "$ref": "#/$defs/SafeU64"
+    },
+    "operationId": {
+      "$ref": "#/$defs/OperationId"
+    }
+  },
+  "required": [
+    "approvalId",
+    "operationId",
+    "expiresAtMs"
+  ],
+  "title": "ApprovalPendingDetails",
+  "type": "object"
+}

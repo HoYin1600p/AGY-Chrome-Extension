@@ -1,0 +1,380 @@
+[
+  {
+    "browserSessionId": "bsess_01",
+    "capabilities": ["cdp_1_3", "oopif_flatten", "dialog_fencing"],
+    "clientName": "agy-mcp",
+    "clientNonce": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "clientVersion": "0.1.0",
+    "hostGeneration": "1",
+    "instanceId": "inst_mcp_01",
+    "kind": "hello",
+    "maxProtocolVersion": 1,
+    "minProtocolVersion": 1,
+    "profileId": "default",
+    "v": 1
+  },
+  {
+    "connectionId": "conn_01",
+    "kind": "auth_challenge",
+    "serverNonce": "9f86d081884c7d659a2feaa0c55ad0159f86d081884c7d659a2feaa0c55ad015",
+    "serverProof": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+    "v": 1
+  },
+  {
+    "clientProof": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "clientSessionId": "client_01",
+    "connectionId": "conn_01",
+    "kind": "auth_response",
+    "resumeCredentials": [
+      {
+        "resumeCredential": "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000",
+        "session": "sess_01"
+      }
+    ],
+    "v": 1
+  },
+  {
+    "code": "AUTH_FAILED",
+    "kind": "auth_error",
+    "message": "Client HMAC proof verification failed.",
+    "v": 1
+  },
+  {
+    "claims": [
+      {
+        "resumeCredential": "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000",
+        "session": "sess_01"
+      }
+    ],
+    "clientSessionId": "client_01",
+    "connectionId": "conn_01",
+    "id": "req_resume_01",
+    "kind": "resume_sessions_request",
+    "v": 1
+  },
+  {
+    "connectionId": "conn_01",
+    "id": "req_resume_01",
+    "kind": "resume_sessions_response",
+    "resumed": [
+      {
+        "leaseGeneration": "5",
+        "resumeCredential": "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999",
+        "session": "sess_01"
+      }
+    ],
+    "v": 1
+  },
+  {
+    "clientSessionId": "client_01",
+    "connectionId": "conn_01",
+    "kind": "client_disconnected",
+    "reason": "ipc_eof",
+    "v": 1
+  },
+  {
+    "browserSessionId": "bsess_01",
+    "capabilities": ["cdp_1_3", "oopif_flatten", "dialog_fencing"],
+    "connectionId": "conn_01",
+    "hostGeneration": "1",
+    "instanceId": "inst_host_01",
+    "kind": "hello_ack",
+    "negotiatedVersion": 1,
+    "profileId": "default",
+    "resumedSessions": [
+      {
+        "leaseGeneration": "5",
+        "resumeCredential": "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999",
+        "session": "sess_01"
+      }
+    ],
+    "stagingRoot": "/var/lib/agy-chrome/staging/conn_01",
+    "v": 1
+  },
+  {
+    "approvalContinuation": {
+      "approvalId": "appr_01",
+      "operationId": "op_01"
+    },
+    "clientSessionId": "client_01",
+    "command": {
+      "params": {
+        "button": "left",
+        "clickCount": 1,
+        "tabId": 42,
+        "target": {
+          "expectedAttachmentGeneration": "2",
+          "expectedDocumentGeneration": "7",
+          "frameId": "frame-root",
+          "ref": "@e12",
+          "type": "ref"
+        }
+      },
+      "tool": "browser_click"
+    },
+    "deadlineMs": 30000,
+    "id": "req_01",
+    "kind": "request",
+    "profileId": "default",
+    "session": "sess_01",
+    "v": 1
+  },
+  {
+    "clientSessionId": "client_01",
+    "id": "req_stage_01",
+    "kind": "stage_files_request",
+    "sourcePaths": ["/srv/uploads/report.pdf"],
+    "v": 1
+  },
+  {
+    "body": {
+      "staged": [
+        {
+          "byteSize": 1024,
+          "fileName": "report.pdf",
+          "stagingId": "stg_01"
+        }
+      ],
+      "status": "ok"
+    },
+    "id": "req_stage_01",
+    "kind": "stage_files_response",
+    "v": 1
+  },
+  {
+    "approvalContinuation": {
+      "approvalId": "appr_02",
+      "operationId": "op_02"
+    },
+    "clientSessionId": "client_01",
+    "connectionId": "conn_01",
+    "deadlineMs": 30000,
+    "dispatchEvents": false,
+    "id": "req_upload_01",
+    "kind": "upload_dispatch",
+    "profileId": "default",
+    "resolvedFiles": [
+      {
+        "byteSize": 1024,
+        "fileName": "report.pdf",
+        "stagedPath": "/var/lib/agy-chrome/staging/conn_01/stg_01",
+        "stagingId": "stg_01"
+      }
+    ],
+    "session": "sess_01",
+    "stagingIds": ["stg_01"],
+    "tabId": 42,
+    "target": {
+      "expectedAttachmentGeneration": "2",
+      "ref": "@e6",
+      "type": "ref"
+    },
+    "v": 1
+  },
+  {
+    "body": {
+      "result": {
+        "data": {
+          "delta": {
+            "documentGeneration": "7",
+            "focusedRef": "@e12",
+            "runtimeState": {
+              "attachment": "attached",
+              "execution": "idle",
+              "humanAuthority": "active"
+            },
+            "summary": "Clicked submit button",
+            "title": "Dashboard",
+            "titleTruncated": false,
+            "url": "https://example.com/dashboard",
+            "urlTruncated": false
+          },
+          "hitPoint": {
+            "x": 240.5,
+            "y": 412.25
+          },
+          "tabId": 42
+        },
+        "tool": "browser_click"
+      },
+      "status": "ok"
+    },
+    "id": "req_01",
+    "kind": "response",
+    "v": 1
+  },
+  {
+    "body": {
+      "error": {
+        "code": "TIMEOUT",
+        "details": {
+          "elapsedMs": 30000
+        },
+        "message": "Action timed out with unknown outcome.",
+        "outcome": "unknown",
+        "retryable": false
+      },
+      "status": "error"
+    },
+    "id": "req_02",
+    "kind": "response",
+    "v": 1
+  },
+  {
+    "event": {
+      "browserSessionId": "bsess_01",
+      "profileId": "default",
+      "reason": "user_clicked_pause",
+      "type": "session.paused"
+    },
+    "kind": "event",
+    "seq": "1",
+    "timestampMs": 1767000000000,
+    "v": 1
+  },
+  {
+    "event": {
+      "browserSessionId": "bsess_01",
+      "profileId": "default",
+      "type": "session.resumed"
+    },
+    "kind": "event",
+    "seq": "2",
+    "timestampMs": 1767000005000,
+    "v": 1
+  },
+  {
+    "event": {
+      "attachmentGeneration": "3",
+      "reason": "debugger_detached_by_user",
+      "tabId": 42,
+      "type": "tab.detached"
+    },
+    "kind": "event",
+    "seq": "3",
+    "timestampMs": 1767000010000,
+    "v": 1
+  },
+  {
+    "event": {
+      "dialog": {
+        "defaultPrompt": {
+          "boundary": "untrusted_dlg_prompt_01",
+          "content": "confirm",
+          "origin": "https://example.com"
+        },
+        "dialogGeneration": "2",
+        "dialogType": "prompt",
+        "hasBrowserHandler": true,
+        "message": {
+          "boundary": "untrusted_dlg_msg_01",
+          "content": "Enter confirmation token",
+          "origin": "https://example.com"
+        },
+        "url": "https://example.com/settings"
+      },
+      "tabId": 42,
+      "type": "dialog.opened"
+    },
+    "kind": "event",
+    "seq": "4",
+    "timestampMs": 1767000015000,
+    "v": 1
+  },
+  {
+    "event": {
+      "accepted": true,
+      "dialogGeneration": "2",
+      "tabId": 42,
+      "type": "dialog.closed"
+    },
+    "kind": "event",
+    "seq": "5",
+    "timestampMs": 1767000016000,
+    "v": 1
+  },
+  {
+    "event": {
+      "approval": {
+        "approvalId": "appr_01",
+        "commandName": "browser_upload_files",
+        "expiresAtMs": 1767000120000,
+        "operationId": "op_01",
+        "origin": "https://example.com",
+        "status": "approved",
+        "summary": "Upload 1 staged file",
+        "tabId": 42
+      },
+      "type": "approval.updated"
+    },
+    "kind": "event",
+    "seq": "6",
+    "timestampMs": 1767000020000,
+    "v": 1
+  },
+  {
+    "event": {
+      "deadlineMs": 5000,
+      "hostGeneration": "2",
+      "reason": "upgrade_in_progress",
+      "type": "host.draining"
+    },
+    "kind": "event",
+    "seq": "7",
+    "timestampMs": 1767000025000,
+    "v": 1
+  },
+  {
+    "event": {
+      "profileId": "default",
+      "profileLabel": "Work",
+      "settings": {
+        "autonomyMode": "confirm_sensitive",
+        "captureResponseBodies": false,
+        "domainRules": {
+          "allow": [],
+          "block": []
+        },
+        "onboardingCompleted": true,
+        "screenshotDefaultFormat": "jpeg",
+        "screenshotMaxDimension": 1280,
+        "showCursorFeedback": true,
+        "showTakeoverHud": true,
+        "uploadAllowedRoots": []
+      },
+      "type": "profile.updated"
+    },
+    "kind": "event",
+    "seq": "8",
+    "timestampMs": 1767000030000,
+    "v": 1
+  },
+  {
+    "clientSessionId": "client_01",
+    "kind": "cancel",
+    "reason": "caller_aborted",
+    "requestId": "req_03",
+    "v": 1
+  },
+  {
+    "clientSessionId": "client_01",
+    "kind": "session_closed",
+    "leaseGeneration": "5",
+    "reason": "lease_revoked",
+    "session": "sess_01",
+    "tabIds": [42, 43],
+    "v": 1
+  },
+  {
+    "id": "ping_01",
+    "kind": "ping",
+    "timestampMs": 1767000035000,
+    "v": 1
+  },
+  {
+    "id": "ping_01",
+    "kind": "pong",
+    "timestampMs": 1767000035004,
+    "v": 1
+  }
+]

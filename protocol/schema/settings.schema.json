@@ -1,0 +1,102 @@
+{
+  "$defs": {
+    "AutonomyMode": {
+      "description": "Autonomy level governing when human approval is required.",
+      "enum": [
+        "autonomous",
+        "confirm_sensitive",
+        "strict"
+      ],
+      "type": "string"
+    },
+    "DomainRules": {
+      "additionalProperties": false,
+      "description": "Origin/domain allow and block lists enforced by the policy engine.",
+      "properties": {
+        "allow": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "block": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "allow",
+        "block"
+      ],
+      "type": "object"
+    },
+    "ScreenshotFormat": {
+      "description": "Image format used for browser screenshots.",
+      "enum": [
+        "jpeg",
+        "webp",
+        "png"
+      ],
+      "type": "string"
+    }
+  },
+  "$id": "urn:agy-chrome:schema:settings.v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Persistent extension settings synchronized with the native host.",
+  "properties": {
+    "autonomyMode": {
+      "$ref": "#/$defs/AutonomyMode"
+    },
+    "captureResponseBodies": {
+      "type": "boolean"
+    },
+    "domainRules": {
+      "$ref": "#/$defs/DomainRules"
+    },
+    "onboardingCompleted": {
+      "type": "boolean"
+    },
+    "profileLabel": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "screenshotDefaultFormat": {
+      "$ref": "#/$defs/ScreenshotFormat"
+    },
+    "screenshotMaxDimension": {
+      "maximum": 16384,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "showCursorFeedback": {
+      "type": "boolean"
+    },
+    "showTakeoverHud": {
+      "type": "boolean"
+    },
+    "uploadAllowedRoots": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "autonomyMode",
+    "onboardingCompleted",
+    "domainRules",
+    "showTakeoverHud",
+    "showCursorFeedback",
+    "screenshotDefaultFormat",
+    "screenshotMaxDimension",
+    "uploadAllowedRoots",
+    "captureResponseBodies"
+  ],
+  "title": "Settings",
+  "type": "object"
+}

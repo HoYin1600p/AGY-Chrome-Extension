@@ -1,0 +1,21 @@
+{
+  "name": "agy-chrome-control",
+  "displayName": "AGY Chrome Control",
+  "version": "0.1.0",
+  "description": "Control your real Google Chrome profiles from Antigravity without remote debugging ports — 23 MCP tools over OS-private authenticated IPC with human-in-the-loop approvals.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "HoYin1600p",
+    "url": "https://github.com/HoYin1600p"
+  },
+  "homepage": "https://github.com/HoYin1600p/AGY-Chrome-Extension",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HoYin1600p/AGY-Chrome-Extension.git"
+  },
+  "suggestedPrompts": [
+    "Check which Chrome profiles are connected and list the open tabs.",
+    "Snapshot the active tab, read its main content, and summarize the interactive elements.",
+    "Open a form page in a new tab, fill out the fields safely, and pause for my approval before submitting."
+  ]
+}

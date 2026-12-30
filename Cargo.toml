@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/agy-protocol",
+    "crates/agy-ipc",
+    "crates/agy-native-host",
+    "crates/agy-mcp",
+    "crates/agy-install",
+    "crates/agy-chrome",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/HoYin1600p/AGY-Chrome-Extension"
+authors = ["HoYin1600p"]
+
+[workspace.dependencies]
+agy-protocol = { path = "crates/agy-protocol" }
+agy-ipc = { path = "crates/agy-ipc" }
+agy-native-host = { path = "crates/agy-native-host" }
+agy-mcp = { path = "crates/agy-mcp" }
+agy-install = { path = "crates/agy-install" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = { version = "1", features = ["derive", "uuid1"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time", "net", "fs", "process"] }
+tokio-util = { version = "0.7" }
+uuid = { version = "1", features = ["v4", "serde"] }
+hex = "0.4"
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2"
+rand = "0.9"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_Pipes"] }
+libc = "0.2"
+rmcp = { version = "3.17", features = ["server", "macros", "transport-io"] }

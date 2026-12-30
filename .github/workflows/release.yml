@@ -1,0 +1,346 @@
+name: Release
+
+# Manual trigger only for now to avoid burning private-repo Actions minutes.
+# When published on GitHub, add tag trigger:
+# on:
+#   push:
+#     tags: ["v*"]
+#   workflow_dispatch:
+#     inputs:
+#       version: ...
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (must match workspace manifests)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_STRIP: "true"
+
+jobs:
+  validate:
+    name: validate (version + codegen:check)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Validate release version against workspace manifests
+        id: check
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const cargo = fs.readFileSync("Cargo.toml", "utf8");
+            const cargoMatch = cargo.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+            if (!cargoMatch) { console.error("Could not parse [workspace.package] version in Cargo.toml"); process.exit(1); }
+            const cargoVer = cargoMatch[1];
+            const rootPkgVer = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const extPkgVer = JSON.parse(fs.readFileSync("extension/package.json", "utf8")).version;
+            const pluginVer = JSON.parse(fs.readFileSync("plugins/agy-chrome-control/plugin.json", "utf8")).version;
+            const versions = [
+              ["Cargo.toml", cargoVer],
+              ["package.json", rootPkgVer],
+              ["extension/package.json", extPkgVer],
+              ["plugins/agy-chrome-control/plugin.json", pluginVer],
+            ];
+            if (versions.some(([, ver]) => ver !== cargoVer)) {
+              console.error(`Version mismatch: ${versions.map(([k, v]) => `${k}=${v}`).join(", ")}`);
+              process.exit(1);
+            }
+            const requested = process.env.INPUT_VERSION.trim();
+            if (requested && requested !== cargoVer) {
+              console.error(`Requested version ${requested} does not match manifest version ${cargoVer}`);
+              process.exit(1);
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${cargoVer}\n`);
+            console.log(`Validated release version: ${cargoVer}`);
+          '
+
+      - name: Install extension dependencies
+        run: npm --prefix extension ci
+
+      - name: Check schema and TypeScript codegen drift
+        run: npm run codegen:check
+
+      - name: Verify Antigravity plugin bundle
+        run: npm run verify:plugin
+
+  build-binaries:
+    name: build (${{ matrix.target }})
+    needs: [validate]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive_ext: tar.gz
+            bin_name: agy-chrome
+            cross_linux_arm64: false
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            archive_ext: tar.gz
+            bin_name: agy-chrome
+            cross_linux_arm64: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_ext: zip
+            bin_name: agy-chrome.exe
+            cross_linux_arm64: false
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            archive_ext: zip
+            bin_name: agy-chrome.exe
+            cross_linux_arm64: false
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive_ext: tar.gz
+            bin_name: agy-chrome
+            cross_linux_arm64: false
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive_ext: tar.gz
+            bin_name: agy-chrome
+            cross_linux_arm64: false
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install Linux ARM64 cross-linker
+        if: matrix.cross_linux_arm64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Build release binary (Unix)
+        if: runner.os != 'Windows'
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          set -euo pipefail
+          REMAP_FLAGS="--remap-path-prefix=${HOME}=/home/builder"
+          if [ -n "${CARGO_HOME:-}" ]; then
+            REMAP_FLAGS="${REMAP_FLAGS} --remap-path-prefix=${CARGO_HOME}=/cargo"
+          fi
+          if [ -n "${RUSTUP_HOME:-}" ]; then
+            REMAP_FLAGS="${REMAP_FLAGS} --remap-path-prefix=${RUSTUP_HOME}=/rustup"
+          fi
+          REMAP_FLAGS="${REMAP_FLAGS} --remap-path-prefix=${GITHUB_WORKSPACE}=/src"
+          export RUSTFLAGS="${REMAP_FLAGS} -C strip=symbols"
+          cargo build --release --locked --bin agy-chrome --target "${{ matrix.target }}"
+
+      - name: Build release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $remap = @(
+            "--remap-path-prefix=$($env:USERPROFILE)=/home/builder"
+          )
+          if ($env:CARGO_HOME) { $remap += "--remap-path-prefix=$($env:CARGO_HOME)=/cargo" }
+          if ($env:RUSTUP_HOME) { $remap += "--remap-path-prefix=$($env:RUSTUP_HOME)=/rustup" }
+          $remap += "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/src"
+          $env:RUSTFLAGS = ($remap -join " ") + " -C strip=symbols"
+          cargo build --release --locked --bin agy-chrome --target "${{ matrix.target }}"
+
+      - name: Ad-hoc codesign binary (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          codesign --force --sign - "target/${{ matrix.target }}/release/agy-chrome"
+          codesign --verify --verbose=2 "target/${{ matrix.target }}/release/agy-chrome"
+
+      - name: Package binary archive (Unix)
+        if: runner.os != 'Windows'
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="agy-chrome-${RELEASE_VERSION}-${{ matrix.target }}.tar.gz"
+          mkdir -p dist
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${STAGE_DIR}"' EXIT
+          cp -p "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "${STAGE_DIR}/"
+          cp LICENSE THIRD_PARTY_NOTICES.md "${STAGE_DIR}/"
+          tar -czf "dist/${ARCHIVE}" -C "${STAGE_DIR}" "${{ matrix.bin_name }}" LICENSE THIRD_PARTY_NOTICES.md
+
+      - name: Package binary archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = "agy-chrome-$($env:RELEASE_VERSION)-${{ matrix.target }}.zip"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $files = @(
+            "target\${{ matrix.target }}\release\${{ matrix.bin_name }}",
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.md"
+          )
+          Compress-Archive -LiteralPath $files -DestinationPath "dist\$archive" -Force
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  build-extension:
+    name: build-extension (unpacked + cws + plugin)
+    needs: [validate]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install extension dependencies
+        run: npm --prefix extension ci
+
+      - name: Build unpacked extension (requires pinned public key)
+        env:
+          BUILD_TARGET: unpacked
+          AGY_EXTENSION_PUBLIC_KEY: ${{ secrets.AGY_EXTENSION_PUBLIC_KEY || vars.AGY_EXTENSION_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AGY_EXTENSION_PUBLIC_KEY}" ]; then
+            echo "AGY_EXTENSION_PUBLIC_KEY secret or variable must be set for unpacked release builds." >&2
+            exit 1
+          fi
+          npm run ext:build
+
+      - name: Build CWS extension
+        run: npm --prefix extension run build:cws
+
+      - name: Assert manifest key posture and version parity
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const expectedVersion = process.env.RELEASE_VERSION;
+            const unpacked = JSON.parse(fs.readFileSync("extension/dist/manifest.json", "utf8"));
+            if (!unpacked.key || typeof unpacked.key !== "string") {
+              console.error("extension/dist/manifest.json must contain string key");
+              process.exit(1);
+            }
+            if (unpacked.version !== expectedVersion) {
+              console.error(`extension/dist/manifest.json version ${unpacked.version} !== ${expectedVersion}`);
+              process.exit(1);
+            }
+            const cws = JSON.parse(fs.readFileSync("extension/dist-cws/manifest.json", "utf8"));
+            if ("key" in cws) {
+              console.error("extension/dist-cws/manifest.json must omit key");
+              process.exit(1);
+            }
+            if (cws.version !== expectedVersion) {
+              console.error(`extension/dist-cws/manifest.json version ${cws.version} !== ${expectedVersion}`);
+              process.exit(1);
+            }
+            console.log(`Manifest key posture and version (${expectedVersion}) verified (unpacked=present, cws=omitted).`);
+          '
+
+      - name: Verify contracts and MV3 bundle invariants
+        env:
+          AGY_EXTENSION_PUBLIC_KEY: ${{ secrets.AGY_EXTENSION_PUBLIC_KEY || vars.AGY_EXTENSION_PUBLIC_KEY }}
+        run: npm run verify:contracts
+
+      - name: Package extension and plugin zips
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${PWD}/dist"
+          mkdir -p "${OUT_DIR}"
+          STAGE_ROOT="$(mktemp -d)"
+          trap 'rm -rf "${STAGE_ROOT}"' EXIT
+
+          for pair in \
+            "extension/dist:agy-chrome-extension-${RELEASE_VERSION}-unpacked.zip" \
+            "extension/dist-cws:agy-chrome-extension-${RELEASE_VERSION}-cws.zip" \
+            "plugins/agy-chrome-control:agy-chrome-control-plugin-${RELEASE_VERSION}.zip"; do
+            src="${pair%%:*}"
+            zip_name="${pair#*:}"
+            stage="${STAGE_ROOT}/${zip_name%.zip}"
+            mkdir -p "${stage}"
+            cp -R "${src}/." "${stage}/"
+            cp LICENSE THIRD_PARTY_NOTICES.md "${stage}/"
+            (cd "${stage}" && zip -r -q "${OUT_DIR}/${zip_name}" .)
+          done
+
+      - name: Upload extension and plugin artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-extension-unpacked
+          path: dist/*.zip
+          if-no-files-found: error
+
+  checksums:
+    name: SHA256SUMS
+    needs: [build-binaries, build-extension]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum agy-chrome-* | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload final release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-chrome-release-bundle
+          path: artifacts/*
+          if-no-files-found: error
+      # Release checklist before publishing publicly:
+      # 1. Run local source + binary identity/path leak scan (no personal names, local paths, or .pem keys).
+      # 2. Verify SHA256SUMS.txt and macOS ad-hoc codesign status.
+      # 3. Enable tag-triggered release publishing step when repository is public.

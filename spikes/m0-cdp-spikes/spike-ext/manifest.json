@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "AGY M0 CDP Spike Runner",
+  "version": "0.1.0",
+  "description": "Throwaway MV3 feasibility spike extension for OOPIF flattened sessions, two-lane dialogs, OffscreenCanvas in SW, and SW restart reconciliation.",
+  "minimum_chrome_version": "125",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none';"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "AGY M0 CDP Spikes"
+  }
+}

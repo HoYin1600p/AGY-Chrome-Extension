@@ -1,0 +1,32 @@
+{
+  "autonomyModes": ["autonomous", "confirm_sensitive", "strict"],
+  "default": {
+    "autonomyMode": "confirm_sensitive",
+    "captureResponseBodies": false,
+    "domainRules": {
+      "allow": [],
+      "block": []
+    },
+    "onboardingCompleted": false,
+    "screenshotDefaultFormat": "jpeg",
+    "screenshotMaxDimension": 1280,
+    "showCursorFeedback": true,
+    "showTakeoverHud": true,
+    "uploadAllowedRoots": []
+  },
+  "configured": {
+    "autonomyMode": "strict",
+    "captureResponseBodies": true,
+    "domainRules": {
+      "allow": ["https://example.com/*"],
+      "block": ["https://bank.example.invalid/*"]
+    },
+    "onboardingCompleted": true,
+    "profileLabel": "Work",
+    "screenshotDefaultFormat": "webp",
+    "screenshotMaxDimension": 1600,
+    "showCursorFeedback": false,
+    "showTakeoverHud": true,
+    "uploadAllowedRoots": ["/srv/uploads"]
+  }
+}
