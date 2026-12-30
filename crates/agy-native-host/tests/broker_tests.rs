@@ -117,6 +117,17 @@ fn pipe_pair() -> (PipeReader, PipeWriter, PipeInner) {
 // Test harness
 // ---------------------------------------------------------------------------
 
+#[cfg(not(unix))]
+fn test_temp_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_TMPDIR")
+        .or_else(|| std::env::var_os("TEMP"))
+        .or_else(|| std::env::var_os("TMP"))
+        .or_else(|| std::env::var_os("TMPDIR"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -125,7 +136,7 @@ impl TempDir {
         #[cfg(unix)]
         let dir = PathBuf::from(format!("/tmp/agy-{short}"));
         #[cfg(not(unix))]
-        let dir = std::env::temp_dir().join(format!("agy-nh-{short}"));
+        let dir = test_temp_dir().join(format!("agy-nh-{short}"));
         ensure_private_dir(&dir).expect("create private temp dir");
         Self(dir)
     }

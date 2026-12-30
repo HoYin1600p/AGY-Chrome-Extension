@@ -12,6 +12,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const VALID_EXT_ID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const VALID_EXT_ID_B: &str = "abcdefghijklmnopabcdefghijklmnop";
 
+#[cfg(not(unix))]
+fn test_temp_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_TMPDIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("TEMP").filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var_os("TMP").filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var_os("TMPDIR").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -22,7 +33,7 @@ impl TempDir {
         #[cfg(unix)]
         let path = PathBuf::from(format!("/tmp/agy-inst-{pid}-{id}"));
         #[cfg(not(unix))]
-        let path = std::env::temp_dir().join(format!("agy-install-test-{prefix}-{pid}-{id}"));
+        let path = test_temp_dir().join(format!("agy-install-test-{prefix}-{pid}-{id}"));
         #[cfg(unix)]
         let _ = prefix;
         let _ = std::fs::remove_dir_all(&path);

@@ -216,13 +216,24 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
+    #[cfg(not(unix))]
+    fn test_temp_dir() -> PathBuf {
+        std::env::var_os("CARGO_TARGET_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("TEMP").filter(|v| !v.is_empty()))
+            .or_else(|| std::env::var_os("TMP").filter(|v| !v.is_empty()))
+            .or_else(|| std::env::var_os("TMPDIR").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+    }
+
     #[test]
     fn concurrent_next_persisted_host_generation_is_strictly_unique() {
         let short = &Uuid::new_v4().simple().to_string()[..8];
         #[cfg(unix)]
         let dir = PathBuf::from(format!("/tmp/agy-hg-{short}"));
         #[cfg(not(unix))]
-        let dir = std::env::temp_dir().join(format!("agy-hg-{short}"));
+        let dir = test_temp_dir().join(format!("agy-hg-{short}"));
         ensure_private_dir(&dir).unwrap();
 
         let dir_arc = Arc::new(dir.clone());

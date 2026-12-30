@@ -31,6 +31,17 @@ const TINY_PNG_BASE64: &str =
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(not(unix))]
+fn test_temp_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_TMPDIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("TEMP").filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var_os("TMP").filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var_os("TMPDIR").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -43,7 +54,7 @@ impl TempDir {
         #[cfg(unix)]
         let dir = PathBuf::from(format!("/tmp/agy-{prefix}-{suffix}"));
         #[cfg(not(unix))]
-        let dir = std::env::temp_dir().join(format!("agy-e2e-{prefix}-{suffix}"));
+        let dir = test_temp_dir().join(format!("agy-e2e-{prefix}-{suffix}"));
         agy_ipc::ensure_private_dir(&dir).expect("create private temp runtime dir");
         Self(dir)
     }

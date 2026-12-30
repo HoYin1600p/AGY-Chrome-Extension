@@ -30,6 +30,7 @@ struct Config {
 fn parse_args() -> Result<Config, String> {
     let mut out_dir = PathBuf::from("protocol/schema");
     let mut check = false;
+    // nosemgrep: rust.lang.security.args.args
     let mut args = env::args().skip(1);
 
     while let Some(arg) = args.next() {

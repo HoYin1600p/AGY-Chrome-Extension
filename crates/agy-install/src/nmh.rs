@@ -484,6 +484,7 @@ pub fn read_hkcu_default_string(subkey: &str) -> Result<Option<String>, InstallE
 
     let mut hkey: HKEY = std::ptr::null_mut();
     // SAFETY: valid NUL-terminated UTF-16 subkey and out-pointer.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let status = unsafe {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
@@ -507,6 +508,7 @@ pub fn read_hkcu_default_string(subkey: &str) -> Result<Option<String>, InstallE
     impl Drop for KeyGuard {
         fn drop(&mut self) {
             // SAFETY: hkey was successfully opened above.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe {
                 let _ = RegCloseKey(self.0);
             }
@@ -517,6 +519,7 @@ pub fn read_hkcu_default_string(subkey: &str) -> Result<Option<String>, InstallE
     let mut value_type: u32 = 0;
     let mut byte_len: u32 = 0;
     // SAFETY: querying required buffer length for the default value (null name).
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let status = unsafe {
         RegQueryValueExW(
             hkey,
@@ -544,6 +547,7 @@ pub fn read_hkcu_default_string(subkey: &str) -> Result<Option<String>, InstallE
     let mut buf = vec![0u16; u16_len];
     let mut actual_len = (u16_len * 2) as u32;
     // SAFETY: buf has capacity for actual_len bytes.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let status = unsafe {
         RegQueryValueExW(
             hkey,
@@ -591,6 +595,7 @@ fn write_hkcu_default_string(subkey: &str, value_path: &Path) -> Result<(), Inst
 
     let mut hkey: HKEY = std::ptr::null_mut();
     // SAFETY: valid NUL-terminated UTF-16 subkey and out-pointer.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let status = unsafe {
         RegCreateKeyExW(
             HKEY_CURRENT_USER,
@@ -615,6 +620,7 @@ fn write_hkcu_default_string(subkey: &str, value_path: &Path) -> Result<(), Inst
     impl Drop for KeyGuard {
         fn drop(&mut self) {
             // SAFETY: hkey was created/opened above.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe {
                 let _ = RegCloseKey(self.0);
             }
@@ -626,6 +632,7 @@ fn write_hkcu_default_string(subkey: &str, value_path: &Path) -> Result<(), Inst
         path: value_path.to_path_buf(),
     })?;
     // SAFETY: wide_value is NUL-terminated UTF-16 of byte_len bytes.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let status = unsafe {
         RegSetValueExW(
             hkey,
@@ -657,6 +664,7 @@ fn delete_hkcu_tree(subkey: &str) -> Result<bool, InstallError> {
         .collect();
 
     // SAFETY: valid NUL-terminated UTF-16 subkey under HKCU.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide_key.as_ptr()) };
     if status == ERROR_FILE_NOT_FOUND {
         return Ok(false);

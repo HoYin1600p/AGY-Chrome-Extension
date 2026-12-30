@@ -119,6 +119,7 @@ pub fn candidate_runtime_dirs() -> Vec<PathBuf> {
         }
 
         // SAFETY: geteuid() has no preconditions and never fails.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let uid = unsafe { libc::geteuid() };
         push_unique(
             &mut dirs,
@@ -156,6 +157,7 @@ pub fn primary_runtime_dir() -> Result<PathBuf, IpcError> {
             }
         }
         // SAFETY: geteuid() has no preconditions and never fails.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let uid = unsafe { libc::geteuid() };
         let run_user = PathBuf::from(format!("/run/user/{uid}"));
         if run_user.is_dir() {
@@ -337,6 +339,7 @@ pub fn verify_private_dir(path: &Path) -> Result<(), IpcError> {
     {
         use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid() has no preconditions and never fails.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let euid = unsafe { libc::geteuid() };
         if meta.uid() != euid {
             return Err(IpcError::AuthFailed(format!(
@@ -383,6 +386,7 @@ fn apply_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 // SAFETY: Exclusively owns security descriptor allocated by Windows.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe {
                     LocalFree(self.0);
                 }
@@ -399,6 +403,7 @@ fn apply_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
 
     let mut sd_ptr: *mut c_void = ptr::null_mut();
     // SAFETY: `sddl_w` is NUL-terminated UTF-16 SDDL; returned descriptor freed by LocalFree.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl_w.as_ptr(),
@@ -416,6 +421,7 @@ fn apply_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
     let mut dacl_defaulted: i32 = 0;
     let mut dacl: *mut ACL = ptr::null_mut();
     // SAFETY: `sd_ptr` is a valid security descriptor owned by `_sd_guard`.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let ok = unsafe {
         GetSecurityDescriptorDacl(sd_ptr, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
     };
@@ -429,6 +435,7 @@ fn apply_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
         .chain(std::iter::once(0))
         .collect();
     // SAFETY: `path_w` is NUL-terminated UTF-16; `dacl` points inside live `_sd_guard`.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let err = unsafe {
         SetNamedSecurityInfoW(
             path_w.as_ptr(),
@@ -541,6 +548,8 @@ fn verify_windows_dir_owner(path: &Path) -> Result<(), IpcError> {
     impl Drop for HandleGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: HandleGuard exclusively owns a valid Win32 handle.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe {
                     CloseHandle(self.0);
                 }
@@ -552,6 +561,8 @@ fn verify_windows_dir_owner(path: &Path) -> Result<(), IpcError> {
     impl Drop for LocalSdGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: LocalSdGuard exclusively owns memory allocated by GetNamedSecurityInfoW.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe {
                     LocalFree(self.0);
                 }
@@ -560,6 +571,8 @@ fn verify_windows_dir_owner(path: &Path) -> Result<(), IpcError> {
     }
 
     let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: OpenProcessToken queries the current process pseudo-handle.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
     if ok == 0 || token.is_null() {
         return Err(IpcError::Io(std::io::Error::last_os_error()));
@@ -568,6 +581,8 @@ fn verify_windows_dir_owner(path: &Path) -> Result<(), IpcError> {
 
     let read_token_info = |class: i32| -> Result<Vec<u64>, IpcError> {
         let mut needed: u32 = 0;
+        // SAFETY: Null buffer call queries required byte size.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             GetTokenInformation(token, class, ptr::null_mut(), 0, &mut needed);
         }
@@ -576,6 +591,8 @@ fn verify_windows_dir_owner(path: &Path) -> Result<(), IpcError> {
         }
         let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
         let mut buf = vec![0u64; words];
+        // SAFETY: `buf` is u64-aligned and sized to at least `needed` bytes.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let ok = unsafe {
             GetTokenInformation(
                 token,
@@ -592,8 +609,12 @@ fn verify_windows_dir_owner(path: &Path) -> Result<(), IpcError> {
     };
 
     let user_buf = read_token_info(TokenUser)?;
+    // SAFETY: TokenUser buffer contains valid TOKEN_USER pointing into `user_buf`.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let user_sid = unsafe { (*(user_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
     let owner_buf = read_token_info(TokenOwner)?;
+    // SAFETY: TokenOwner buffer contains valid TOKEN_OWNER pointing into `owner_buf`.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let token_owner_sid = unsafe { (*(owner_buf.as_ptr() as *const TOKEN_OWNER)).Owner };
 
     let path_w: Vec<u16> = path
@@ -603,6 +624,8 @@ fn verify_windows_dir_owner(path: &Path) -> Result<(), IpcError> {
         .collect();
     let mut dir_owner: PSID = ptr::null_mut();
     let mut sd: *mut c_void = ptr::null_mut();
+    // SAFETY: `path_w` is NUL-terminated UTF-16; returned `sd` is freed by `_sd_guard`.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let err = unsafe {
         GetNamedSecurityInfoW(
             path_w.as_ptr(),
@@ -620,7 +643,9 @@ fn verify_windows_dir_owner(path: &Path) -> Result<(), IpcError> {
     }
     let _sd_guard = LocalSdGuard(sd);
 
+    // SAFETY: All SID pointers remain valid while buffers and `_sd_guard` are alive.
     let owner_ok = !dir_owner.is_null()
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         && unsafe {
             EqualSid(dir_owner, user_sid) != 0 || EqualSid(dir_owner, token_owner_sid) != 0
         };
@@ -661,6 +686,7 @@ fn verify_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 // SAFETY: HandleGuard exclusively owns a valid Win32 handle.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe {
                     CloseHandle(self.0);
                 }
@@ -673,6 +699,7 @@ fn verify_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 // SAFETY: LocalSdGuard exclusively owns memory allocated by GetNamedSecurityInfoW.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe {
                     LocalFree(self.0);
                 }
@@ -682,6 +709,7 @@ fn verify_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
 
     let mut token: HANDLE = ptr::null_mut();
     // SAFETY: OpenProcessToken queries the current process pseudo-handle.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
     if ok == 0 || token.is_null() {
         return Err(IpcError::Io(std::io::Error::last_os_error()));
@@ -691,6 +719,7 @@ fn verify_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
     let read_token_info = |class: i32| -> Result<Vec<u64>, IpcError> {
         let mut needed: u32 = 0;
         // SAFETY: Null buffer call queries required byte size.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             GetTokenInformation(token, class, ptr::null_mut(), 0, &mut needed);
         }
@@ -700,6 +729,7 @@ fn verify_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
         let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
         let mut buf = vec![0u64; words];
         // SAFETY: `buf` is u64-aligned and sized to at least `needed` bytes.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let ok = unsafe {
             GetTokenInformation(
                 token,
@@ -717,9 +747,11 @@ fn verify_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
 
     let user_buf = read_token_info(TokenUser)?;
     // SAFETY: TokenUser buffer contains valid TOKEN_USER pointing into `user_buf`.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let user_sid = unsafe { (*(user_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
     let owner_buf = read_token_info(TokenOwner)?;
     // SAFETY: TokenOwner buffer contains valid TOKEN_OWNER pointing into `owner_buf`.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let token_owner_sid = unsafe { (*(owner_buf.as_ptr() as *const TOKEN_OWNER)).Owner };
 
     let path_w: Vec<u16> = path
@@ -731,6 +763,7 @@ fn verify_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut sd: *mut c_void = ptr::null_mut();
     // SAFETY: `path_w` is NUL-terminated UTF-16; returned `sd` is freed by `_sd_guard`.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let err = unsafe {
         GetNamedSecurityInfoW(
             path_w.as_ptr(),
@@ -751,6 +784,7 @@ fn verify_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
     // Verify owner matches current user (or elevated process default token owner).
     // SAFETY: All SID pointers remain valid while buffers and `_sd_guard` are alive.
     let owner_ok = !dir_owner.is_null()
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         && unsafe {
             EqualSid(dir_owner, user_sid) != 0 || EqualSid(dir_owner, token_owner_sid) != 0
         };
@@ -764,6 +798,7 @@ fn verify_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
     let mut control: u16 = 0;
     let mut revision: u32 = 0;
     // SAFETY: `sd` is valid and owned by `_sd_guard`.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let ok = unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) };
     if ok == 0 {
         return Err(IpcError::Io(std::io::Error::last_os_error()));
@@ -788,6 +823,7 @@ fn verify_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
         AclBytesFree: 0,
     };
     // SAFETY: `dacl` points inside live `_sd_guard`.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let ok = unsafe {
         GetAclInformation(
             dacl,
@@ -810,11 +846,13 @@ fn verify_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
     for idx in 0..size_info.AceCount {
         let mut ace_ptr: *mut c_void = ptr::null_mut();
         // SAFETY: `idx < size_info.AceCount` and `dacl` is valid.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let ok = unsafe { GetAce(dacl, idx, &mut ace_ptr) };
         if ok == 0 || ace_ptr.is_null() {
             return Err(IpcError::Io(std::io::Error::last_os_error()));
         }
         // SAFETY: Every ACE starts with an ACE_HEADER.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
         if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
             return Err(IpcError::AuthFailed(format!(
@@ -832,6 +870,7 @@ fn verify_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
         }
         // SAFETY: ACCESS_ALLOWED_ACE_TYPE confirms layout starts with ACCESS_ALLOWED_ACE.
         let ace = ace_ptr as *const ACCESS_ALLOWED_ACE;
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let mask = unsafe { (*ace).Mask };
         if mask != GENERIC_ALL_MASK && mask != FILE_ALL_ACCESS_MASK {
             return Err(IpcError::AuthFailed(format!(
@@ -839,7 +878,9 @@ fn verify_windows_private_dir_dacl(path: &Path) -> Result<(), IpcError> {
                 path.display()
             )));
         }
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let ace_sid = unsafe { ptr::addr_of!((*ace).SidStart) as PSID };
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let same_user = unsafe { EqualSid(ace_sid, user_sid) != 0 };
         if !same_user {
             return Err(IpcError::AuthFailed(format!(
@@ -884,6 +925,7 @@ pub fn current_user_sid_string() -> Result<String, IpcError> {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 // SAFETY: HandleGuard exclusively owns a valid Win32 handle.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe {
                     CloseHandle(self.0);
                 }
@@ -896,6 +938,7 @@ pub fn current_user_sid_string() -> Result<String, IpcError> {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 // SAFETY: LocalMemGuard exclusively owns memory allocated by ConvertSidToStringSidW.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe {
                     LocalFree(self.0 as *mut c_void);
                 }
@@ -905,6 +948,7 @@ pub fn current_user_sid_string() -> Result<String, IpcError> {
 
     let mut token: HANDLE = ptr::null_mut();
     // SAFETY: OpenProcessToken queries the pseudo-handle of the current process.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
     if ok == 0 || token.is_null() {
         return Err(IpcError::Io(std::io::Error::last_os_error()));
@@ -913,6 +957,7 @@ pub fn current_user_sid_string() -> Result<String, IpcError> {
 
     let mut required_len: u32 = 0;
     // SAFETY: First call with null buffer queries required byte count.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut required_len);
     }
@@ -924,6 +969,7 @@ pub fn current_user_sid_string() -> Result<String, IpcError> {
     let word_count = (required_len as usize).div_ceil(std::mem::size_of::<u64>());
     let mut buffer = vec![0u64; word_count];
     // SAFETY: buffer is aligned for TOKEN_USER and large enough for required_len bytes.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let ok = unsafe {
         GetTokenInformation(
             token,
@@ -938,9 +984,11 @@ pub fn current_user_sid_string() -> Result<String, IpcError> {
     }
 
     // SAFETY: GetTokenInformation(TokenUser) populated a valid TOKEN_USER at the buffer start.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let token_user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
     let mut sid_str_ptr: *mut u16 = ptr::null_mut();
     // SAFETY: token_user.User.Sid points into `buffer`, which remains live through conversion.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let ok = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_str_ptr) };
     if ok == 0 || sid_str_ptr.is_null() {
         return Err(IpcError::Io(std::io::Error::last_os_error()));
@@ -949,6 +997,7 @@ pub fn current_user_sid_string() -> Result<String, IpcError> {
 
     let mut len = 0usize;
     // SAFETY: ConvertSidToStringSidW returns a NUL-terminated UTF-16 string.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         while *sid_str_ptr.add(len) != 0 {
             len += 1;
@@ -977,6 +1026,7 @@ pub fn is_process_alive(pid: u32) -> Option<bool> {
         return Some(false);
     }
     // SAFETY: Standard Win32 query for process liveness; handle closed immediately.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
@@ -990,7 +1040,10 @@ pub fn is_process_alive(pid: u32) -> Option<bool> {
     }
     let mut exit_code: u32 = 0;
     // SAFETY: `handle` is valid and owned by this function.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    // SAFETY: `handle` is valid and not used after closing.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         CloseHandle(handle);
     }
@@ -1011,6 +1064,7 @@ pub fn is_process_alive(pid: u32) -> Option<bool> {
         return None;
     };
     // SAFETY: Signal 0 performs existence/permission check without delivering a signal.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let rc = unsafe { libc::kill(raw_pid, 0) };
     if rc == 0 {
         return Some(true);

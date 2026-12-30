@@ -481,22 +481,42 @@ interface SelectFieldExecutionOutcome {
   readonly changed: boolean;
 }
 
+interface ExecuteSelectFieldParams {
+  readonly ctx: OperationContext;
+  readonly deps: ActionDispatchDeps;
+  readonly helpers: ActionLaneHelpers;
+  readonly recipient: ValidatedRecipient;
+  readonly control: FormControlInspection;
+  readonly entry: FormFieldEntry;
+  readonly index: number;
+  readonly targetIndex: number;
+  readonly fieldDocGen: string;
+  readonly isMac: boolean;
+  readonly isFinalField: boolean;
+  readonly approvedBinding: ResolvedTargetBinding | undefined;
+  readonly approvalConsumed: boolean;
+  readonly baselineExplicitAriaLabel: string | undefined;
+}
+
 async function executeSelectField(
-  ctx: OperationContext,
-  deps: ActionDispatchDeps,
-  helpers: ActionLaneHelpers,
-  recipient: ValidatedRecipient,
-  control: FormControlInspection,
-  entry: FormFieldEntry,
-  index: number,
-  targetIndex: number,
-  fieldDocGen: string,
-  isMac: boolean,
-  isFinalField: boolean,
-  approvedBinding: ResolvedTargetBinding | undefined,
-  approvalConsumed: boolean,
-  baselineExplicitAriaLabel: string | undefined,
+  params: ExecuteSelectFieldParams,
 ): Promise<SelectFieldExecutionOutcome> {
+  const {
+    ctx,
+    deps,
+    helpers,
+    recipient,
+    control,
+    entry,
+    index,
+    targetIndex,
+    fieldDocGen,
+    isMac,
+    isFinalField,
+    approvedBinding,
+    approvalConsumed,
+    baselineExplicitAriaLabel,
+  } = params;
   const currentIndex = control.selectedIndex;
   const beforeSelectedOpt =
     typeof currentIndex === "number" && Number.isInteger(currentIndex) && currentIndex >= 0
@@ -782,78 +802,148 @@ async function executeSelectField(
   return { dialog, dialogOpened, scriptedSelectFallback, changed };
 }
 
-/**
- * Executes `browser_fill_form`:
- * - Phase 1: Upfront inspection of ALL fields (disabled, `multiple`, missing or
- *   disabled options) BEFORE mutating field 1!
- * - Phase 2: Sequential execution tracking `fieldsCompleted` with post-action
- *   value verification.
- * - `select`: already-selected no-op; 1-step non-macOS single `<select>` uses
- *   ONE trusted `ArrowDown`/`ArrowUp` + verify (never falling back after a
- *   potentially effective dispatch!); multi-step or macOS uses isolated-world
- *   `selectedIndex` + ONE `input`/`change` under dialog race + summary tag.
- */
-export async function executeFillForm(
+interface FillFormApprovalState {
+  readonly fieldBindings: ResolvedTargetBinding[];
+  readonly submitBinding: ResolvedTargetBinding | null;
+  readonly approvalConsumed: boolean;
+}
+
+interface InspectFillFormFieldsParams {
+  readonly ctx: OperationContext;
+  readonly deps: ActionDispatchDeps;
+  readonly params: FillFormInput;
+  readonly liveDocGen: string;
+  readonly fieldBindings: readonly ResolvedTargetBinding[];
+  readonly approvalConsumed: boolean;
+}
+
+interface PrepareFieldForExecutionParams {
+  readonly ctx: OperationContext;
+  readonly deps: ActionDispatchDeps;
+  readonly plan: InspectedFieldPlan;
+  readonly fieldDocGen: string;
+  readonly approvedBinding: ResolvedTargetBinding | undefined;
+  readonly approvalConsumed: boolean;
+}
+
+interface PreparedFieldExecution {
+  readonly recipient: ValidatedRecipient;
+  readonly control: FormControlInspection;
+  readonly targetOptionIndex: number | undefined;
+  readonly labelBackendNodeId: number;
+  readonly baselineExplicitAriaLabel: string | undefined;
+}
+
+interface ExecuteTextFieldParams {
+  readonly ctx: OperationContext;
+  readonly deps: ActionDispatchDeps;
+  readonly helpers: ActionLaneHelpers;
+  readonly lease: LeaseRecord;
+  readonly fieldDocGen: string;
+  readonly entry: FormFieldEntry;
+  readonly index: number;
+  readonly isFinalField: boolean;
+  readonly recipient: ValidatedRecipient;
+  readonly control: FormControlInspection;
+  readonly approvedBinding: ResolvedTargetBinding | undefined;
+  readonly approvalConsumed: boolean;
+  readonly labelBackendNodeId: number;
+  readonly baselineExplicitAriaLabel: string | undefined;
+}
+
+interface TextFieldExecutionOutcome {
+  readonly dialog: DialogInfo | null;
+  readonly dialogOpened: boolean;
+  readonly changed: boolean;
+}
+
+interface ExecuteToggleFieldParams {
+  readonly ctx: OperationContext;
+  readonly deps: ActionDispatchDeps;
+  readonly helpers: ActionLaneHelpers;
+  readonly lease: LeaseRecord;
+  readonly entry: FormFieldEntry;
+  readonly index: number;
+  readonly isFinalField: boolean;
+  readonly recipient: ValidatedRecipient;
+  readonly control: FormControlInspection;
+  readonly approvedBinding: ResolvedTargetBinding | undefined;
+  readonly approvalConsumed: boolean;
+}
+
+interface SubmitFillFormParams {
+  readonly ctx: OperationContext;
+  readonly deps: ActionDispatchDeps;
+  readonly helpers: ActionLaneHelpers;
+  readonly lease: LeaseRecord;
+  readonly liveDocGen: string;
+  readonly submitTarget: NonNullable<FillFormInput["submitTarget"]>;
+  readonly submitBinding: ResolvedTargetBinding | null;
+  readonly approvalConsumed: boolean;
+  readonly anyFieldChanged: boolean;
+}
+
+async function prepareFillFormApproval(
   ctx: OperationContext,
   deps: ActionDispatchDeps,
   params: FillFormInput,
   lease: LeaseRecord,
   helpers: ActionLaneHelpers,
-): Promise<ActionRunResult<FillFormExecutionResult>> {
-  const isMac = deps.isMac ?? detectPlatformIsMac();
-  const liveDocGen = resolveLiveDocGen(deps.policy, ctx.tabId, lease.documentGeneration);
-
-  // Stage 1 (M4): Side-effect-free inspection of ALL fields + optional submitTarget
-  // BEFORE ANY scrolling, viewport check, focus, or mutation. Runs m4Gate ONCE.
+): Promise<FillFormApprovalState> {
   const fieldBindings: ResolvedTargetBinding[] = [];
   let submitBinding: ResolvedTargetBinding | null = null;
-  let approvalConsumed = false;
-  if (helpers.m4Gate) {
-    const maskedFields: Record<string, string> = {};
-    const assignedKeys = new Set<string>();
-    const labelCounts = new Map<string, number>();
-    for (let i = 0; i < params.fields.length; i++) {
-      ctx.assertActive();
-      const entry = params.fields[i]!;
-      const binding = await inspectApprovalTarget(ctx, deps, entry.target);
-      fieldBindings.push(binding);
-      const baseKey = binding.label ?? `field_${i}`;
-      let seenCount = (labelCounts.get(baseKey) ?? 0) + 1;
-      let key = seenCount === 1 ? baseKey : `${baseKey} (#${seenCount})`;
-      while (assignedKeys.has(key)) {
-        seenCount += 1;
-        key = `${baseKey} (#${seenCount})`;
-      }
-      labelCounts.set(baseKey, seenCount);
-      assignedKeys.add(key);
-      maskedFields[key] = binding.sensitive
-        ? REDACTED_MASK
-        : entry.kind === "text"
-          ? `[${Array.from(entry.value).length} chars]`
-          : entry.value;
-    }
-    const allBindings = [...fieldBindings];
-    if (params.submitTarget) {
-      submitBinding = await inspectApprovalTarget(ctx, deps, params.submitTarget);
-      allBindings.push(submitBinding);
-    }
-    const anySensitive = fieldBindings.some((b) => b.sensitive);
-    approvalConsumed = await runActionM4Gate(ctx, deps, lease, helpers, {
-      commandName: "browser_fill_form",
-      params,
-      resolvedTargets: allBindings,
-      sensitive: anySensitive,
-      summary: summarizeFillForm(params.fields.length, {
-        submitted: Boolean(params.submitTarget),
-      }),
-      actionDescription: anySensitive
-        ? `Fill ${params.fields.length} form field(s) including sensitive input(s)`
-        : `Fill ${params.fields.length} form field(s)`,
-      maskedFields,
-    });
+  if (!helpers.m4Gate) {
+    return { fieldBindings, submitBinding, approvalConsumed: false };
   }
+  const maskedFields: Record<string, string> = {};
+  const assignedKeys = new Set<string>();
+  const labelCounts = new Map<string, number>();
+  for (let i = 0; i < params.fields.length; i++) {
+    ctx.assertActive();
+    const entry = params.fields[i]!;
+    const binding = await inspectApprovalTarget(ctx, deps, entry.target);
+    fieldBindings.push(binding);
+    const baseKey = binding.label ?? `field_${i}`;
+    let seenCount = (labelCounts.get(baseKey) ?? 0) + 1;
+    let key = seenCount === 1 ? baseKey : `${baseKey} (#${seenCount})`;
+    while (assignedKeys.has(key)) {
+      seenCount += 1;
+      key = `${baseKey} (#${seenCount})`;
+    }
+    labelCounts.set(baseKey, seenCount);
+    assignedKeys.add(key);
+    maskedFields[key] = binding.sensitive
+      ? REDACTED_MASK
+      : entry.kind === "text"
+        ? `[${Array.from(entry.value).length} chars]`
+        : entry.value;
+  }
+  const allBindings = [...fieldBindings];
+  if (params.submitTarget) {
+    submitBinding = await inspectApprovalTarget(ctx, deps, params.submitTarget);
+    allBindings.push(submitBinding);
+  }
+  const anySensitive = fieldBindings.some((b) => b.sensitive);
+  const approvalConsumed = await runActionM4Gate(ctx, deps, lease, helpers, {
+    commandName: "browser_fill_form",
+    params,
+    resolvedTargets: allBindings,
+    sensitive: anySensitive,
+    summary: summarizeFillForm(params.fields.length, {
+      submitted: Boolean(params.submitTarget),
+    }),
+    actionDescription: anySensitive
+      ? `Fill ${params.fields.length} form field(s) including sensitive input(s)`
+      : `Fill ${params.fields.length} form field(s)`,
+    maskedFields,
+  });
+  return { fieldBindings, submitBinding, approvalConsumed };
+}
 
-  // Phase 1 (positioning + control validation): Upfront inspection of ALL fields before ANY mutation.
+async function inspectFillFormFields(
+  options: InspectFillFormFieldsParams,
+): Promise<InspectedFieldPlan[]> {
+  const { ctx, deps, params, liveDocGen, fieldBindings, approvalConsumed } = options;
   const plans: InspectedFieldPlan[] = [];
   for (let i = 0; i < params.fields.length; i++) {
     ctx.assertActive();
@@ -916,6 +1006,738 @@ export async function executeFillForm(
       initialExplicitAriaLabel,
     });
   }
+  return plans;
+}
+
+async function prepareFieldForExecution(
+  options: PrepareFieldForExecutionParams,
+): Promise<PreparedFieldExecution> {
+  const { ctx, deps, plan, fieldDocGen, approvedBinding, approvalConsumed } = options;
+  const { entry, index } = plan;
+  const recipient = await deps.actionTarget.resolvePointerTarget(
+    ctx.tabId,
+    fieldDocGen,
+    entry.target,
+    {
+      force: false,
+      allowScroll: entry.target.type === "ref",
+      allowLabelHit: entry.kind === "checkbox" || entry.kind === "radio",
+    },
+    ctx,
+  );
+  const control = await deps.actionTarget.inspectFormControl(ctx.tabId, recipient, ctx);
+  if (approvedBinding) {
+    assertRecipientMatchesApprovalBinding(
+      recipient,
+      approvedBinding,
+      ctx.progress.mutatingDispatched ? "unknown" : "not_started",
+      `fields[${index}]`,
+    );
+    if (control.sensitive === true && !approvedBinding.sensitive) {
+      throw new PolicyError(
+        makeProtocolError(
+          "ACTION_DENIED_BY_POLICY",
+          `fields[${index}] became sensitive after approval inspection.`,
+          ctx.progress.mutatingDispatched ? "unknown" : "not_started",
+          false,
+        ),
+      );
+    }
+    if (approvalConsumed) {
+      await assertApprovalLabelUnchanged(
+        ctx,
+        recipient,
+        approvedBinding,
+        ctx.progress.mutatingDispatched ? "unknown" : "not_started",
+        `fields[${index}]`,
+      );
+    }
+  }
+  let labelBackendNodeId = recipient.backendNodeId;
+  let currentOwnerExplicitAriaLabel = control.explicitAriaLabel;
+  if (
+    approvalConsumed &&
+    approvedBinding &&
+    !approvedBinding.sensitive &&
+    entry.target.type === "ref" &&
+    control.contentEditable &&
+    approvedBinding.backendNodeId !== recipient.backendNodeId
+  ) {
+    labelBackendNodeId = approvedBinding.backendNodeId;
+    const hostControl = await deps.actionTarget.inspectFormControl(
+      ctx.tabId,
+      { ...recipient, backendNodeId: approvedBinding.backendNodeId },
+      ctx,
+    );
+    currentOwnerExplicitAriaLabel = hostControl.explicitAriaLabel;
+  }
+  if (
+    approvalConsumed &&
+    approvedBinding &&
+    !approvedBinding.sensitive &&
+    plan.labelBaselineCaptured &&
+    labelBackendNodeId === plan.labelOwnerBackendNodeId
+  ) {
+    assertExplicitAriaLabelMatches(
+      true,
+      plan.initialExplicitAriaLabel,
+      currentOwnerExplicitAriaLabel,
+      approvedBinding,
+      `fields[${index}]`,
+      "between upfront inspection and execution",
+      ctx.progress.mutatingDispatched ? "unknown" : "not_started",
+    );
+  }
+  const baselineExplicitAriaLabel =
+    plan.labelBaselineCaptured && labelBackendNodeId === plan.labelOwnerBackendNodeId
+      ? plan.initialExplicitAriaLabel
+      : currentOwnerExplicitAriaLabel;
+  const targetOptionIndex = validateControlForField(entry, control, index);
+  return {
+    recipient,
+    control,
+    targetOptionIndex,
+    labelBackendNodeId,
+    baselineExplicitAriaLabel,
+  };
+}
+
+interface ResolveFocusedTextTargetParams {
+  readonly ctx: OperationContext;
+  readonly deps: ActionDispatchDeps;
+  readonly fieldDocGen: string;
+  readonly entry: FormFieldEntry;
+  readonly index: number;
+  readonly recipient: ValidatedRecipient;
+  readonly focusClickRecipient: ValidatedRecipient;
+  readonly control: FormControlInspection;
+  readonly approvedBinding: ResolvedTargetBinding | undefined;
+  readonly approvalConsumed: boolean;
+  readonly labelBackendNodeId: number;
+  readonly baselineExplicitAriaLabel: string | undefined;
+}
+
+interface FocusedTextTargetState {
+  readonly focused: ValidatedRecipient;
+  readonly focusedBinding: ResolvedTargetBinding | undefined;
+  readonly postFocusControl: FormControlInspection;
+  readonly allowedSensitive: boolean;
+}
+
+async function resolveAndValidateFocusedTextTarget(
+  params: ResolveFocusedTextTargetParams,
+): Promise<FocusedTextTargetState> {
+  const {
+    ctx,
+    deps,
+    fieldDocGen,
+    entry,
+    index,
+    recipient,
+    focusClickRecipient,
+    control,
+    approvedBinding,
+    approvalConsumed,
+    labelBackendNodeId,
+    baselineExplicitAriaLabel,
+  } = params;
+  const focused = await deps.actionTarget.resolveFocusedRecipient(
+    ctx.tabId,
+    fieldDocGen,
+    entry.target.type === "ref"
+      ? {
+          requireEditable: true,
+          expectedTarget: entry.target,
+          expectedRecipient: null,
+        }
+      : {
+          requireEditable: true,
+          expectedRecipient: focusClickRecipient,
+          allowAncestorMatch: true,
+          expectedTarget: null,
+        },
+    ctx,
+  );
+
+  // When clicking a coordinate leaf inside a contentEditable ancestor, derive focusedBinding
+  // from the verified editable ancestor while keeping approved sensitivity strict.
+  let focusedBinding: ResolvedTargetBinding | undefined = approvedBinding;
+  if (
+    approvedBinding &&
+    entry.target.type === "coords" &&
+    focused.backendNodeId !== focusClickRecipient.backendNodeId
+  ) {
+    if (focused.sensitive === true && !approvedBinding.sensitive) {
+      ctx.progress.mutatingDispatched = true;
+      throw new PolicyError(
+        makeProtocolError(
+          "ACTION_DENIED_BY_POLICY",
+          `fields[${index}] focused an unapproved sensitive ancestor.`,
+          "unknown",
+          false,
+        ),
+      );
+    }
+    focusedBinding = {
+      ...approvedBinding,
+      backendNodeId: focused.backendNodeId,
+      origin: focused.origin,
+    };
+  }
+
+  // Unconditionally validate freshly focused recipient BEFORE performClearFirst (even when value === "").
+  if (focusedBinding) {
+    assertRecipientMatchesApprovalBinding(
+      focused,
+      focusedBinding,
+      "unknown",
+      `fields[${index}]`,
+    );
+  } else if (focused.sensitive === true && recipient.sensitive !== true) {
+    ctx.progress.mutatingDispatched = true;
+    throw new PolicyError(
+      makeProtocolError(
+        "ACTION_DENIED_BY_POLICY",
+        `fields[${index}] became sensitive on focus.`,
+        "unknown",
+        false,
+      ),
+    );
+  }
+
+  const effectiveTarget = control.contentEditable ? focused : recipient;
+  const postFocusControl = await deps.actionTarget.inspectFormControl(
+    ctx.tabId,
+    effectiveTarget,
+    ctx,
+    { deferRelease: true },
+  );
+  const allowedSensitive =
+    focusedBinding?.sensitive ?? approvedBinding?.sensitive ?? recipient.sensitive === true;
+  if (postFocusControl.sensitive === true && !allowedSensitive) {
+    ctx.progress.mutatingDispatched = true;
+    throw new PolicyError(
+      makeProtocolError(
+        "ACTION_DENIED_BY_POLICY",
+        `fields[${index}] became an unapproved sensitive control on focus.`,
+        "unknown",
+        false,
+      ),
+    );
+  }
+  if (postFocusControl.isFocused === false) {
+    throw new PolicyError(
+      makeProtocolError(
+        "STALE_ELEMENT_REF",
+        `fields[${index}] lost focus before text editing.`,
+        "unknown",
+        false,
+      ),
+    );
+  }
+  if (
+    approvalConsumed &&
+    approvedBinding &&
+    !approvedBinding.sensitive &&
+    focused.backendNodeId === labelBackendNodeId
+  ) {
+    assertExplicitAriaLabelMatches(
+      true,
+      baselineExplicitAriaLabel,
+      postFocusControl.explicitAriaLabel,
+      approvedBinding,
+      `fields[${index}]`,
+      "on focus",
+    );
+  }
+  if (
+    postFocusControl.disabled ||
+    postFocusControl.readOnly ||
+    !isTextEditableControl(postFocusControl)
+  ) {
+    throw new PolicyError(
+      makeProtocolError(
+        "CDP_COMMAND_FAILED",
+        `fields[${index}]: control is no longer editable after focus.`,
+        "unknown",
+        false,
+      ),
+    );
+  }
+  return { focused, focusedBinding, postFocusControl, allowedSensitive };
+}
+
+async function executeTextField(
+  params: ExecuteTextFieldParams,
+): Promise<TextFieldExecutionOutcome> {
+  const {
+    ctx,
+    deps,
+    helpers,
+    lease,
+    fieldDocGen,
+    entry,
+    index,
+    isFinalField,
+    recipient,
+    control,
+    approvedBinding,
+    approvalConsumed,
+    labelBackendNodeId,
+    baselineExplicitAriaLabel,
+  } = params;
+
+  const focusClick = await performVerifiedClick(
+    ctx,
+    deps,
+    helpers.heldInputs,
+    helpers.requester,
+    lease,
+    entry.target,
+    {
+      button: "left",
+      clickCount: 1,
+      force: false,
+      allowLabelHit: true,
+      decisiveWitness: false,
+      preResolvedRecipient: recipient,
+      approvedBinding,
+      checkApprovalLabel: approvalConsumed,
+    },
+  );
+  if (focusClick.dialogOpened) {
+    throw new PolicyError(
+      makeProtocolError(
+        "CDP_COMMAND_FAILED",
+        `fields[${index}]: a JavaScript dialog opened while focusing text field.`,
+        "unknown",
+        false,
+        focusClick.dialog ? { dialogGeneration: focusClick.dialog.dialogGeneration } : undefined,
+      ),
+    );
+  }
+
+  const { focused, focusedBinding, postFocusControl, allowedSensitive } =
+    await resolveAndValidateFocusedTextTarget({
+      ctx,
+      deps,
+      fieldDocGen,
+      entry,
+      index,
+      recipient,
+      focusClickRecipient: focusClick.recipient,
+      control,
+      approvedBinding,
+      approvalConsumed,
+      labelBackendNodeId,
+      baselineExplicitAriaLabel,
+    });
+  const beforeValue = postFocusControl.value;
+  const willClear = postFocusControl.contentEditable || postFocusControl.value !== "";
+  const expectedExplicitAriaLabel =
+    approvalConsumed &&
+    approvedBinding &&
+    !approvedBinding.sensitive &&
+    focused.backendNodeId === labelBackendNodeId
+      ? {
+          ...(baselineExplicitAriaLabel !== undefined
+            ? { initial: baselineExplicitAriaLabel }
+            : {}),
+          ...(approvedBinding.label !== undefined
+            ? { approvedLabel: normalizeApprovalLabelForComparison(approvedBinding.label) }
+            : {}),
+        }
+      : undefined;
+  await performClearFirst(ctx, deps, helpers.heldInputs, focused, {
+    currentValue: postFocusControl.contentEditable ? undefined : postFocusControl.value,
+    allowedSensitive,
+    expectedExplicitAriaLabel,
+  });
+
+  const activeFocused = willClear
+    ? await revalidateTextFieldAfterClear({
+        ctx,
+        deps,
+        fieldDocGen,
+        entry,
+        index,
+        recipient,
+        control,
+        focused,
+        focusedBinding,
+        approvedBinding,
+        approvalConsumed,
+        allowedSensitive,
+        labelBackendNodeId,
+        baselineExplicitAriaLabel,
+      })
+    : focused;
+
+  let dialog: DialogInfo | null = null;
+  let dialogOpened = false;
+
+  if (entry.value.length > 0) {
+    assertRecipientIdentityAndPolicy(deps.targetResolver, ctx, activeFocused);
+    ctx.progress.mutatingDispatched = true;
+    ctx.progress.phase = "dispatched";
+    if (isFinalField) {
+      const witness = await dispatchWithDialogWitness(
+        ctx,
+        deps.dialogCoordinator,
+        helpers.requester,
+        () =>
+          ctx.scopedCdp.sendCommand(
+            { tabId: ctx.tabId },
+            "Input.insertText",
+            { text: entry.value },
+            ctx.getAttachmentGeneration(),
+            ctx.signal,
+          ),
+        { markDecisive: true },
+      );
+      dialog = witness.dialog;
+      dialogOpened = witness.dialogOpened;
+    } else {
+      await ctx.scopedCdp.sendCommand(
+        { tabId: ctx.tabId },
+        "Input.insertText",
+        { text: entry.value },
+        ctx.getAttachmentGeneration(),
+        ctx.signal,
+      );
+    }
+  }
+
+  if (dialogOpened) {
+    throw new PolicyError(
+      makeProtocolError(
+        "CDP_COMMAND_FAILED",
+        `fields[${index}]: a JavaScript dialog opened before text field value verification completed.`,
+        "unknown",
+        false,
+        {
+          reason: "dialog_active",
+          fieldsCompleted: index,
+          ...(dialog ? { dialogGeneration: dialog.dialogGeneration } : {}),
+        },
+      ),
+    );
+  }
+
+  const after = await deps.actionTarget.inspectFormControl(
+    ctx.tabId,
+    control.contentEditable ? activeFocused : recipient,
+    ctx,
+  );
+  verifyPostMutationControl(
+    entry,
+    after,
+    index,
+    "text field value verification failed after input.",
+  );
+  return {
+    dialog,
+    dialogOpened,
+    changed: normalizeLineEndings(after.value) !== normalizeLineEndings(beforeValue),
+  };
+}
+
+interface RevalidateTextAfterClearParams {
+  readonly ctx: OperationContext;
+  readonly deps: ActionDispatchDeps;
+  readonly fieldDocGen: string;
+  readonly entry: FormFieldEntry;
+  readonly index: number;
+  readonly recipient: ValidatedRecipient;
+  readonly control: FormControlInspection;
+  readonly focused: ValidatedRecipient;
+  readonly focusedBinding: ResolvedTargetBinding | undefined;
+  readonly approvedBinding: ResolvedTargetBinding | undefined;
+  readonly approvalConsumed: boolean;
+  readonly allowedSensitive: boolean;
+  readonly labelBackendNodeId: number;
+  readonly baselineExplicitAriaLabel: string | undefined;
+}
+
+async function revalidateTextFieldAfterClear(
+  params: RevalidateTextAfterClearParams,
+): Promise<ValidatedRecipient> {
+  const {
+    ctx,
+    deps,
+    fieldDocGen,
+    entry,
+    index,
+    recipient,
+    control,
+    focused,
+    focusedBinding,
+    approvedBinding,
+    approvalConsumed,
+    allowedSensitive,
+    labelBackendNodeId,
+    baselineExplicitAriaLabel,
+  } = params;
+  const activeFocused = await deps.actionTarget.resolveFocusedRecipient(
+    ctx.tabId,
+    fieldDocGen,
+    {
+      requireEditable: true,
+      expectedRecipient: focused,
+    },
+    ctx,
+  );
+  if (focusedBinding) {
+    assertRecipientMatchesApprovalBinding(
+      activeFocused,
+      focusedBinding,
+      "unknown",
+      `fields[${index}]`,
+    );
+  } else if (activeFocused.sensitive === true && focused.sensitive !== true) {
+    throw new PolicyError(
+      makeProtocolError(
+        "ACTION_DENIED_BY_POLICY",
+        `fields[${index}] became sensitive after clearFirst.`,
+        "unknown",
+        false,
+      ),
+    );
+  } else if (
+    activeFocused.frameId !== focused.frameId ||
+    activeFocused.sessionId !== focused.sessionId ||
+    activeFocused.sessionIncarnation !== focused.sessionIncarnation ||
+    activeFocused.childDocRevision !== focused.childDocRevision ||
+    activeFocused.backendNodeId !== focused.backendNodeId
+  ) {
+    throw new PolicyError(
+      makeProtocolError(
+        "STALE_ELEMENT_REF",
+        `fields[${index}] focus changed after clearFirst.`,
+        "unknown",
+        false,
+      ),
+    );
+  }
+  if (entry.value.length > 0) {
+    const postClearControl = await deps.actionTarget.inspectFormControl(
+      ctx.tabId,
+      control.contentEditable ? activeFocused : recipient,
+      ctx,
+      { deferRelease: true },
+    );
+    if (postClearControl.sensitive === true && !allowedSensitive) {
+      throw new PolicyError(
+        makeProtocolError(
+          "ACTION_DENIED_BY_POLICY",
+          `fields[${index}] became an unapproved sensitive control after clearFirst.`,
+          "unknown",
+          false,
+        ),
+      );
+    }
+    if (postClearControl.isFocused === false) {
+      throw new PolicyError(
+        makeProtocolError(
+          "STALE_ELEMENT_REF",
+          `fields[${index}] lost focus before text insertion.`,
+          "unknown",
+          false,
+        ),
+      );
+    }
+    if (
+      approvalConsumed &&
+      approvedBinding &&
+      !approvedBinding.sensitive &&
+      activeFocused.backendNodeId === labelBackendNodeId
+    ) {
+      assertExplicitAriaLabelMatches(
+        true,
+        baselineExplicitAriaLabel,
+        postClearControl.explicitAriaLabel,
+        approvedBinding,
+        `fields[${index}]`,
+        "after clearFirst",
+      );
+    }
+    if (
+      postClearControl.disabled ||
+      postClearControl.readOnly ||
+      !isTextEditableControl(postClearControl)
+    ) {
+      throw new PolicyError(
+        makeProtocolError(
+          "CDP_COMMAND_FAILED",
+          `fields[${index}]: control is no longer editable after clearFirst.`,
+          "unknown",
+          false,
+        ),
+      );
+    }
+  }
+  return activeFocused;
+}
+
+async function executeToggleField(
+  params: ExecuteToggleFieldParams,
+): Promise<boolean> {
+  const {
+    ctx,
+    deps,
+    helpers,
+    lease,
+    entry,
+    index,
+    isFinalField,
+    recipient,
+    control,
+    approvedBinding,
+    approvalConsumed,
+  } = params;
+  const desiredChecked = entry.value === "true";
+  if (Boolean(control.checked) === desiredChecked) {
+    return false;
+  }
+  const clickRes = await performVerifiedClick(
+    ctx,
+    deps,
+    helpers.heldInputs,
+    helpers.requester,
+    lease,
+    entry.target,
+    {
+      button: "left",
+      clickCount: 1,
+      force: false,
+      allowLabelHit: true,
+      decisiveWitness: isFinalField,
+      preResolvedRecipient: recipient,
+      approvedBinding,
+      checkApprovalLabel: approvalConsumed,
+    },
+  );
+  if (clickRes.dialogOpened) {
+    throw new PolicyError(
+      makeProtocolError(
+        "CDP_COMMAND_FAILED",
+        `fields[${index}]: a JavaScript dialog opened before ${entry.kind} verification completed.`,
+        "unknown",
+        false,
+        {
+          reason: "dialog_active",
+          fieldsCompleted: index,
+          ...(clickRes.dialog ? { dialogGeneration: clickRes.dialog.dialogGeneration } : {}),
+        },
+      ),
+    );
+  }
+  const after = await deps.actionTarget.inspectFormControl(ctx.tabId, recipient, ctx);
+  verifyPostMutationControl(
+    entry,
+    after,
+    index,
+    `${entry.kind} checked state verification failed after click.`,
+  );
+  return true;
+}
+
+async function submitFillForm(
+  params: SubmitFillFormParams,
+): Promise<{ dialog: DialogInfo | null; dialogOpened: boolean }> {
+  const {
+    ctx,
+    deps,
+    helpers,
+    lease,
+    liveDocGen,
+    submitTarget,
+    submitBinding,
+    approvalConsumed,
+    anyFieldChanged,
+  } = params;
+  let preResolvedSubmit: ValidatedRecipient | undefined;
+  if (submitBinding) {
+    const resolvedSubmit = await deps.actionTarget.resolvePointerTarget(
+      ctx.tabId,
+      resolveLiveDocGen(deps.policy, ctx.tabId, liveDocGen),
+      submitTarget,
+      {
+        force: false,
+        allowScroll: submitTarget.type === "ref",
+        allowLabelHit: true,
+      },
+      ctx,
+    );
+    assertRecipientMatchesApprovalBinding(
+      resolvedSubmit,
+      submitBinding,
+      ctx.progress.mutatingDispatched ? "unknown" : "not_started",
+      "submitTarget",
+    );
+    preResolvedSubmit = resolvedSubmit;
+  }
+  const submitRes = await performVerifiedClick(
+    ctx,
+    deps,
+    helpers.heldInputs,
+    helpers.requester,
+    lease,
+    submitTarget,
+    {
+      button: "left",
+      clickCount: 1,
+      force: false,
+      allowLabelHit: true,
+      decisiveWitness: true,
+      preResolvedRecipient: preResolvedSubmit,
+      approvedBinding: submitBinding ?? undefined,
+      checkApprovalLabel: approvalConsumed && !anyFieldChanged,
+    },
+  );
+  return { dialog: submitRes.dialog, dialogOpened: submitRes.dialogOpened };
+}
+
+/**
+ * Executes `browser_fill_form`:
+ * - Phase 1: Upfront inspection of ALL fields (disabled, `multiple`, missing or
+ *   disabled options) BEFORE mutating field 1!
+ * - Phase 2: Sequential execution tracking `fieldsCompleted` with post-action
+ *   value verification.
+ * - `select`: already-selected no-op; 1-step non-macOS single `<select>` uses
+ *   ONE trusted `ArrowDown`/`ArrowUp` + verify (never falling back after a
+ *   potentially effective dispatch!); multi-step or macOS uses isolated-world
+ *   `selectedIndex` + ONE `input`/`change` under dialog race + summary tag.
+ */
+export async function executeFillForm(
+  ctx: OperationContext,
+  deps: ActionDispatchDeps,
+  params: FillFormInput,
+  lease: LeaseRecord,
+  helpers: ActionLaneHelpers,
+): Promise<ActionRunResult<FillFormExecutionResult>> {
+  const isMac = deps.isMac ?? detectPlatformIsMac();
+  const liveDocGen = resolveLiveDocGen(deps.policy, ctx.tabId, lease.documentGeneration);
+
+  // Stage 1 (M4): Side-effect-free inspection of ALL fields + optional submitTarget
+  // BEFORE ANY scrolling, viewport check, focus, or mutation. Runs m4Gate ONCE.
+  const { fieldBindings, submitBinding, approvalConsumed } = await prepareFillFormApproval(
+    ctx,
+    deps,
+    params,
+    lease,
+    helpers,
+  );
+
+  // Phase 1 (positioning + control validation): Upfront inspection of ALL fields before ANY mutation.
+  const plans = await inspectFillFormFields({
+    ctx,
+    deps,
+    params,
+    liveDocGen,
+    fieldBindings,
+    approvalConsumed,
+  });
 
   // Phase 2: Sequential mutation tracking `fieldsCompleted`.
   ctx.progress.fieldsCompleted = 0;
@@ -933,475 +1755,60 @@ export async function executeFillForm(
     const { entry, index } = plan;
     const isFinalField = index === plans.length - 1 && !params.submitTarget;
     const fieldDocGen = resolveLiveDocGen(deps.policy, ctx.tabId, liveDocGen);
-
-    const recipient = await deps.actionTarget.resolvePointerTarget(
-      ctx.tabId,
-      fieldDocGen,
-      entry.target,
-      {
-        force: false,
-        allowScroll: entry.target.type === "ref",
-        allowLabelHit: entry.kind === "checkbox" || entry.kind === "radio",
-      },
-      ctx,
-    );
-    const control = await deps.actionTarget.inspectFormControl(ctx.tabId, recipient, ctx);
     const approvedBinding = fieldBindings[index];
-    if (approvedBinding) {
-      assertRecipientMatchesApprovalBinding(
-        recipient,
-        approvedBinding,
-        ctx.progress.mutatingDispatched ? "unknown" : "not_started",
-        `fields[${index}]`,
-      );
-      if (control.sensitive === true && !approvedBinding.sensitive) {
-        throw new PolicyError(
-          makeProtocolError(
-            "ACTION_DENIED_BY_POLICY",
-            `fields[${index}] became sensitive after approval inspection.`,
-            ctx.progress.mutatingDispatched ? "unknown" : "not_started",
-            false,
-          ),
-        );
-      }
-      if (approvalConsumed) {
-        await assertApprovalLabelUnchanged(
-          ctx,
-          recipient,
-          approvedBinding,
-          ctx.progress.mutatingDispatched ? "unknown" : "not_started",
-          `fields[${index}]`,
-        );
-      }
-    }
-    let labelBackendNodeId = recipient.backendNodeId;
-    let currentOwnerExplicitAriaLabel = control.explicitAriaLabel;
-    if (
-      approvalConsumed &&
-      approvedBinding &&
-      !approvedBinding.sensitive &&
-      entry.target.type === "ref" &&
-      control.contentEditable &&
-      approvedBinding.backendNodeId !== recipient.backendNodeId
-    ) {
-      labelBackendNodeId = approvedBinding.backendNodeId;
-      const hostControl = await deps.actionTarget.inspectFormControl(
-        ctx.tabId,
-        { ...recipient, backendNodeId: approvedBinding.backendNodeId },
-        ctx,
-      );
-      currentOwnerExplicitAriaLabel = hostControl.explicitAriaLabel;
-    }
-    if (
-      approvalConsumed &&
-      approvedBinding &&
-      !approvedBinding.sensitive &&
-      plan.labelBaselineCaptured &&
-      labelBackendNodeId === plan.labelOwnerBackendNodeId
-    ) {
-      assertExplicitAriaLabelMatches(
-        true,
-        plan.initialExplicitAriaLabel,
-        currentOwnerExplicitAriaLabel,
-        approvedBinding,
-        `fields[${index}]`,
-        "between upfront inspection and execution",
-        ctx.progress.mutatingDispatched ? "unknown" : "not_started",
-      );
-    }
-    const baselineExplicitAriaLabel =
-      plan.labelBaselineCaptured && labelBackendNodeId === plan.labelOwnerBackendNodeId
-        ? plan.initialExplicitAriaLabel
-        : currentOwnerExplicitAriaLabel;
-    const targetOptionIndex = validateControlForField(entry, control, index);
+
+    const prepared = await prepareFieldForExecution({
+      ctx,
+      deps,
+      plan,
+      fieldDocGen,
+      approvedBinding,
+      approvalConsumed,
+    });
+    const { recipient, control, targetOptionIndex, labelBackendNodeId, baselineExplicitAriaLabel } =
+      prepared;
 
     if (entry.kind === "text") {
-      const focusClick = await performVerifiedClick(
+      const textOutcome = await executeTextField({
         ctx,
         deps,
-        helpers.heldInputs,
-        helpers.requester,
+        helpers,
         lease,
-        entry.target,
-        {
-          button: "left",
-          clickCount: 1,
-          force: false,
-          allowLabelHit: true,
-          decisiveWitness: false,
-          preResolvedRecipient: recipient,
-          approvedBinding,
-          checkApprovalLabel: approvalConsumed,
-        },
-      );
-      if (focusClick.dialogOpened) {
-        throw new PolicyError(
-          makeProtocolError(
-            "CDP_COMMAND_FAILED",
-            `fields[${index}]: a JavaScript dialog opened while focusing text field.`,
-            "unknown",
-            false,
-            focusClick.dialog ? { dialogGeneration: focusClick.dialog.dialogGeneration } : undefined,
-          ),
-        );
-      }
-
-      const focused = await deps.actionTarget.resolveFocusedRecipient(
-        ctx.tabId,
         fieldDocGen,
-        entry.target.type === "ref"
-          ? {
-              requireEditable: true,
-              expectedTarget: entry.target,
-              expectedRecipient: null,
-            }
-          : {
-              requireEditable: true,
-              expectedRecipient: focusClick.recipient,
-              allowAncestorMatch: true,
-              expectedTarget: null,
-            },
-        ctx,
-      );
-
-      // When clicking a coordinate leaf inside a contentEditable ancestor, derive focusedBinding
-      // from the verified editable ancestor while keeping approved sensitivity strict.
-      let focusedBinding: ResolvedTargetBinding | undefined = approvedBinding;
-      if (
-        approvedBinding &&
-        entry.target.type === "coords" &&
-        focused.backendNodeId !== focusClick.recipient.backendNodeId
-      ) {
-        if (focused.sensitive === true && !approvedBinding.sensitive) {
-          ctx.progress.mutatingDispatched = true;
-          throw new PolicyError(
-            makeProtocolError(
-              "ACTION_DENIED_BY_POLICY",
-              `fields[${index}] focused an unapproved sensitive ancestor.`,
-              "unknown",
-              false,
-            ),
-          );
-        }
-        focusedBinding = {
-          ...approvedBinding,
-          backendNodeId: focused.backendNodeId,
-          origin: focused.origin,
-        };
-      }
-
-      // Unconditionally validate freshly focused recipient BEFORE performClearFirst (even when value === "").
-      if (focusedBinding) {
-        assertRecipientMatchesApprovalBinding(
-          focused,
-          focusedBinding,
-          "unknown",
-          `fields[${index}]`,
-        );
-      } else if (focused.sensitive === true && recipient.sensitive !== true) {
-        ctx.progress.mutatingDispatched = true;
-        throw new PolicyError(
-          makeProtocolError(
-            "ACTION_DENIED_BY_POLICY",
-            `fields[${index}] became sensitive on focus.`,
-            "unknown",
-            false,
-          ),
-        );
-      }
-
-      const effectiveTarget = control.contentEditable ? focused : recipient;
-      const postFocusControl = await deps.actionTarget.inspectFormControl(
-        ctx.tabId,
-        effectiveTarget,
-        ctx,
-        { deferRelease: true },
-      );
-      const allowedSensitive =
-        focusedBinding?.sensitive ?? approvedBinding?.sensitive ?? recipient.sensitive === true;
-      if (postFocusControl.sensitive === true && !allowedSensitive) {
-        ctx.progress.mutatingDispatched = true;
-        throw new PolicyError(
-          makeProtocolError(
-            "ACTION_DENIED_BY_POLICY",
-            `fields[${index}] became an unapproved sensitive control on focus.`,
-            "unknown",
-            false,
-          ),
-        );
-      }
-      if (postFocusControl.isFocused === false) {
-        throw new PolicyError(
-          makeProtocolError(
-            "STALE_ELEMENT_REF",
-            `fields[${index}] lost focus before text editing.`,
-            "unknown",
-            false,
-          ),
-        );
-      }
-      if (
-        approvalConsumed &&
-        approvedBinding &&
-        !approvedBinding.sensitive &&
-        focused.backendNodeId === labelBackendNodeId
-      ) {
-        assertExplicitAriaLabelMatches(
-          true,
-          baselineExplicitAriaLabel,
-          postFocusControl.explicitAriaLabel,
-          approvedBinding,
-          `fields[${index}]`,
-          "on focus",
-        );
-      }
-      if (
-        postFocusControl.disabled ||
-        postFocusControl.readOnly ||
-        !isTextEditableControl(postFocusControl)
-      ) {
-        throw new PolicyError(
-          makeProtocolError(
-            "CDP_COMMAND_FAILED",
-            `fields[${index}]: control is no longer editable after focus.`,
-            "unknown",
-            false,
-          ),
-        );
-      }
-      const beforeValue = postFocusControl.value;
-      const willClear = postFocusControl.contentEditable || postFocusControl.value !== "";
-      const expectedExplicitAriaLabel =
-        approvalConsumed &&
-        approvedBinding &&
-        !approvedBinding.sensitive &&
-        focused.backendNodeId === labelBackendNodeId
-          ? {
-              ...(baselineExplicitAriaLabel !== undefined
-                ? { initial: baselineExplicitAriaLabel }
-                : {}),
-              ...(approvedBinding.label !== undefined
-                ? { approvedLabel: normalizeApprovalLabelForComparison(approvedBinding.label) }
-                : {}),
-            }
-          : undefined;
-      await performClearFirst(ctx, deps, helpers.heldInputs, focused, {
-        currentValue: postFocusControl.contentEditable ? undefined : postFocusControl.value,
-        allowedSensitive,
-        expectedExplicitAriaLabel,
-      });
-      let activeFocused = focused;
-      if (willClear) {
-        activeFocused = await deps.actionTarget.resolveFocusedRecipient(
-          ctx.tabId,
-          fieldDocGen,
-          {
-            requireEditable: true,
-            expectedRecipient: focused,
-          },
-          ctx,
-        );
-        if (focusedBinding) {
-          assertRecipientMatchesApprovalBinding(
-            activeFocused,
-            focusedBinding,
-            "unknown",
-            `fields[${index}]`,
-          );
-        } else if (activeFocused.sensitive === true && focused.sensitive !== true) {
-          throw new PolicyError(
-            makeProtocolError(
-              "ACTION_DENIED_BY_POLICY",
-              `fields[${index}] became sensitive after clearFirst.`,
-              "unknown",
-              false,
-            ),
-          );
-        } else if (
-          activeFocused.frameId !== focused.frameId ||
-          activeFocused.sessionId !== focused.sessionId ||
-          activeFocused.sessionIncarnation !== focused.sessionIncarnation ||
-          activeFocused.childDocRevision !== focused.childDocRevision ||
-          activeFocused.backendNodeId !== focused.backendNodeId
-        ) {
-          throw new PolicyError(
-            makeProtocolError(
-              "STALE_ELEMENT_REF",
-              `fields[${index}] focus changed after clearFirst.`,
-              "unknown",
-              false,
-            ),
-          );
-        }
-        if (entry.value.length > 0) {
-          const postClearControl = await deps.actionTarget.inspectFormControl(
-            ctx.tabId,
-            control.contentEditable ? activeFocused : recipient,
-            ctx,
-            { deferRelease: true },
-          );
-          if (postClearControl.sensitive === true && !allowedSensitive) {
-            throw new PolicyError(
-              makeProtocolError(
-                "ACTION_DENIED_BY_POLICY",
-                `fields[${index}] became an unapproved sensitive control after clearFirst.`,
-                "unknown",
-                false,
-              ),
-            );
-          }
-          if (postClearControl.isFocused === false) {
-            throw new PolicyError(
-              makeProtocolError(
-                "STALE_ELEMENT_REF",
-                `fields[${index}] lost focus before text insertion.`,
-                "unknown",
-                false,
-              ),
-            );
-          }
-          if (
-            approvalConsumed &&
-            approvedBinding &&
-            !approvedBinding.sensitive &&
-            activeFocused.backendNodeId === labelBackendNodeId
-          ) {
-            assertExplicitAriaLabelMatches(
-              true,
-              baselineExplicitAriaLabel,
-              postClearControl.explicitAriaLabel,
-              approvedBinding,
-              `fields[${index}]`,
-              "after clearFirst",
-            );
-          }
-          if (
-            postClearControl.disabled ||
-            postClearControl.readOnly ||
-            !isTextEditableControl(postClearControl)
-          ) {
-            throw new PolicyError(
-              makeProtocolError(
-                "CDP_COMMAND_FAILED",
-                `fields[${index}]: control is no longer editable after clearFirst.`,
-                "unknown",
-                false,
-              ),
-            );
-          }
-        }
-      }
-
-      if (entry.value.length > 0) {
-        assertRecipientIdentityAndPolicy(deps.targetResolver, ctx, activeFocused);
-        ctx.progress.mutatingDispatched = true;
-        ctx.progress.phase = "dispatched";
-        if (isFinalField) {
-          const witness = await dispatchWithDialogWitness(
-            ctx,
-            deps.dialogCoordinator,
-            helpers.requester,
-            () =>
-              ctx.scopedCdp.sendCommand(
-                { tabId: ctx.tabId },
-                "Input.insertText",
-                { text: entry.value },
-                ctx.getAttachmentGeneration(),
-                ctx.signal,
-              ),
-            { markDecisive: true },
-          );
-          dialog = witness.dialog;
-          dialogOpened = witness.dialogOpened;
-        } else {
-          await ctx.scopedCdp.sendCommand(
-            { tabId: ctx.tabId },
-            "Input.insertText",
-            { text: entry.value },
-            ctx.getAttachmentGeneration(),
-            ctx.signal,
-          );
-        }
-      }
-
-      if (dialogOpened) {
-        throw new PolicyError(
-          makeProtocolError(
-            "CDP_COMMAND_FAILED",
-            `fields[${index}]: a JavaScript dialog opened before text field value verification completed.`,
-            "unknown",
-            false,
-            {
-              reason: "dialog_active",
-              fieldsCompleted: index,
-              ...(dialog ? { dialogGeneration: dialog.dialogGeneration } : {}),
-            },
-          ),
-        );
-      }
-
-      const after = await deps.actionTarget.inspectFormControl(
-        ctx.tabId,
-        control.contentEditable ? activeFocused : recipient,
-        ctx,
-      );
-      verifyPostMutationControl(
         entry,
-        after,
         index,
-        "text field value verification failed after input.",
-      );
-      if (normalizeLineEndings(after.value) !== normalizeLineEndings(beforeValue)) {
+        isFinalField,
+        recipient,
+        control,
+        approvedBinding,
+        approvalConsumed,
+        labelBackendNodeId,
+        baselineExplicitAriaLabel,
+      });
+      dialog = textOutcome.dialog;
+      dialogOpened = textOutcome.dialogOpened;
+      if (textOutcome.changed) {
         anyFieldChanged = true;
       }
     } else if (entry.kind === "checkbox" || entry.kind === "radio") {
-      const desiredChecked = entry.value === "true";
-      if (Boolean(control.checked) !== desiredChecked) {
-        const clickRes = await performVerifiedClick(
-          ctx,
-          deps,
-          helpers.heldInputs,
-          helpers.requester,
-          lease,
-          entry.target,
-          {
-            button: "left",
-            clickCount: 1,
-            force: false,
-            allowLabelHit: true,
-            decisiveWitness: isFinalField,
-            preResolvedRecipient: recipient,
-            approvedBinding,
-            checkApprovalLabel: approvalConsumed,
-          },
-        );
-        if (clickRes.dialogOpened) {
-          throw new PolicyError(
-            makeProtocolError(
-              "CDP_COMMAND_FAILED",
-              `fields[${index}]: a JavaScript dialog opened before ${entry.kind} verification completed.`,
-              "unknown",
-              false,
-              {
-                reason: "dialog_active",
-                fieldsCompleted: index,
-                ...(clickRes.dialog ? { dialogGeneration: clickRes.dialog.dialogGeneration } : {}),
-              },
-            ),
-          );
-        }
-
-        const after = await deps.actionTarget.inspectFormControl(ctx.tabId, recipient, ctx);
-        verifyPostMutationControl(
-          entry,
-          after,
-          index,
-          `${entry.kind} checked state verification failed after click.`,
-        );
+      const changed = await executeToggleField({
+        ctx,
+        deps,
+        helpers,
+        lease,
+        entry,
+        index,
+        isFinalField,
+        recipient,
+        control,
+        approvedBinding,
+        approvalConsumed,
+      });
+      if (changed) {
         anyFieldChanged = true;
       }
     } else if (entry.kind === "select") {
-      const selectOutcome = await executeSelectField(
+      const selectOutcome = await executeSelectField({
         ctx,
         deps,
         helpers,
@@ -1409,14 +1816,14 @@ export async function executeFillForm(
         control,
         entry,
         index,
-        targetOptionIndex!,
+        targetIndex: targetOptionIndex!,
         fieldDocGen,
         isMac,
         isFinalField,
         approvedBinding,
         approvalConsumed,
         baselineExplicitAriaLabel,
-      );
+      });
       dialog = selectOutcome.dialog;
       dialogOpened = selectOutcome.dialogOpened;
       if (selectOutcome.scriptedSelectFallback) {
@@ -1432,48 +1839,20 @@ export async function executeFillForm(
   }
 
   if (params.submitTarget && !dialogOpened) {
-    let preResolvedSubmit: ValidatedRecipient | undefined;
-    if (submitBinding) {
-      const resolvedSubmit = await deps.actionTarget.resolvePointerTarget(
-        ctx.tabId,
-        resolveLiveDocGen(deps.policy, ctx.tabId, liveDocGen),
-        params.submitTarget,
-        {
-          force: false,
-          allowScroll: params.submitTarget.type === "ref",
-          allowLabelHit: true,
-        },
-        ctx,
-      );
-      assertRecipientMatchesApprovalBinding(
-        resolvedSubmit,
-        submitBinding,
-        ctx.progress.mutatingDispatched ? "unknown" : "not_started",
-        "submitTarget",
-      );
-      preResolvedSubmit = resolvedSubmit;
-    }
-    const submitRes = await performVerifiedClick(
+    const submitOutcome = await submitFillForm({
       ctx,
       deps,
-      helpers.heldInputs,
-      helpers.requester,
+      helpers,
       lease,
-      params.submitTarget,
-      {
-        button: "left",
-        clickCount: 1,
-        force: false,
-        allowLabelHit: true,
-        decisiveWitness: true,
-        preResolvedRecipient: preResolvedSubmit,
-        approvedBinding: submitBinding ?? undefined,
-        checkApprovalLabel: approvalConsumed && !anyFieldChanged,
-      },
-    );
+      liveDocGen,
+      submitTarget: params.submitTarget,
+      submitBinding,
+      approvalConsumed,
+      anyFieldChanged,
+    });
     submitted = true;
-    dialog = submitRes.dialog;
-    dialogOpened = submitRes.dialogOpened;
+    dialog = submitOutcome.dialog;
+    dialogOpened = submitOutcome.dialogOpened;
   }
 
   const filledCount = ctx.progress.fieldsCompleted ?? 0;

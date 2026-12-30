@@ -206,6 +206,7 @@ fn resolve_runtime_dir(explicit: Option<PathBuf>) -> Result<Option<PathBuf>, Str
 }
 
 fn default_binary_path() -> Result<PathBuf, String> {
+    // nosemgrep: rust.lang.security.current-exe.current-exe
     std::env::current_exe().map_err(|err| format!("failed to resolve current executable: {err}"))
 }
 
@@ -286,6 +287,7 @@ async fn dispatch() -> Result<(), String> {
     // Chrome launches Native Messaging hosts with argv[1] = "chrome-extension://<id>/"
     // and (on Windows) argv[2] = "--parent-window=<hwnd>". Dispatch before clap so
     // Chrome's positional arguments never fail CLI parsing.
+    // nosemgrep: rust.lang.security.args-os.args-os
     if let Some(first_arg) = std::env::args_os().nth(1) {
         let first_str = first_arg.to_string_lossy();
         if first_str.starts_with(NATIVE_HOST_ORIGIN_PREFIX) {

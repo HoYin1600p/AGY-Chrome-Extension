@@ -42,6 +42,7 @@ impl PlatformListener {
         let (stream, _addr) = self.listener.accept().await?;
         let (peer_uid, peer_pid) = peer_credentials(&stream)?;
         // SAFETY: geteuid() has no preconditions and never fails.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let euid = unsafe { libc::geteuid() };
         if peer_uid != euid {
             return Err(IpcError::AuthFailed(format!(
@@ -81,6 +82,7 @@ impl PlatformStream {
 
         let (peer_uid, peer_pid) = peer_credentials(&stream)?;
         // SAFETY: geteuid() has no preconditions and never fails.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let euid = unsafe { libc::geteuid() };
         if peer_uid != euid {
             return Err(IpcError::AuthFailed(format!(

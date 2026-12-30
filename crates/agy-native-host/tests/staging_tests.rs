@@ -115,6 +115,17 @@ fn pipe_pair() -> (PipeReader, PipeWriter, PipeInner) {
     (PipeReader(inner.clone()), PipeWriter(inner.clone()), inner)
 }
 
+#[cfg(not(unix))]
+fn test_temp_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_TMPDIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("TEMP").filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var_os("TMP").filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var_os("TMPDIR").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -123,7 +134,7 @@ impl TempDir {
         #[cfg(unix)]
         let dir = PathBuf::from(format!("/tmp/agy-{prefix}-{short}"));
         #[cfg(not(unix))]
-        let dir = std::env::temp_dir().join(format!("agy-{prefix}-{short}"));
+        let dir = test_temp_dir().join(format!("agy-{prefix}-{short}"));
         ensure_private_dir(&dir).expect("create private temp dir");
         Self(dir)
     }

@@ -34,6 +34,7 @@ impl Drop for SecurityDescriptorGuard {
         if !self.0.is_null() {
             // SAFETY: Exclusively owns security descriptor allocated by
             // ConvertStringSecurityDescriptorToSecurityDescriptorW.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe {
                 LocalFree(self.0);
             }
@@ -52,6 +53,7 @@ fn build_protected_user_sd() -> Result<SecurityDescriptorGuard, IpcError> {
 
     let mut sd_ptr: *mut c_void = ptr::null_mut();
     // SAFETY: `wide` is NUL-terminated UTF-16 SDDL; returned descriptor is freed by LocalFree.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             wide.as_ptr(),
@@ -80,6 +82,7 @@ fn create_pipe_instance(address: &str, is_first: bool) -> Result<NamedPipeServer
     };
 
     // SAFETY: `sa` and `sd` remain live for the duration of `create_with_security_attributes_raw`.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let server = unsafe {
         ServerOptions::new()
             .first_pipe_instance(is_first)
@@ -129,6 +132,7 @@ impl PlatformListener {
         let mut pid: u32 = 0;
         // SAFETY: `connected` holds a valid connected server pipe handle.
         let ok =
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe { GetNamedPipeClientProcessId(connected.as_raw_handle() as HANDLE, &mut pid) };
         let peer_pid = if ok != 0 && pid != 0 { Some(pid) } else { None };
 
@@ -179,6 +183,7 @@ impl PlatformStream {
 
         let mut server_pid: u32 = 0;
         // SAFETY: `client` holds a valid connected client pipe handle.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let ok = unsafe {
             GetNamedPipeServerProcessId(client.as_raw_handle() as HANDLE, &mut server_pid)
         };

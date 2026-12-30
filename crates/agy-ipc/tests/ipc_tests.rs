@@ -22,6 +22,17 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
+#[cfg(not(unix))]
+fn test_temp_base_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_TMPDIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("TEMP").filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var_os("TMP").filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var_os("TMPDIR").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
 fn test_temp_dir(label: &str) -> TempDir {
     #[cfg(unix)]
     let dir = {
@@ -31,7 +42,7 @@ fn test_temp_dir(label: &str) -> TempDir {
     };
     #[cfg(not(unix))]
     let dir =
-        std::env::temp_dir().join(format!("agy-ipc-test-{label}-{}", Uuid::new_v4().simple()));
+        test_temp_base_dir().join(format!("agy-ipc-test-{label}-{}", Uuid::new_v4().simple()));
     ensure_private_dir(&dir).expect("create private temp dir");
     TempDir(dir)
 }
@@ -608,6 +619,8 @@ fn windows_runtime_dir_applies_and_verifies_protected_dacl() {
             .chain(std::iter::once(0))
             .collect();
         let mut sd: *mut c_void = ptr::null_mut();
+        // SAFETY: `sddl_w` is NUL-terminated UTF-16 SDDL; returned descriptor is freed below.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl_w.as_ptr(),
@@ -620,6 +633,8 @@ fn windows_runtime_dir_applies_and_verifies_protected_dacl() {
         let mut present = 0;
         let mut defaulted = 0;
         let mut dacl: *mut ACL = ptr::null_mut();
+        // SAFETY: `sd` is a valid security descriptor allocated above.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let ok = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
         assert_ne!(ok, 0);
         let path_w: Vec<u16> = path
@@ -627,6 +642,8 @@ fn windows_runtime_dir_applies_and_verifies_protected_dacl() {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        // SAFETY: `path_w` is NUL-terminated UTF-16 and `dacl` points inside live `sd`.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let err = unsafe {
             SetNamedSecurityInfoW(
                 path_w.as_ptr(),
@@ -638,6 +655,8 @@ fn windows_runtime_dir_applies_and_verifies_protected_dacl() {
                 ptr::null(),
             )
         };
+        // SAFETY: `sd` was allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             LocalFree(sd);
         }
@@ -648,7 +667,7 @@ fn windows_runtime_dir_applies_and_verifies_protected_dacl() {
     agy_ipc::verify_private_dir(private.path()).expect("private dir passes protected DACL check");
 
     let unprotected =
-        std::env::temp_dir().join(format!("agy-ipc-unprotected-{}", Uuid::new_v4().simple()));
+        test_temp_base_dir().join(format!("agy-ipc-unprotected-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&unprotected).expect("create unprotected dir");
     let err = agy_ipc::verify_private_dir(&unprotected)
         .expect_err("unprotected inherited dir must be rejected");
@@ -660,7 +679,7 @@ fn windows_runtime_dir_applies_and_verifies_protected_dacl() {
 
     // Non-empty unrelated user-owned directory must be rejected without rewriting its ACLs.
     let unrelated =
-        std::env::temp_dir().join(format!("agy-ipc-unrelated-{}", Uuid::new_v4().simple()));
+        test_temp_base_dir().join(format!("agy-ipc-unrelated-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&unrelated).expect("create unrelated dir");
     let marker = unrelated.join("unrelated.txt");
     std::fs::write(&marker, b"keep").expect("write marker file");
@@ -688,7 +707,7 @@ fn windows_runtime_dir_applies_and_verifies_protected_dacl() {
         ".instance-notes.tmp",
         ".host-gen-backup.tmp",
     ] {
-        let dir = std::env::temp_dir().join(format!("agy-ipc-fake-{}", Uuid::new_v4().simple()));
+        let dir = test_temp_base_dir().join(format!("agy-ipc-fake-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).expect("create fake artifact dir");
         let fake_file = dir.join(fake_name);
         std::fs::write(&fake_file, b"{}").expect("write fake file");
@@ -707,7 +726,7 @@ fn windows_runtime_dir_applies_and_verifies_protected_dacl() {
 
     // A directory containing only canonical AGY runtime artifacts may be repaired safely.
     let canonical =
-        std::env::temp_dir().join(format!("agy-ipc-canonical-{}", Uuid::new_v4().simple()));
+        test_temp_base_dir().join(format!("agy-ipc-canonical-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&canonical).expect("create canonical artifact dir");
     std::fs::write(canonical.join("instance-inst_1.json"), b"{}").expect("write desc");
     std::fs::write(canonical.join("host-generation.state"), b"1").expect("write gen");

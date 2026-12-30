@@ -231,107 +231,149 @@ export async function performClearFirst(
   releaseBs();
 }
 
-export async function executeType(
-  ctx: OperationContext,
-  deps: ActionDispatchDeps,
-  params: TypeInput,
-  lease: LeaseRecord,
-  helpers: ActionLaneHelpers,
-): Promise<ActionRunResult<TypeExecutionResult>> {
-  const nowFn = deps.now ?? Date.now;
-  const delayMs = params.delayMs ?? 0;
-  const clearFirst = Boolean(params.clearFirst);
-  const submit = Boolean(params.submit);
-  const liveDocGen = resolveLiveDocGen(deps.policy, ctx.tabId, lease.documentGeneration);
-  const codePoints = Array.from(params.text);
+interface TypeM4GateOptions {
+  readonly ctx: OperationContext;
+  readonly deps: ActionDispatchDeps;
+  readonly params: TypeInput;
+  readonly lease: LeaseRecord;
+  readonly helpers: ActionLaneHelpers;
+  readonly liveDocGen: LeaseRecord["documentGeneration"];
+  readonly codePointsLength: number;
+  readonly clearFirst: boolean;
+  readonly submit: boolean;
+  readonly hasInspectFormControl: boolean;
+}
 
-  // Re-check typing delay budget against remaining monotonic/wall budget in lane.
-  validateTypeDelayBudget(params.text, delayMs, ctx.deadlineAtMs - nowFn());
+interface TypeM4GateResult {
+  readonly preparedTarget: PreparedApprovalTarget | undefined;
+  readonly approvedBinding: ResolvedTargetBinding | null;
+  readonly approvalConsumed: boolean;
+  readonly labelBaseline: ExplicitLabelBaseline;
+}
 
-  // Stage 1 (M4): Pre-click / pre-focus-emulation side-effect-free approval gate.
+async function runTypeM4Gate(options: TypeM4GateOptions): Promise<TypeM4GateResult> {
+  const {
+    ctx,
+    deps,
+    params,
+    lease,
+    helpers,
+    liveDocGen,
+    codePointsLength,
+    clearFirst,
+    submit,
+    hasInspectFormControl,
+  } = options;
   let preparedTarget: PreparedApprovalTarget | undefined;
-  let approvedBinding: ResolvedTargetBinding | null = null;
+  let approvedBinding: ResolvedTargetBinding;
   let preFocusRecipient: ValidatedRecipient | undefined;
-  let approvalConsumed = false;
   let labelBaseline: ExplicitLabelBaseline = { state: "unavailable" };
-  const hasInspectFormControl = typeof deps.actionTarget.inspectFormControl === "function";
-  const willDispatchInput = codePoints.length > 0 || submit;
-  if (helpers.m4Gate) {
-    if (params.target) {
-      preparedTarget = await prepareApprovalTarget(ctx, deps, lease, params.target, helpers, {
-        force: false,
-        allowLabelHit: true,
-        overlayTag: "overlay:type-inspect",
-      });
-      approvedBinding = preparedTarget.approvedBinding;
-    } else {
-      const preFocus = await deps.actionTarget.resolveFocusedRecipient(
-        ctx.tabId,
-        liveDocGen,
-        {
-          requireEditable: false,
-          expectedRecipient: null,
-          expectedTarget: null,
-        },
-        ctx,
-      );
-      preFocusRecipient = preFocus;
-      const focusLabel = await readRecipientApprovalLabel(ctx, preFocus);
-      approvedBinding = recipientToApprovalBinding(preFocus, focusLabel);
-    }
-    approvalConsumed = await runActionM4Gate(ctx, deps, lease, helpers, {
-      commandName: "browser_type",
-      params,
-      resolvedTargets: [approvedBinding],
-      sensitive: approvedBinding.sensitive,
-      summary: summarizeType(codePoints.length, { clearFirst, submit, dialogOpened: false }),
-      actionDescription: approvedBinding.sensitive
-        ? `Type into sensitive field (${approvedBinding.label ?? approvedBinding.frameId})`
-        : `Type ${codePoints.length} character(s) into ${approvedBinding.label ?? approvedBinding.frameId}`,
-      maskedFields: approvedBinding.sensitive ? { text: REDACTED_MASK } : undefined,
+
+  if (params.target) {
+    preparedTarget = await prepareApprovalTarget(ctx, deps, lease, params.target, helpers, {
+      force: false,
+      allowLabelHit: true,
+      overlayTag: "overlay:type-inspect",
     });
-    if (
-      approvalConsumed &&
-      approvedBinding &&
-      !approvedBinding.sensitive &&
-      hasInspectFormControl
-    ) {
-      const preClickNode: ValidatedRecipient | undefined = !params.target
-        ? preFocusRecipient
-        : preparedTarget?.preResolvedRecipient
-          ? {
-              ...preparedTarget.preResolvedRecipient,
-              backendNodeId: approvedBinding.backendNodeId,
-            }
-          : undefined;
-      if (preClickNode) {
-        const preCtrl = await deps.actionTarget.inspectFormControl(ctx.tabId, preClickNode, ctx, {
-          skipValue: true,
-          skipLabelRedirect: true,
-        });
-        if (preCtrl.sensitive === true && !approvedBinding.sensitive) {
-          throw new PolicyError(
-            makeProtocolError(
-              "ACTION_DENIED_BY_POLICY",
-              "Target became sensitive before focusing.",
-              "not_started",
-              false,
-            ),
-          );
-        }
-        assertExplicitAriaLabelMatches(
-          false,
-          undefined,
-          preCtrl.explicitAriaLabel,
-          approvedBinding,
-          "type target",
-          "before focus",
-          "not_started",
+    approvedBinding = preparedTarget.approvedBinding;
+  } else {
+    const preFocus = await deps.actionTarget.resolveFocusedRecipient(
+      ctx.tabId,
+      liveDocGen,
+      {
+        requireEditable: false,
+        expectedRecipient: null,
+        expectedTarget: null,
+      },
+      ctx,
+    );
+    preFocusRecipient = preFocus;
+    const focusLabel = await readRecipientApprovalLabel(ctx, preFocus);
+    approvedBinding = recipientToApprovalBinding(preFocus, focusLabel);
+  }
+
+  const approvalConsumed = await runActionM4Gate(ctx, deps, lease, helpers, {
+    commandName: "browser_type",
+    params,
+    resolvedTargets: [approvedBinding],
+    sensitive: approvedBinding.sensitive,
+    summary: summarizeType(codePointsLength, { clearFirst, submit, dialogOpened: false }),
+    actionDescription: approvedBinding.sensitive
+      ? `Type into sensitive field (${approvedBinding.label ?? approvedBinding.frameId})`
+      : `Type ${codePointsLength} character(s) into ${approvedBinding.label ?? approvedBinding.frameId}`,
+    maskedFields: approvedBinding.sensitive ? { text: REDACTED_MASK } : undefined,
+  });
+
+  if (
+    approvalConsumed &&
+    approvedBinding &&
+    !approvedBinding.sensitive &&
+    hasInspectFormControl
+  ) {
+    const preClickNode: ValidatedRecipient | undefined = !params.target
+      ? preFocusRecipient
+      : preparedTarget?.preResolvedRecipient
+        ? {
+            ...preparedTarget.preResolvedRecipient,
+            backendNodeId: approvedBinding.backendNodeId,
+          }
+        : undefined;
+    if (preClickNode) {
+      const preCtrl = await deps.actionTarget.inspectFormControl(ctx.tabId, preClickNode, ctx, {
+        skipValue: true,
+        skipLabelRedirect: true,
+      });
+      if (preCtrl.sensitive === true && !approvedBinding.sensitive) {
+        throw new PolicyError(
+          makeProtocolError(
+            "ACTION_DENIED_BY_POLICY",
+            "Target became sensitive before focusing.",
+            "not_started",
+            false,
+          ),
         );
-        labelBaseline = { state: "captured", value: preCtrl.explicitAriaLabel };
       }
+      assertExplicitAriaLabelMatches(
+        false,
+        undefined,
+        preCtrl.explicitAriaLabel,
+        approvedBinding,
+        "type target",
+        "before focus",
+        "not_started",
+      );
+      labelBaseline = { state: "captured", value: preCtrl.explicitAriaLabel };
     }
   }
+
+  return { preparedTarget, approvedBinding, approvalConsumed, labelBaseline };
+}
+
+interface FocusTypeRecipientOptions {
+  readonly ctx: OperationContext;
+  readonly deps: ActionDispatchDeps;
+  readonly params: TypeInput;
+  readonly lease: LeaseRecord;
+  readonly helpers: ActionLaneHelpers;
+  readonly liveDocGen: LeaseRecord["documentGeneration"];
+  readonly preparedTarget: PreparedApprovalTarget | undefined;
+  readonly approvedBinding: ResolvedTargetBinding | null;
+  readonly approvalConsumed: boolean;
+}
+
+interface FocusTypeRecipientResult {
+  readonly recipient: ValidatedRecipient;
+  readonly approvedBinding: ResolvedTargetBinding | null;
+  readonly focusedBinding: ResolvedTargetBinding | null;
+  readonly pinnedDocGen: LeaseRecord["documentGeneration"];
+}
+
+async function focusAndResolveTypeRecipient(
+  options: FocusTypeRecipientOptions,
+): Promise<FocusTypeRecipientResult> {
+  const { ctx, deps, params, lease, helpers, liveDocGen, preparedTarget, approvalConsumed } =
+    options;
+  let approvedBinding = options.approvedBinding;
 
   // Focus optional target cleanly (click does not act as the decisive witness for type).
   let clickedRecipient: ValidatedRecipient | null = null;
@@ -496,16 +538,46 @@ export async function executeType(
     }
   }
 
-  ctx.progress.charsTyped = 0;
+  return { recipient, approvedBinding, focusedBinding, pinnedDocGen };
+}
 
-  const allowedSensitive =
-    focusedBinding?.sensitive ?? approvedBinding?.sensitive ?? recipient.sensitive === true;
-  const checkSameControlLabel = Boolean(
-    approvalConsumed &&
-      approvedBinding &&
-      !approvedBinding.sensitive &&
-      recipient.backendNodeId === approvedBinding.backendNodeId,
-  );
+interface PrepareTypeInputSurfaceOptions {
+  readonly ctx: OperationContext;
+  readonly deps: ActionDispatchDeps;
+  readonly helpers: ActionLaneHelpers;
+  readonly recipient: ValidatedRecipient;
+  readonly pinnedDocGen: LeaseRecord["documentGeneration"];
+  readonly clearFirst: boolean;
+  readonly willDispatchInput: boolean;
+  readonly hasInspectFormControl: boolean;
+  readonly allowedSensitive: boolean;
+  readonly checkSameControlLabel: boolean;
+  readonly approvedBinding: ResolvedTargetBinding | null;
+  readonly focusedBinding: ResolvedTargetBinding | null;
+  readonly labelBaseline: ExplicitLabelBaseline;
+}
+
+async function prepareTypeInputSurface(
+  options: PrepareTypeInputSurfaceOptions,
+): Promise<{
+  readonly recipient: ValidatedRecipient;
+  readonly labelBaseline: ExplicitLabelBaseline;
+}> {
+  const {
+    ctx,
+    deps,
+    helpers,
+    pinnedDocGen,
+    clearFirst,
+    willDispatchInput,
+    hasInspectFormControl,
+    allowedSensitive,
+    checkSameControlLabel,
+    approvedBinding,
+    focusedBinding,
+  } = options;
+  let recipient = options.recipient;
+  let labelBaseline = options.labelBaseline;
 
   if (clearFirst) {
     let currentValue: string | undefined;
@@ -583,6 +655,50 @@ export async function executeType(
     labelBaseline = inspected.nextBaseline;
   }
 
+  return { recipient, labelBaseline };
+}
+
+interface InsertTypeTextOptions {
+  readonly ctx: OperationContext;
+  readonly deps: ActionDispatchDeps;
+  readonly helpers: ActionLaneHelpers;
+  readonly recipient: ValidatedRecipient;
+  readonly pinnedDocGen: LeaseRecord["documentGeneration"];
+  readonly text: string;
+  readonly codePoints: readonly string[];
+  readonly delayMs: number;
+  readonly submit: boolean;
+  readonly hasInspectFormControl: boolean;
+  readonly allowedSensitive: boolean;
+  readonly approvedBinding: ResolvedTargetBinding | null;
+  readonly focusedBinding: ResolvedTargetBinding | null;
+  readonly labelBaseline: ExplicitLabelBaseline;
+}
+
+interface InsertTypeTextResult {
+  readonly recipient: ValidatedRecipient;
+  readonly labelBaseline: ExplicitLabelBaseline;
+  readonly dialog: DialogInfo | null;
+  readonly dialogOpened: boolean;
+}
+
+async function insertTypeText(options: InsertTypeTextOptions): Promise<InsertTypeTextResult> {
+  const {
+    ctx,
+    deps,
+    helpers,
+    pinnedDocGen,
+    text,
+    codePoints,
+    delayMs,
+    submit,
+    hasInspectFormControl,
+    allowedSensitive,
+    approvedBinding,
+    focusedBinding,
+  } = options;
+  let recipient = options.recipient;
+  let labelBaseline = options.labelBaseline;
   let dialog: DialogInfo | null = null;
   let dialogOpened = false;
 
@@ -598,7 +714,7 @@ export async function executeType(
             ctx.scopedCdp.sendCommand(
               { tabId: ctx.tabId },
               "Input.insertText",
-              { text: params.text },
+              { text },
               ctx.getAttachmentGeneration(),
               ctx.signal,
             ),
@@ -612,7 +728,7 @@ export async function executeType(
         await ctx.scopedCdp.sendCommand(
           { tabId: ctx.tabId },
           "Input.insertText",
-          { text: params.text },
+          { text },
           ctx.getAttachmentGeneration(),
           ctx.signal,
         );
@@ -620,192 +736,346 @@ export async function executeType(
       ctx.progress.charsTyped = codePoints.length;
       ctx.progress.stepsCompleted += 1;
     }
-  } else {
-    for (let i = 0; i < codePoints.length; i++) {
-      ctx.assertActive();
-      if (i > 0) {
-        await ctx.trackRawOperation(
-          "type_delay",
-          () => delayWithAbort(delayMs, ctx.signal),
-          { kind: "other" },
-        );
-        const freshRecipient = await deps.actionTarget.resolveFocusedRecipient(
-          ctx.tabId,
-          pinnedDocGen,
-          {
-            requireEditable: true,
-            expectedRecipient: recipient,
-          },
-          ctx,
-        );
-        if (focusedBinding) {
-          assertRecipientMatchesApprovalBinding(
-            freshRecipient,
-            focusedBinding,
-            "unknown",
-            "focused target",
-          );
-        } else if (freshRecipient.sensitive === true && recipient.sensitive !== true) {
-          throw new PolicyError(
-            makeProtocolError(
-              "ACTION_DENIED_BY_POLICY",
-              "Focused element became sensitive during delayed typing.",
-              "unknown",
-              false,
-            ),
-          );
-        } else if (
-          freshRecipient.frameId !== recipient.frameId ||
-          freshRecipient.sessionId !== recipient.sessionId ||
-          freshRecipient.sessionIncarnation !== recipient.sessionIncarnation ||
-          freshRecipient.childDocRevision !== recipient.childDocRevision ||
-          freshRecipient.backendNodeId !== recipient.backendNodeId
-        ) {
-          throw new PolicyError(
-            makeProtocolError(
-              "STALE_ELEMENT_REF",
-              "Focused element changed during delayed typing.",
-              "unknown",
-              false,
-            ),
-          );
-        }
-        if (hasInspectFormControl) {
-          const inspected = await inspectAndValidateFocusedKeyboardTarget(
-            ctx,
-            deps,
-            freshRecipient,
-            {
-              phase: "during delayed typing",
-              allowedSensitive,
-              checkSameControlLabel: false,
-              approvedBinding,
-              labelBaseline,
-              skipValue: true,
-            },
-          );
-          labelBaseline = inspected.nextBaseline;
-        }
-        recipient = freshRecipient;
-      }
-
-      assertRecipientIdentityAndPolicy(deps.targetResolver, ctx, recipient);
-      const ch = codePoints[i]!;
-      const isLastChar = i === codePoints.length - 1;
-      if (isLastChar && !submit) {
-        const witness = await dispatchWithDialogWitness(
-          ctx,
-          deps.dialogCoordinator,
-          helpers.requester,
-          () =>
-            ctx.scopedCdp.sendCommand(
-              { tabId: ctx.tabId },
-              "Input.insertText",
-              { text: ch },
-              ctx.getAttachmentGeneration(),
-              ctx.signal,
-            ),
-          { markDecisive: true },
-        );
-        dialog = witness.dialog;
-        dialogOpened = witness.dialogOpened;
-      } else {
-        ctx.progress.mutatingDispatched = true;
-        ctx.progress.phase = "dispatched";
-        await ctx.scopedCdp.sendCommand(
-          { tabId: ctx.tabId },
-          "Input.insertText",
-          { text: ch },
-          ctx.getAttachmentGeneration(),
-          ctx.signal,
-        );
-      }
-
-      ctx.progress.charsTyped = i + 1;
-      ctx.progress.stepsCompleted += 1;
-      if (dialogOpened) {
-        break;
-      }
-    }
+    return { recipient, labelBaseline, dialog, dialogOpened };
   }
 
-  if (submit && !dialogOpened) {
-    const submitRecipient = await deps.actionTarget.resolveFocusedRecipient(
-      ctx.tabId,
-      pinnedDocGen,
-      {
-        requireEditable: true,
-        expectedRecipient: recipient,
-      },
-      ctx,
-    );
-    if (focusedBinding) {
-      assertRecipientMatchesApprovalBinding(
-        submitRecipient,
-        focusedBinding,
-        ctx.progress.mutatingDispatched ? "unknown" : "not_started",
-        "focused target",
+  for (let i = 0; i < codePoints.length; i++) {
+    ctx.assertActive();
+    if (i > 0) {
+      await ctx.trackRawOperation(
+        "type_delay",
+        () => delayWithAbort(delayMs, ctx.signal),
+        { kind: "other" },
       );
-    } else if (submitRecipient.sensitive === true && recipient.sensitive !== true) {
-      throw new PolicyError(
-        makeProtocolError(
-          "ACTION_DENIED_BY_POLICY",
-          "Focused element became sensitive before submit.",
-          ctx.progress.mutatingDispatched ? "unknown" : "not_started",
-          false,
-        ),
-      );
-    }
-    if (hasInspectFormControl) {
-      await inspectAndValidateFocusedKeyboardTarget(
-        ctx,
-        deps,
-        submitRecipient,
+      const freshRecipient = await deps.actionTarget.resolveFocusedRecipient(
+        ctx.tabId,
+        pinnedDocGen,
         {
-          phase: "before submit",
-          allowedSensitive,
-          checkSameControlLabel: checkSameControlLabel && codePoints.length === 0,
-          approvedBinding,
-          labelBaseline,
-          skipValue: true,
+          requireEditable: true,
+          expectedRecipient: recipient,
         },
+        ctx,
       );
+      if (focusedBinding) {
+        assertRecipientMatchesApprovalBinding(
+          freshRecipient,
+          focusedBinding,
+          "unknown",
+          "focused target",
+        );
+      } else if (freshRecipient.sensitive === true && recipient.sensitive !== true) {
+        throw new PolicyError(
+          makeProtocolError(
+            "ACTION_DENIED_BY_POLICY",
+            "Focused element became sensitive during delayed typing.",
+            "unknown",
+            false,
+          ),
+        );
+      } else if (
+        freshRecipient.frameId !== recipient.frameId ||
+        freshRecipient.sessionId !== recipient.sessionId ||
+        freshRecipient.sessionIncarnation !== recipient.sessionIncarnation ||
+        freshRecipient.childDocRevision !== recipient.childDocRevision ||
+        freshRecipient.backendNodeId !== recipient.backendNodeId
+      ) {
+        throw new PolicyError(
+          makeProtocolError(
+            "STALE_ELEMENT_REF",
+            "Focused element changed during delayed typing.",
+            "unknown",
+            false,
+          ),
+        );
+      }
+      if (hasInspectFormControl) {
+        const inspected = await inspectAndValidateFocusedKeyboardTarget(
+          ctx,
+          deps,
+          freshRecipient,
+          {
+            phase: "during delayed typing",
+            allowedSensitive,
+            checkSameControlLabel: false,
+            approvedBinding,
+            labelBaseline,
+            skipValue: true,
+          },
+        );
+        labelBaseline = inspected.nextBaseline;
+      }
+      recipient = freshRecipient;
     }
-    recipient = submitRecipient;
+
     assertRecipientIdentityAndPolicy(deps.targetResolver, ctx, recipient);
-    const enterSteps = buildKeyChordSequence("Enter", []);
-    const enterDown = enterSteps[0]!;
-    const enterUp = enterSteps[1]!;
-
-    const releaseEnter = helpers.heldInputs.trackKeyDown(ctx, enterDown.payload, false);
-    const witness = await dispatchWithDialogWitness(
-      ctx,
-      deps.dialogCoordinator,
-      helpers.requester,
-      () =>
-        ctx.scopedCdp.sendCommand(
-          { tabId: ctx.tabId },
-          "Input.dispatchKeyEvent",
-          enterDown.payload as unknown as Record<string, unknown>,
-          ctx.getAttachmentGeneration(),
-          ctx.signal,
-        ),
-      { markDecisive: true },
-    );
-    dialog = witness.dialog;
-    dialogOpened = witness.dialogOpened;
-    ctx.progress.stepsCompleted += 1;
-
-    if (!dialogOpened && !deps.dialogCoordinator.hasActiveDialog(ctx.tabId)) {
+    const ch = codePoints[i]!;
+    const isLastChar = i === codePoints.length - 1;
+    if (isLastChar && !submit) {
+      const witness = await dispatchWithDialogWitness(
+        ctx,
+        deps.dialogCoordinator,
+        helpers.requester,
+        () =>
+          ctx.scopedCdp.sendCommand(
+            { tabId: ctx.tabId },
+            "Input.insertText",
+            { text: ch },
+            ctx.getAttachmentGeneration(),
+            ctx.signal,
+          ),
+        { markDecisive: true },
+      );
+      dialog = witness.dialog;
+      dialogOpened = witness.dialogOpened;
+    } else {
+      ctx.progress.mutatingDispatched = true;
+      ctx.progress.phase = "dispatched";
       await ctx.scopedCdp.sendCommand(
         { tabId: ctx.tabId },
-        "Input.dispatchKeyEvent",
-        enterUp.payload as unknown as Record<string, unknown>,
+        "Input.insertText",
+        { text: ch },
         ctx.getAttachmentGeneration(),
         ctx.signal,
       );
-      releaseEnter();
     }
+
+    ctx.progress.charsTyped = i + 1;
+    ctx.progress.stepsCompleted += 1;
+    if (dialogOpened) {
+      break;
+    }
+  }
+
+  return { recipient, labelBaseline, dialog, dialogOpened };
+}
+
+interface SubmitTypeOptions {
+  readonly ctx: OperationContext;
+  readonly deps: ActionDispatchDeps;
+  readonly helpers: ActionLaneHelpers;
+  readonly recipient: ValidatedRecipient;
+  readonly pinnedDocGen: LeaseRecord["documentGeneration"];
+  readonly hasInspectFormControl: boolean;
+  readonly allowedSensitive: boolean;
+  readonly checkSameControlLabel: boolean;
+  readonly codePointsLength: number;
+  readonly approvedBinding: ResolvedTargetBinding | null;
+  readonly focusedBinding: ResolvedTargetBinding | null;
+  readonly labelBaseline: ExplicitLabelBaseline;
+}
+
+async function submitTypeWithEnter(
+  options: SubmitTypeOptions,
+): Promise<{ readonly dialog: DialogInfo | null; readonly dialogOpened: boolean }> {
+  const {
+    ctx,
+    deps,
+    helpers,
+    pinnedDocGen,
+    hasInspectFormControl,
+    allowedSensitive,
+    checkSameControlLabel,
+    codePointsLength,
+    approvedBinding,
+    focusedBinding,
+    labelBaseline,
+  } = options;
+  const submitRecipient = await deps.actionTarget.resolveFocusedRecipient(
+    ctx.tabId,
+    pinnedDocGen,
+    {
+      requireEditable: true,
+      expectedRecipient: options.recipient,
+    },
+    ctx,
+  );
+  if (focusedBinding) {
+    assertRecipientMatchesApprovalBinding(
+      submitRecipient,
+      focusedBinding,
+      ctx.progress.mutatingDispatched ? "unknown" : "not_started",
+      "focused target",
+    );
+  } else if (submitRecipient.sensitive === true && options.recipient.sensitive !== true) {
+    throw new PolicyError(
+      makeProtocolError(
+        "ACTION_DENIED_BY_POLICY",
+        "Focused element became sensitive before submit.",
+        ctx.progress.mutatingDispatched ? "unknown" : "not_started",
+        false,
+      ),
+    );
+  }
+  if (hasInspectFormControl) {
+    await inspectAndValidateFocusedKeyboardTarget(
+      ctx,
+      deps,
+      submitRecipient,
+      {
+        phase: "before submit",
+        allowedSensitive,
+        checkSameControlLabel: checkSameControlLabel && codePointsLength === 0,
+        approvedBinding,
+        labelBaseline,
+        skipValue: true,
+      },
+    );
+  }
+  assertRecipientIdentityAndPolicy(deps.targetResolver, ctx, submitRecipient);
+  const enterSteps = buildKeyChordSequence("Enter", []);
+  const enterDown = enterSteps[0]!;
+  const enterUp = enterSteps[1]!;
+
+  const releaseEnter = helpers.heldInputs.trackKeyDown(ctx, enterDown.payload, false);
+  const witness = await dispatchWithDialogWitness(
+    ctx,
+    deps.dialogCoordinator,
+    helpers.requester,
+    () =>
+      ctx.scopedCdp.sendCommand(
+        { tabId: ctx.tabId },
+        "Input.dispatchKeyEvent",
+        enterDown.payload as unknown as Record<string, unknown>,
+        ctx.getAttachmentGeneration(),
+        ctx.signal,
+      ),
+    { markDecisive: true },
+  );
+  ctx.progress.stepsCompleted += 1;
+
+  if (!witness.dialogOpened && !deps.dialogCoordinator.hasActiveDialog(ctx.tabId)) {
+    await ctx.scopedCdp.sendCommand(
+      { tabId: ctx.tabId },
+      "Input.dispatchKeyEvent",
+      enterUp.payload as unknown as Record<string, unknown>,
+      ctx.getAttachmentGeneration(),
+      ctx.signal,
+    );
+    releaseEnter();
+  }
+
+  return { dialog: witness.dialog, dialogOpened: witness.dialogOpened };
+}
+
+export async function executeType(
+  ctx: OperationContext,
+  deps: ActionDispatchDeps,
+  params: TypeInput,
+  lease: LeaseRecord,
+  helpers: ActionLaneHelpers,
+): Promise<ActionRunResult<TypeExecutionResult>> {
+  const nowFn = deps.now ?? Date.now;
+  const delayMs = params.delayMs ?? 0;
+  const clearFirst = Boolean(params.clearFirst);
+  const submit = Boolean(params.submit);
+  const liveDocGen = resolveLiveDocGen(deps.policy, ctx.tabId, lease.documentGeneration);
+  const codePoints = Array.from(params.text);
+
+  // Re-check typing delay budget against remaining monotonic/wall budget in lane.
+  validateTypeDelayBudget(params.text, delayMs, ctx.deadlineAtMs - nowFn());
+
+  const hasInspectFormControl = typeof deps.actionTarget.inspectFormControl === "function";
+  const willDispatchInput = codePoints.length > 0 || submit;
+
+  // Stage 1 (M4): Pre-click / pre-focus-emulation side-effect-free approval gate.
+  const gate = helpers.m4Gate
+    ? await runTypeM4Gate({
+        ctx,
+        deps,
+        params,
+        lease,
+        helpers,
+        liveDocGen,
+        codePointsLength: codePoints.length,
+        clearFirst,
+        submit,
+        hasInspectFormControl,
+      })
+    : {
+        preparedTarget: undefined,
+        approvedBinding: null,
+        approvalConsumed: false,
+        labelBaseline: { state: "unavailable" } as ExplicitLabelBaseline,
+      };
+
+  const focused = await focusAndResolveTypeRecipient({
+    ctx,
+    deps,
+    params,
+    lease,
+    helpers,
+    liveDocGen,
+    preparedTarget: gate.preparedTarget,
+    approvedBinding: gate.approvedBinding,
+    approvalConsumed: gate.approvalConsumed,
+  });
+
+  ctx.progress.charsTyped = 0;
+
+  const allowedSensitive =
+    focused.focusedBinding?.sensitive ??
+    focused.approvedBinding?.sensitive ??
+    focused.recipient.sensitive === true;
+  const checkSameControlLabel = Boolean(
+    gate.approvalConsumed &&
+      focused.approvedBinding &&
+      !focused.approvedBinding.sensitive &&
+      focused.recipient.backendNodeId === focused.approvedBinding.backendNodeId,
+  );
+
+  const prepared = await prepareTypeInputSurface({
+    ctx,
+    deps,
+    helpers,
+    recipient: focused.recipient,
+    pinnedDocGen: focused.pinnedDocGen,
+    clearFirst,
+    willDispatchInput,
+    hasInspectFormControl,
+    allowedSensitive,
+    checkSameControlLabel,
+    approvedBinding: focused.approvedBinding,
+    focusedBinding: focused.focusedBinding,
+    labelBaseline: gate.labelBaseline,
+  });
+
+  const inserted = await insertTypeText({
+    ctx,
+    deps,
+    helpers,
+    recipient: prepared.recipient,
+    pinnedDocGen: focused.pinnedDocGen,
+    text: params.text,
+    codePoints,
+    delayMs,
+    submit,
+    hasInspectFormControl,
+    allowedSensitive,
+    approvedBinding: focused.approvedBinding,
+    focusedBinding: focused.focusedBinding,
+    labelBaseline: prepared.labelBaseline,
+  });
+
+  let dialog = inserted.dialog;
+  let dialogOpened = inserted.dialogOpened;
+
+  if (submit && !dialogOpened) {
+    const submitted = await submitTypeWithEnter({
+      ctx,
+      deps,
+      helpers,
+      recipient: inserted.recipient,
+      pinnedDocGen: focused.pinnedDocGen,
+      hasInspectFormControl,
+      allowedSensitive,
+      checkSameControlLabel,
+      codePointsLength: codePoints.length,
+      approvedBinding: focused.approvedBinding,
+      focusedBinding: focused.focusedBinding,
+      labelBaseline: inserted.labelBaseline,
+    });
+    dialog = submitted.dialog;
+    dialogOpened = submitted.dialogOpened;
   }
 
   const charsTyped = ctx.progress.charsTyped ?? 0;

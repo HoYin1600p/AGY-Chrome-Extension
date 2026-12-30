@@ -747,6 +747,8 @@ fn open_source_windows(
 
     let handle = file.as_raw_handle() as HANDLE;
     // Reject pipes, devices, and console handles.
+    // SAFETY: `handle` is borrowed from live `file` for the duration of this call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let file_type = unsafe { GetFileType(handle) };
     if file_type != FILE_TYPE_DISK {
         return Err(ProtocolError::new(
@@ -757,7 +759,11 @@ fn open_source_windows(
         ));
     }
 
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain-old-data Win32 struct valid when zeroed.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is valid and `info` is a writable out-pointer.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
     if ok == 0 {
         return Err(ProtocolError::new(
@@ -789,6 +795,8 @@ fn open_source_windows(
 
     let byte_size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
     let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    // SAFETY: `handle` is valid; null buffer with length 0 queries the required UTF-16 length.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, flags) };
     if needed == 0 {
         return Err(ProtocolError::new(
@@ -802,7 +810,9 @@ fn open_source_windows(
         ));
     }
     let mut buf = vec![0u16; (needed as usize).saturating_add(1)];
+    // SAFETY: `handle` is valid and `buf` has capacity for `buf.len()` UTF-16 code units.
     let written =
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, flags) };
     if written == 0 || (written as usize) >= buf.len() {
         return Err(ProtocolError::new(
