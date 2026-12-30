@@ -29,7 +29,7 @@ export interface ScrollExecutionResult {
 }
 
 const TWO_FRAME_BOUNDED_EXPR =
-  "document.hidden ? Promise.resolve() : new Promise((r) => { const t = setTimeout(r, 100); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(); })); })";
+  "document.hidden ? new Promise((r) => setTimeout(r, 32)) : new Promise((r) => { const t = setTimeout(r, 100); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(); })); })";
 
 async function waitTwoFramesBounded(ctx: OperationContext): Promise<void> {
   if (ctx.isTerminated()) {
