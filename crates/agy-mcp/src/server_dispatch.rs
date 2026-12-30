@@ -1,6 +1,6 @@
 //! Shared dispatch helpers for [`crate::server::McpServer`] tool handlers.
 
-use crate::client_pool::ClientPool;
+use crate::client_pool::{CallOutcome, ClientPool};
 use crate::error::McpBridgeError;
 use crate::tools::{
     ApprovalContinuationParam, BrowserStatusParams, build_status_input, disconnected_status_result,
@@ -24,30 +24,18 @@ pub(crate) struct CallMeta<'a> {
 
 impl<'a> CallMeta<'a> {
     pub(crate) fn profile_only(profile_id: Option<&'a str>) -> Self {
-        Self {
-            profile_id,
-            session: None,
-            approval_continuation: None,
-        }
+        Self::full(profile_id, None, None)
     }
 
     pub(crate) fn with_session(profile_id: Option<&'a str>, session: Option<&'a str>) -> Self {
-        Self {
-            profile_id,
-            session,
-            approval_continuation: None,
-        }
+        Self::full(profile_id, session, None)
     }
 
     pub(crate) fn profile_with_approval(
         profile_id: Option<&'a str>,
         approval_continuation: Option<&'a ApprovalContinuationParam>,
     ) -> Self {
-        Self {
-            profile_id,
-            session: None,
-            approval_continuation,
-        }
+        Self::full(profile_id, None, approval_continuation)
     }
 
     pub(crate) fn full(
@@ -91,15 +79,37 @@ pub(crate) fn unexpected_response(expected: &str, actual: &CommandResponse) -> C
 }
 
 pub(crate) fn to_json_call_result<T: Serialize>(output: &T) -> CallToolResult {
-    match format_json_result_default(output) {
-        Ok(result) => result,
-        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-    }
+    unwrap_call_result(format_json_result_default(output))
 }
 
 pub(crate) fn unwrap_call_result(res: Result<CallToolResult, ProtocolError>) -> CallToolResult {
     match res {
         Ok(result) => result,
+        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
+    }
+}
+
+async fn dispatch_with<Req, F, Fut, R>(
+    meta: CallMeta<'_>,
+    build_request: F,
+    call: impl FnOnce(ParsedCallMeta, Req) -> Fut,
+    map_response: R,
+) -> CallToolResult
+where
+    F: FnOnce() -> Result<Req, ProtocolError>,
+    Fut: Future<Output = Result<CallOutcome, ProtocolError>>,
+    R: FnOnce(CommandResponse) -> CallToolResult,
+{
+    let parsed = match parse_call_meta(meta) {
+        Ok(parsed) => parsed,
+        Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
+    };
+    let req = match build_request() {
+        Ok(req) => req,
+        Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
+    };
+    match call(parsed, req).await {
+        Ok(outcome) => map_response(outcome.response),
         Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
     }
 }
@@ -115,21 +125,16 @@ where
     F: FnOnce() -> Result<CommandRequest, ProtocolError>,
     R: FnOnce(CommandResponse) -> CallToolResult,
 {
-    let parsed = match parse_call_meta(meta) {
-        Ok(parsed) => parsed,
-        Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-    };
-    let req = match build_request() {
-        Ok(req) => req,
-        Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-    };
-    match pool
-        .call_command(parsed.profile_id.as_ref(), parsed.session, req, context.ct)
-        .await
-    {
-        Ok(outcome) => map_response(outcome.response),
-        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-    }
+    dispatch_with(
+        meta,
+        build_request,
+        |parsed, req| async move {
+            pool.call_command(parsed.profile_id.as_ref(), parsed.session, req, context.ct)
+                .await
+        },
+        map_response,
+    )
+    .await
 }
 
 pub(crate) async fn dispatch_with_approval<F, R>(
@@ -143,27 +148,22 @@ where
     F: FnOnce() -> Result<CommandRequest, ProtocolError>,
     R: FnOnce(CommandResponse) -> CallToolResult,
 {
-    let parsed = match parse_call_meta(meta) {
-        Ok(parsed) => parsed,
-        Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-    };
-    let req = match build_request() {
-        Ok(req) => req,
-        Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-    };
-    match pool
-        .call_command_with_approval(
-            parsed.profile_id.as_ref(),
-            parsed.session,
-            req,
-            parsed.approval_continuation,
-            context.ct,
-        )
-        .await
-    {
-        Ok(outcome) => map_response(outcome.response),
-        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-    }
+    dispatch_with(
+        meta,
+        build_request,
+        |parsed, req| async move {
+            pool.call_command_with_approval(
+                parsed.profile_id.as_ref(),
+                parsed.session,
+                req,
+                parsed.approval_continuation,
+                context.ct,
+            )
+            .await
+        },
+        map_response,
+    )
+    .await
 }
 
 pub(crate) async fn dispatch_with_deadline<F, R>(
@@ -177,27 +177,22 @@ where
     F: FnOnce() -> Result<(CommandRequest, u64), ProtocolError>,
     R: FnOnce(CommandResponse) -> CallToolResult,
 {
-    let parsed = match parse_call_meta(meta) {
-        Ok(parsed) => parsed,
-        Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-    };
-    let (req, ipc_deadline_ms) = match build_request() {
-        Ok(pair) => pair,
-        Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-    };
-    match pool
-        .call_command_with_deadline(
-            parsed.profile_id.as_ref(),
-            parsed.session,
-            req,
-            ipc_deadline_ms,
-            context.ct,
-        )
-        .await
-    {
-        Ok(outcome) => map_response(outcome.response),
-        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-    }
+    dispatch_with(
+        meta,
+        build_request,
+        |parsed, (req, ipc_deadline_ms)| async move {
+            pool.call_command_with_deadline(
+                parsed.profile_id.as_ref(),
+                parsed.session,
+                req,
+                ipc_deadline_ms,
+                context.ct,
+            )
+            .await
+        },
+        map_response,
+    )
+    .await
 }
 
 pub(crate) async fn dispatch_status(

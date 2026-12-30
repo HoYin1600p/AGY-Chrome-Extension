@@ -70,17 +70,23 @@ pub fn build_nmh_manifest(
     })
 }
 
+fn io_err(path: &Path, source: std::io::Error) -> InstallError {
+    InstallError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
 /// Atomically write bytes to `target` using a temp file in the same directory and rename.
 pub fn write_file_atomic(target: &Path, contents: &[u8]) -> Result<(), InstallError> {
-    let parent = target.parent().ok_or_else(|| InstallError::Io {
-        path: target.to_path_buf(),
-        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent dir"),
+    let parent = target.parent().ok_or_else(|| {
+        io_err(
+            target,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent dir"),
+        )
     })?;
 
-    std::fs::create_dir_all(parent).map_err(|source| InstallError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
+    std::fs::create_dir_all(parent).map_err(|source| io_err(parent, source))?;
 
     let file_name = target
         .file_name()
@@ -95,36 +101,23 @@ pub fn write_file_atomic(target: &Path, contents: &[u8]) -> Result<(), InstallEr
             .create_new(true)
             .write(true)
             .open(&temp_path)
-            .map_err(|source| InstallError::Io {
-                path: temp_path.clone(),
-                source,
-            })?;
+            .map_err(|source| io_err(&temp_path, source))?;
 
         file.write_all(contents)
-            .map_err(|source| InstallError::Io {
-                path: temp_path.clone(),
-                source,
-            })?;
-        file.sync_all().map_err(|source| InstallError::Io {
-            path: temp_path.clone(),
-            source,
-        })?;
+            .map_err(|source| io_err(&temp_path, source))?;
+        file.sync_all()
+            .map_err(|source| io_err(&temp_path, source))?;
         drop(file);
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let perms = std::fs::Permissions::from_mode(0o644);
-            std::fs::set_permissions(&temp_path, perms).map_err(|source| InstallError::Io {
-                path: temp_path.clone(),
-                source,
-            })?;
+            std::fs::set_permissions(&temp_path, perms)
+                .map_err(|source| io_err(&temp_path, source))?;
         }
 
-        std::fs::rename(&temp_path, target).map_err(|source| InstallError::Io {
-            path: target.to_path_buf(),
-            source,
-        })?;
+        std::fs::rename(&temp_path, target).map_err(|source| io_err(target, source))?;
         Ok(())
     })();
 
@@ -186,18 +179,18 @@ pub struct UninstallReport {
     pub removed_registry_keys: Vec<String>,
 }
 
-fn resolve_target_location(
+fn resolve_optional_target_location(
     platform: Platform,
     env: &HostEnv,
     browser: BrowserKind,
     user_data_dir: Option<&Path>,
     manifest_dir_override: Option<&Path>,
-) -> Result<NativeMessagingLocation, InstallError> {
+) -> Option<NativeMessagingLocation> {
     if let Some(dir) = manifest_dir_override {
         let filename = manifest_filename_for(platform, browser);
         let registry_key =
             matches!(platform, Platform::Windows).then(|| browser.windows_registry_subkey());
-        return Ok(NativeMessagingLocation {
+        return Some(NativeMessagingLocation {
             browser,
             manifest_dir: dir.to_path_buf(),
             manifest_path: dir.join(filename),
@@ -205,11 +198,20 @@ fn resolve_target_location(
             custom_user_data_dir: user_data_dir.is_some(),
         });
     }
-    resolve_nmh_location(platform, env, browser, user_data_dir).ok_or_else(|| {
-        InstallError::UnsupportedLocation {
+    resolve_nmh_location(platform, env, browser, user_data_dir)
+}
+
+fn resolve_target_location(
+    platform: Platform,
+    env: &HostEnv,
+    browser: BrowserKind,
+    user_data_dir: Option<&Path>,
+    manifest_dir_override: Option<&Path>,
+) -> Result<NativeMessagingLocation, InstallError> {
+    resolve_optional_target_location(platform, env, browser, user_data_dir, manifest_dir_override)
+        .ok_or_else(|| InstallError::UnsupportedLocation {
             browser: browser.display_name().to_owned(),
-        }
-    })
+        })
 }
 
 /// Validate that `binary_path` is absolute, exists, and is a regular file.
@@ -402,20 +404,13 @@ pub fn uninstall_dev_with_platform(
     // Deduplicate targets by (manifest_path, registry_key).
     let mut targets: BTreeSet<(PathBuf, Option<String>)> = BTreeSet::new();
     for browser in browsers {
-        let Some(loc) = (if let Some(ref dir) = opts.manifest_dir_override {
-            let filename = manifest_filename_for(platform, browser);
-            let registry_key =
-                matches!(platform, Platform::Windows).then(|| browser.windows_registry_subkey());
-            Some(NativeMessagingLocation {
-                browser,
-                manifest_dir: dir.clone(),
-                manifest_path: dir.join(filename),
-                registry_key,
-                custom_user_data_dir: opts.user_data_dir.is_some(),
-            })
-        } else {
-            resolve_nmh_location(platform, &env, browser, opts.user_data_dir.as_deref())
-        }) else {
+        let Some(loc) = resolve_optional_target_location(
+            platform,
+            &env,
+            browser,
+            opts.user_data_dir.as_deref(),
+            opts.manifest_dir_override.as_deref(),
+        ) else {
             continue;
         };
         targets.insert((loc.manifest_path, loc.registry_key));
@@ -452,10 +447,7 @@ pub fn uninstall_dev_with_platform(
                 Ok(()) => removed_manifests.push(manifest_path),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(source) => {
-                    return Err(InstallError::Io {
-                        path: manifest_path,
-                        source,
-                    });
+                    return Err(io_err(&manifest_path, source));
                 }
             }
         }
@@ -467,20 +459,48 @@ pub fn uninstall_dev_with_platform(
     })
 }
 
+#[cfg(windows)]
+fn to_wide_null(value: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn check_reg_status(subkey: &str, status: u32) -> Result<(), InstallError> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    if status != ERROR_SUCCESS {
+        return Err(InstallError::Registry {
+            key: subkey.to_owned(),
+            code: status,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+struct HkeyGuard(windows_sys::Win32::System::Registry::HKEY);
+
+#[cfg(windows)]
+impl Drop for HkeyGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Registry::RegCloseKey;
+        // SAFETY: hkey was successfully opened or created above.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
 /// Read a Windows HKCU Native Messaging key's default string value (returns `Ok(None)` if missing).
 #[cfg(windows)]
 pub fn read_hkcu_default_string(subkey: &str) -> Result<Option<String>, InstallError> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WOW64_64KEY, REG_SZ, RegCloseKey, RegOpenKeyExW,
-        RegQueryValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WOW64_64KEY, REG_SZ, RegOpenKeyExW, RegQueryValueExW,
     };
 
-    let wide_key: Vec<u16> = std::ffi::OsStr::new(subkey)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide_key = to_wide_null(std::ffi::OsStr::new(subkey));
 
     let mut hkey: HKEY = std::ptr::null_mut();
     // SAFETY: valid NUL-terminated UTF-16 subkey and out-pointer.
@@ -497,24 +517,8 @@ pub fn read_hkcu_default_string(subkey: &str) -> Result<Option<String>, InstallE
     if status == ERROR_FILE_NOT_FOUND {
         return Ok(None);
     }
-    if status != ERROR_SUCCESS {
-        return Err(InstallError::Registry {
-            key: subkey.to_owned(),
-            code: status,
-        });
-    }
-
-    struct KeyGuard(HKEY);
-    impl Drop for KeyGuard {
-        fn drop(&mut self) {
-            // SAFETY: hkey was successfully opened above.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
-    }
-    let _guard = KeyGuard(hkey);
+    check_reg_status(subkey, status)?;
+    let _guard = HkeyGuard(hkey);
 
     let mut value_type: u32 = 0;
     let mut byte_len: u32 = 0;
@@ -533,12 +537,7 @@ pub fn read_hkcu_default_string(subkey: &str) -> Result<Option<String>, InstallE
     if status == ERROR_FILE_NOT_FOUND {
         return Ok(None);
     }
-    if status != ERROR_SUCCESS {
-        return Err(InstallError::Registry {
-            key: subkey.to_owned(),
-            code: status,
-        });
-    }
+    check_reg_status(subkey, status)?;
     if value_type != REG_SZ || byte_len == 0 {
         return Ok(None);
     }
@@ -558,12 +557,7 @@ pub fn read_hkcu_default_string(subkey: &str) -> Result<Option<String>, InstallE
             &mut actual_len,
         )
     };
-    if status != ERROR_SUCCESS {
-        return Err(InstallError::Registry {
-            key: subkey.to_owned(),
-            code: status,
-        });
-    }
+    check_reg_status(subkey, status)?;
 
     let units = (actual_len as usize) / 2;
     let slice = &buf[..units.min(buf.len())];
@@ -576,22 +570,13 @@ pub fn read_hkcu_default_string(subkey: &str) -> Result<Option<String>, InstallE
 
 #[cfg(windows)]
 fn write_hkcu_default_string(subkey: &str, value_path: &Path) -> Result<(), InstallError> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_WOW64_64KEY, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
-        RegCloseKey, RegCreateKeyExW, RegSetValueExW,
+        RegCreateKeyExW, RegSetValueExW,
     };
 
-    let wide_key: Vec<u16> = std::ffi::OsStr::new(subkey)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let wide_value: Vec<u16> = value_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide_key = to_wide_null(std::ffi::OsStr::new(subkey));
+    let wide_value = to_wide_null(value_path.as_os_str());
 
     let mut hkey: HKEY = std::ptr::null_mut();
     // SAFETY: valid NUL-terminated UTF-16 subkey and out-pointer.
@@ -609,24 +594,8 @@ fn write_hkcu_default_string(subkey: &str, value_path: &Path) -> Result<(), Inst
             std::ptr::null_mut(),
         )
     };
-    if status != ERROR_SUCCESS {
-        return Err(InstallError::Registry {
-            key: subkey.to_owned(),
-            code: status,
-        });
-    }
-
-    struct KeyGuard(HKEY);
-    impl Drop for KeyGuard {
-        fn drop(&mut self) {
-            // SAFETY: hkey was created/opened above.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
-    }
-    let _guard = KeyGuard(hkey);
+    check_reg_status(subkey, status)?;
+    let _guard = HkeyGuard(hkey);
 
     let byte_len = u32::try_from(wide_value.len() * 2).map_err(|_| InstallError::NonUtf8Path {
         path: value_path.to_path_buf(),
@@ -643,25 +612,16 @@ fn write_hkcu_default_string(subkey: &str, value_path: &Path) -> Result<(), Inst
             byte_len,
         )
     };
-    if status != ERROR_SUCCESS {
-        return Err(InstallError::Registry {
-            key: subkey.to_owned(),
-            code: status,
-        });
-    }
+    check_reg_status(subkey, status)?;
     Ok(())
 }
 
 #[cfg(windows)]
 fn delete_hkcu_tree(subkey: &str) -> Result<bool, InstallError> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
 
-    let wide_key: Vec<u16> = std::ffi::OsStr::new(subkey)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide_key = to_wide_null(std::ffi::OsStr::new(subkey));
 
     // SAFETY: valid NUL-terminated UTF-16 subkey under HKCU.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -669,11 +629,6 @@ fn delete_hkcu_tree(subkey: &str) -> Result<bool, InstallError> {
     if status == ERROR_FILE_NOT_FOUND {
         return Ok(false);
     }
-    if status != ERROR_SUCCESS {
-        return Err(InstallError::Registry {
-            key: subkey.to_owned(),
-            code: status,
-        });
-    }
+    check_reg_status(subkey, status)?;
     Ok(true)
 }

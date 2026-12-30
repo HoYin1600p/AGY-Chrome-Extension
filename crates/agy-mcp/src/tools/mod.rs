@@ -43,66 +43,61 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::schemars::JsonSchema;
 use serde::Deserialize;
 
+/// Declare a snake_case wire parameter enum mirroring an `agy_protocol` enum
+/// along with its `From<Param> for Target` conversion.
+macro_rules! define_wire_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident => $target:ty {
+            $($variant:ident),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+        #[schemars(crate = "rmcp::schemars")]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            $($variant,)+
+        }
+
+        impl From<$name> for $target {
+            fn from(value: $name) -> Self {
+                match value {
+                    $($name::$variant => Self::$variant,)+
+                }
+            }
+        }
+    };
+}
+pub(crate) use define_wire_enum;
+
 /// Maximum `maxBytes` accepted by `browser_read_text`.
 pub const MAX_READ_TEXT_BYTES: u32 = 1_048_576;
 
-/// Navigation action for `browser_navigate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum NavigateActionParam {
-    Goto,
-    Back,
-    Forward,
-    Reload,
-}
-
-impl From<NavigateActionParam> for NavigateAction {
-    fn from(value: NavigateActionParam) -> Self {
-        match value {
-            NavigateActionParam::Goto => Self::Goto,
-            NavigateActionParam::Back => Self::Back,
-            NavigateActionParam::Forward => Self::Forward,
-            NavigateActionParam::Reload => Self::Reload,
-        }
+define_wire_enum! {
+    /// Navigation action for `browser_navigate`.
+    pub enum NavigateActionParam => NavigateAction {
+        Goto,
+        Back,
+        Forward,
+        Reload,
     }
 }
 
-/// Supported load wait target for `browser_navigate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum LoadStateParam {
-    Commit,
-    Load,
-}
-
-impl From<LoadStateParam> for LoadState {
-    fn from(value: LoadStateParam) -> Self {
-        match value {
-            LoadStateParam::Commit => Self::Commit,
-            LoadStateParam::Load => Self::Load,
-        }
+define_wire_enum! {
+    /// Supported load wait target for `browser_navigate`.
+    pub enum LoadStateParam => LoadState {
+        Commit,
+        Load,
     }
 }
 
-/// Image format for `browser_screenshot`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum ScreenshotFormatParam {
-    Jpeg,
-    Webp,
-    Png,
-}
-
-impl From<ScreenshotFormatParam> for ScreenshotFormat {
-    fn from(value: ScreenshotFormatParam) -> Self {
-        match value {
-            ScreenshotFormatParam::Jpeg => Self::Jpeg,
-            ScreenshotFormatParam::Webp => Self::Webp,
-            ScreenshotFormatParam::Png => Self::Png,
-        }
+define_wire_enum! {
+    /// Image format for `browser_screenshot`.
+    pub enum ScreenshotFormatParam => ScreenshotFormat {
+        Jpeg,
+        Webp,
+        Png,
     }
 }
 
@@ -355,11 +350,92 @@ pub struct BrowserScreenshotParams {
     pub profile_id: Option<String>,
 }
 
+pub(crate) fn map_invalid_field<T, E: std::fmt::Display>(
+    field: &str,
+    result: Result<T, E>,
+) -> Result<T, ProtocolError> {
+    result.map_err(|err| invalid_params_error(format!("invalid {field}: {err}")))
+}
+
+pub(crate) fn parse_optional_field<I, T, E: std::fmt::Display>(
+    field: &str,
+    raw: Option<I>,
+    parse: impl FnOnce(I) -> Result<T, E>,
+) -> Result<Option<T>, ProtocolError> {
+    raw.map(|value| map_invalid_field(field, parse(value)))
+        .transpose()
+}
+
+pub(crate) fn validate_range<T: Ord + std::fmt::Display + Copy>(
+    field: &str,
+    value: T,
+    min: T,
+    max: T,
+) -> Result<(), ProtocolError> {
+    if !(min..=max).contains(&value) {
+        return Err(invalid_params_error(format!(
+            "{field} must be in {min}..={max}, got {value}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_optional_range<T: Ord + std::fmt::Display + Copy>(
+    field: &str,
+    value: Option<T>,
+    min: T,
+    max: T,
+) -> Result<(), ProtocolError> {
+    if let Some(v) = value {
+        validate_range(field, v, min, max)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_max_bytes(
+    field: &str,
+    value: &str,
+    max_bytes: usize,
+) -> Result<(), ProtocolError> {
+    if value.len() > max_bytes {
+        return Err(invalid_params_error(format!(
+            "{field} exceeds maximum length of {max_bytes} bytes (got {})",
+            value.len()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_slice_len(
+    field: &str,
+    len: usize,
+    min: usize,
+    max: usize,
+) -> Result<(), ProtocolError> {
+    if !(min..=max).contains(&len) {
+        return Err(invalid_params_error(format!(
+            "{field} must contain between {min} and {max} entries, got {len}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_finite_pair(x: f64, y: f64, message: &str) -> Result<(), ProtocolError> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(invalid_params_error(message));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_optional_ref_target(
+    target: Option<&RefTargetParam>,
+) -> Result<Option<RefTarget>, ProtocolError> {
+    target.map(parse_ref_target).transpose()
+}
+
 /// Parse and validate a [`ViewportRectParam`] into a wire [`ViewportRect`].
 pub fn parse_viewport_rect(rect: &ViewportRectParam) -> Result<ViewportRect, ProtocolError> {
-    if !rect.x.is_finite() || !rect.y.is_finite() {
-        return Err(invalid_params_error("clip x and y must be finite numbers"));
-    }
+    check_finite_pair(rect.x, rect.y, "clip x and y must be finite numbers")?;
     if !rect.width.is_finite() || rect.width <= 0.0 {
         return Err(invalid_params_error(
             "clip width must be a finite positive number",
@@ -387,19 +463,16 @@ pub fn parse_ref_target(target: &RefTargetParam) -> Result<RefTarget, ProtocolEr
             expected_attachment_generation,
             expected_document_generation,
         } => {
-            let parsed_ref = ElementRef::new(element_ref)
-                .map_err(|err| invalid_params_error(format!("invalid target ref: {err}")))?;
-            let parsed_att_gen = AttachmentGeneration::new(expected_attachment_generation)
-                .map_err(|err| {
-                    invalid_params_error(format!("invalid expectedAttachmentGeneration: {err}"))
-                })?;
-            let parsed_doc_gen = expected_document_generation
-                .as_deref()
-                .map(DocumentGeneration::new)
-                .transpose()
-                .map_err(|err| {
-                    invalid_params_error(format!("invalid expectedDocumentGeneration: {err}"))
-                })?;
+            let parsed_ref = map_invalid_field("target ref", ElementRef::new(element_ref))?;
+            let parsed_att_gen = map_invalid_field(
+                "expectedAttachmentGeneration",
+                AttachmentGeneration::new(expected_attachment_generation),
+            )?;
+            let parsed_doc_gen = parse_optional_field(
+                "expectedDocumentGeneration",
+                expected_document_generation.as_deref(),
+                DocumentGeneration::new,
+            )?;
             Ok(RefTarget::Ref {
                 element_ref: parsed_ref,
                 frame_id: frame_id.clone(),
@@ -412,15 +485,11 @@ pub fn parse_ref_target(target: &RefTargetParam) -> Result<RefTarget, ProtocolEr
             y,
             expected_document_generation,
         } => {
-            if !x.is_finite() || !y.is_finite() {
-                return Err(invalid_params_error(
-                    "target coords x and y must be finite numbers",
-                ));
-            }
-            let parsed_doc_gen =
-                DocumentGeneration::new(expected_document_generation).map_err(|err| {
-                    invalid_params_error(format!("invalid expectedDocumentGeneration: {err}"))
-                })?;
+            check_finite_pair(*x, *y, "target coords x and y must be finite numbers")?;
+            let parsed_doc_gen = map_invalid_field(
+                "expectedDocumentGeneration",
+                DocumentGeneration::new(expected_document_generation),
+            )?;
             Ok(RefTarget::Coords {
                 x: *x,
                 y: *y,
@@ -432,16 +501,12 @@ pub fn parse_ref_target(target: &RefTargetParam) -> Result<RefTarget, ProtocolEr
 
 /// Parse an optional `profileId` string into a validated [`ProfileId`].
 pub fn parse_profile_id(raw: Option<&str>) -> Result<Option<ProfileId>, ProtocolError> {
-    raw.map(ProfileId::new)
-        .transpose()
-        .map_err(|err| invalid_params_error(format!("invalid profileId: {err}")))
+    parse_optional_field("profileId", raw, ProfileId::new)
 }
 
 /// Parse an optional `session` string into a validated [`SessionHandle`].
 pub fn parse_session_handle(raw: Option<&str>) -> Result<Option<SessionHandle>, ProtocolError> {
-    raw.map(SessionHandle::new)
-        .transpose()
-        .map_err(|err| invalid_params_error(format!("invalid session handle: {err}")))
+    parse_optional_field("session handle", raw, SessionHandle::new)
 }
 
 /// Build the validated `StatusInput` wire payload.
@@ -520,7 +585,7 @@ pub fn build_read_text_input(
             "maxBytes must be <= {MAX_READ_TEXT_BYTES}, got {max_bytes}"
         )));
     }
-    let target = params.target.as_ref().map(parse_ref_target).transpose()?;
+    let target = parse_optional_ref_target(params.target.as_ref())?;
     Ok(ReadTextInput {
         tab_id: params.tab_id,
         target,
@@ -552,20 +617,18 @@ pub fn build_navigate_input(
 pub fn build_screenshot_input(
     params: &BrowserScreenshotParams,
 ) -> Result<ScreenshotInput, ProtocolError> {
-    if let Some(q) = params.quality
-        && !(MIN_SCREENSHOT_QUALITY..=MAX_SCREENSHOT_QUALITY).contains(&q)
-    {
-        return Err(invalid_params_error(format!(
-            "quality must be in {MIN_SCREENSHOT_QUALITY}..={MAX_SCREENSHOT_QUALITY}, got {q}"
-        )));
-    }
-    if let Some(dim) = params.max_dimension
-        && !(MIN_SCREENSHOT_MAX_DIMENSION..=MAX_SCREENSHOT_MAX_DIMENSION).contains(&dim)
-    {
-        return Err(invalid_params_error(format!(
-            "maxDimension must be in {MIN_SCREENSHOT_MAX_DIMENSION}..={MAX_SCREENSHOT_MAX_DIMENSION}, got {dim}"
-        )));
-    }
+    validate_optional_range(
+        "quality",
+        params.quality,
+        MIN_SCREENSHOT_QUALITY,
+        MAX_SCREENSHOT_QUALITY,
+    )?;
+    validate_optional_range(
+        "maxDimension",
+        params.max_dimension,
+        MIN_SCREENSHOT_MAX_DIMENSION,
+        MAX_SCREENSHOT_MAX_DIMENSION,
+    )?;
     let clip = params.clip.as_ref().map(parse_viewport_rect).transpose()?;
     Ok(ScreenshotInput {
         tab_id: params.tab_id,
@@ -632,32 +695,54 @@ fn serialized_json_len<T: serde::Serialize>(value: &T) -> usize {
     serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |()| counter.0)
 }
 
+fn finalize_text_result(
+    text: String,
+    budget_bytes: usize,
+    error_message: impl FnOnce(usize) -> String,
+    tab_id: Option<u32>,
+) -> Result<CallToolResult, ProtocolError> {
+    let result = CallToolResult::success(vec![ContentBlock::text(text)]);
+    let total_output_len = serialized_json_len(&result);
+    if total_output_len > budget_bytes {
+        let mut details = serde_json::json!({
+            "totalOutputBytes": total_output_len,
+            "budgetBytes": budget_bytes,
+        });
+        if let Some(id) = tab_id {
+            details["tabId"] = serde_json::json!(id);
+        }
+        return Err(ProtocolError::new(
+            ErrorCode::PayloadTooLarge,
+            error_message(total_output_len),
+            false,
+            Outcome::Completed,
+        )
+        .with_details(details));
+    }
+    Ok(result)
+}
+
+fn format_tab_json_result<T: serde::Serialize>(
+    output: &T,
+    tab_id: u32,
+    budget_bytes: usize,
+    error_message: impl FnOnce(usize) -> String,
+) -> Result<CallToolResult, ProtocolError> {
+    let text = serde_json::to_string(output).unwrap_or_else(|_| "{}".to_owned());
+    finalize_text_result(text, budget_bytes, error_message, Some(tab_id))
+}
+
 /// Format a `SnapshotOutput`, enforcing `budget_bytes` against the serialized MCP
 /// `CallToolResult` JSON (including content-block wrapper and escaping overhead).
 pub fn format_snapshot_result(
     output: SnapshotOutput,
     budget_bytes: usize,
 ) -> Result<CallToolResult, ProtocolError> {
-    let tab_id = output.tab_id;
-    let text = serde_json::to_string(&output).unwrap_or_else(|_| "{}".to_owned());
-    let result = CallToolResult::success(vec![ContentBlock::text(text)]);
-    let total_output_len = serialized_json_len(&result);
-    if total_output_len > budget_bytes {
-        return Err(ProtocolError::new(
-            ErrorCode::PayloadTooLarge,
-            format!(
-                "snapshot payload exceeds MCP output budget of {budget_bytes} bytes (total: {total_output_len}); retry with smaller maxNodes, maxDepth, interactiveOnly=true, or a specific frameId"
-            ),
-            false,
-            Outcome::Completed,
+    format_tab_json_result(&output, output.tab_id, budget_bytes, |total_output_len| {
+        format!(
+            "snapshot payload exceeds MCP output budget of {budget_bytes} bytes (total: {total_output_len}); retry with smaller maxNodes, maxDepth, interactiveOnly=true, or a specific frameId"
         )
-        .with_details(serde_json::json!({
-            "totalOutputBytes": total_output_len,
-            "budgetBytes": budget_bytes,
-            "tabId": tab_id,
-        })));
-    }
-    Ok(result)
+    })
 }
 
 /// Format a `SnapshotOutput` using the default 8 MiB MCP output budget.
@@ -673,26 +758,11 @@ pub fn format_read_text_result(
     output: ReadTextOutput,
     budget_bytes: usize,
 ) -> Result<CallToolResult, ProtocolError> {
-    let tab_id = output.tab_id;
-    let text = serde_json::to_string(&output).unwrap_or_else(|_| "{}".to_owned());
-    let result = CallToolResult::success(vec![ContentBlock::text(text)]);
-    let total_output_len = serialized_json_len(&result);
-    if total_output_len > budget_bytes {
-        return Err(ProtocolError::new(
-            ErrorCode::PayloadTooLarge,
-            format!(
-                "read_text payload exceeds MCP output budget of {budget_bytes} bytes (total: {total_output_len}); retry with smaller maxBytes or a narrower target/frameId"
-            ),
-            false,
-            Outcome::Completed,
+    format_tab_json_result(&output, output.tab_id, budget_bytes, |total_output_len| {
+        format!(
+            "read_text payload exceeds MCP output budget of {budget_bytes} bytes (total: {total_output_len}); retry with smaller maxBytes or a narrower target/frameId"
         )
-        .with_details(serde_json::json!({
-            "totalOutputBytes": total_output_len,
-            "budgetBytes": budget_bytes,
-            "tabId": tab_id,
-        })));
-    }
-    Ok(result)
+    })
 }
 
 /// Format a `ReadTextOutput` using the default 8 MiB MCP output budget.
@@ -776,23 +846,16 @@ pub fn format_json_result<T: serde::Serialize>(
             Outcome::Completed,
         )
     })?;
-    let result = CallToolResult::success(vec![ContentBlock::text(text)]);
-    let total_output_len = serialized_json_len(&result);
-    if total_output_len > budget_bytes {
-        return Err(ProtocolError::new(
-            ErrorCode::PayloadTooLarge,
+    finalize_text_result(
+        text,
+        budget_bytes,
+        |total_output_len| {
             format!(
                 "tool response exceeds MCP output budget of {budget_bytes} bytes (total: {total_output_len})"
-            ),
-            false,
-            Outcome::Completed,
-        )
-        .with_details(serde_json::json!({
-            "totalOutputBytes": total_output_len,
-            "budgetBytes": budget_bytes,
-        })));
-    }
-    Ok(result)
+            )
+        },
+        None,
+    )
 }
 
 /// Format any serializable JSON tool result using the default 8 MiB MCP output budget.

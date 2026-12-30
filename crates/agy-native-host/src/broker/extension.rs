@@ -6,8 +6,9 @@ use super::staging_coord::{
 };
 use super::{current_time_ms, now_safe_u64, parse_profile_sync_ping_seq};
 use crate::client_conn::ClientHandle;
-use crate::correlation::CorrelationTable;
+use crate::correlation::{CorrelationTable, ResolvedResponse};
 use crate::nmh_io::NmhWriter;
+use crate::staging::SharedStagingStore;
 use agy_protocol::{
     BridgeEvent, CommandName, CommandResponse, ConnectionId, Envelope, ErrorCode, EventEnvelope,
     Outcome, PROTOCOL_VERSION_MAX, PingEnvelope, PongEnvelope, ProfileId, ProtocolError,
@@ -143,44 +144,7 @@ fn handle_extension_response(
 
     let now_ms = current_time_ms();
     if let Some(ref store) = staging.store {
-        if resolved.is_upload_dispatch {
-            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-            match &resolved.response.body {
-                ResponseBody::Ok { result } => match result.as_ref() {
-                    CommandResponse::BrowserUploadFiles(out) => {
-                        if let Some(ref session) = resolved.session {
-                            guard.settle_dispatch_ok(
-                                &resolved.forwarding_id,
-                                out.tab_id,
-                                session,
-                                now_ms,
-                            );
-                        } else {
-                            guard
-                                .settle_sent_timeout_or_disconnect(&resolved.forwarding_id, now_ms);
-                        }
-                    }
-                    _ => {
-                        guard.settle_sent_timeout_or_disconnect(&resolved.forwarding_id, now_ms);
-                    }
-                },
-                ResponseBody::Error { error } => {
-                    guard.settle_dispatch_error(&resolved.forwarding_id, error, now_ms);
-                }
-            }
-        } else if resolved.command_name == CommandName::BrowserTabRelease
-            && let ResponseBody::Ok { ref result } = resolved.response.body
-            && let CommandResponse::BrowserTabRelease(out) = result.as_ref()
-            && out.closed
-        {
-            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-            guard.release_for_closed_tab(
-                &resolved.client_session_id,
-                out.tab_id,
-                resolved.session.as_ref(),
-                now_ms,
-            );
-        }
+        settle_response_staging(store, &resolved, now_ms);
     }
 
     if let Some(client_sess) = clients
@@ -195,6 +159,34 @@ fn handle_extension_response(
             correlation,
             clients,
             staging,
+        );
+    }
+}
+
+fn settle_response_staging(store: &SharedStagingStore, resolved: &ResolvedResponse, now_ms: u64) {
+    if resolved.is_upload_dispatch {
+        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref session) = resolved.session
+            && let ResponseBody::Ok { result } = &resolved.response.body
+            && let CommandResponse::BrowserUploadFiles(out) = result.as_ref()
+        {
+            guard.settle_dispatch_ok(&resolved.forwarding_id, out.tab_id, session, now_ms);
+        } else if let ResponseBody::Error { error } = &resolved.response.body {
+            guard.settle_dispatch_error(&resolved.forwarding_id, error, now_ms);
+        } else {
+            guard.settle_sent_timeout_or_disconnect(&resolved.forwarding_id, now_ms);
+        }
+    } else if resolved.command_name == CommandName::BrowserTabRelease
+        && let ResponseBody::Ok { ref result } = resolved.response.body
+        && let CommandResponse::BrowserTabRelease(out) = result.as_ref()
+        && out.closed
+    {
+        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+        guard.release_for_closed_tab(
+            &resolved.client_session_id,
+            out.tab_id,
+            resolved.session.as_ref(),
+            now_ms,
         );
     }
 }
@@ -375,40 +367,36 @@ fn handle_extension_session_closed(
     }
 }
 
+fn send_pong(nmh_writer: &NmhWriter, id: String) {
+    let pong = Envelope::Pong(PongEnvelope {
+        v: PROTOCOL_VERSION_MAX,
+        id,
+        timestamp_ms: now_safe_u64(),
+    });
+    let _ = nmh_writer.send_control(pong);
+}
+
 fn handle_extension_ping(
     ping: PingEnvelope,
     nmh_writer: &NmhWriter,
     staging: &mut StagingBrokerState,
 ) {
-    if let Some(required_seq) = parse_profile_sync_ping_seq(&ping.id) {
-        if staging
+    if let Some(required_seq) = parse_profile_sync_ping_seq(&ping.id)
+        && !staging
             .last_applied_profile_seq
             .is_some_and(|applied| applied >= required_seq)
-        {
-            let pong = Envelope::Pong(PongEnvelope {
-                v: PROTOCOL_VERSION_MAX,
-                id: ping.id,
-                timestamp_ms: now_safe_u64(),
-            });
-            let _ = nmh_writer.send_control(pong);
-        } else {
-            if staging.pending_sync_pongs.len() >= MAX_PENDING_SYNC_PONGS {
-                staging.pending_sync_pongs.pop_front();
-                warn!(
-                    max = MAX_PENDING_SYNC_PONGS,
-                    "dropped oldest pending profile-sync ping waiter"
-                );
-            }
-            staging
-                .pending_sync_pongs
-                .push_back((required_seq, ping.id));
+    {
+        if staging.pending_sync_pongs.len() >= MAX_PENDING_SYNC_PONGS {
+            staging.pending_sync_pongs.pop_front();
+            warn!(
+                max = MAX_PENDING_SYNC_PONGS,
+                "dropped oldest pending profile-sync ping waiter"
+            );
         }
-    } else {
-        let pong = Envelope::Pong(PongEnvelope {
-            v: PROTOCOL_VERSION_MAX,
-            id: ping.id,
-            timestamp_ms: now_safe_u64(),
-        });
-        let _ = nmh_writer.send_control(pong);
+        staging
+            .pending_sync_pongs
+            .push_back((required_seq, ping.id));
+        return;
     }
+    send_pong(nmh_writer, ping.id);
 }

@@ -219,6 +219,41 @@ impl StagingBrokerState {
     }
 }
 
+fn upload_barrier_timeout_error() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Timeout,
+        "timed out waiting for profile settings update before upload dispatch; retry shortly",
+        true,
+        Outcome::NotStarted,
+    )
+}
+
+fn settle_upload_entry(store: &SharedStagingStore, fwd_id: &str, was_sent: bool, now_ms: u64) {
+    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+    if !was_sent {
+        guard.settle_unsent_cancel(fwd_id);
+    } else {
+        guard.settle_sent_timeout_or_disconnect(fwd_id, now_ms);
+    }
+}
+
+fn partition_expired<T, F>(queue: &mut VecDeque<T>, now: Instant, deadline_of: F) -> Vec<T>
+where
+    F: Fn(&T) -> Instant,
+{
+    let mut kept = VecDeque::new();
+    let mut expired = Vec::new();
+    while let Some(item) = queue.pop_front() {
+        if deadline_of(&item) <= now {
+            expired.push(item);
+        } else {
+            kept.push_back(item);
+        }
+    }
+    *queue = kept;
+    expired
+}
+
 pub(super) fn sweep_expired_requests(
     correlation: &mut CorrelationTable,
     nmh_writer: &NmhWriter,
@@ -240,12 +275,7 @@ pub(super) fn sweep_expired_requests(
                 &upload.connection_id,
                 &upload.client_session_id,
                 upload.request_id,
-                ProtocolError::new(
-                    ErrorCode::Timeout,
-                    "timed out waiting for profile settings update before upload dispatch; retry shortly",
-                    true,
-                    Outcome::NotStarted,
-                ),
+                upload_barrier_timeout_error(),
                 nmh_writer,
                 correlation,
                 clients,
@@ -257,12 +287,12 @@ pub(super) fn sweep_expired_requests(
         if entry.is_upload_dispatch
             && let Some(ref store) = staging.store
         {
-            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-            if cancelled_unsent || !entry.was_sent() {
-                guard.settle_unsent_cancel(&entry.forwarding_id);
-            } else {
-                guard.settle_sent_timeout_or_disconnect(&entry.forwarding_id, now_ms);
-            }
+            settle_upload_entry(
+                store,
+                &entry.forwarding_id,
+                !cancelled_unsent && entry.was_sent(),
+                now_ms,
+            );
         }
         let resp = Envelope::Response(timeout_response(&entry));
         send_mandatory_to_client(
@@ -293,16 +323,8 @@ fn sweep_expired_staging_queues(
     staging: &mut StagingBrokerState,
 ) {
     // Expire pending stage_files_request waiters blocked on a ProfileUpdated barrier.
-    let mut kept = VecDeque::new();
-    let mut timed_out_waiters = Vec::new();
-    while let Some(waiter) = staging.pending_stage_requests.pop_front() {
-        if waiter.deadline <= now {
-            timed_out_waiters.push(waiter);
-        } else {
-            kept.push_back(waiter);
-        }
-    }
-    staging.pending_stage_requests = kept;
+    let timed_out_waiters =
+        partition_expired(&mut staging.pending_stage_requests, now, |w| w.deadline);
     for waiter in timed_out_waiters {
         correlation.release_local_stage_request(&waiter.connection_id, &waiter.request_id);
         send_stage_error(
@@ -323,28 +345,15 @@ fn sweep_expired_staging_queues(
     }
 
     // Expire pending browser_upload_files dispatches blocked on a ProfileUpdated barrier.
-    let mut kept_uploads = VecDeque::new();
-    let mut timed_out_uploads = Vec::new();
-    while let Some(upload) = staging.pending_upload_dispatches.pop_front() {
-        if upload.deadline <= now {
-            timed_out_uploads.push(upload);
-        } else {
-            kept_uploads.push_back(upload);
-        }
-    }
-    staging.pending_upload_dispatches = kept_uploads;
+    let timed_out_uploads =
+        partition_expired(&mut staging.pending_upload_dispatches, now, |u| u.deadline);
     for upload in timed_out_uploads {
         correlation.remove_by_forwarding_id(&upload.forwarding_id);
         send_error_response(
             &upload.connection_id,
             &upload.client_session_id,
             upload.request_id,
-            ProtocolError::new(
-                ErrorCode::Timeout,
-                "timed out waiting for profile settings update before upload dispatch; retry shortly",
-                true,
-                Outcome::NotStarted,
-            ),
+            upload_barrier_timeout_error(),
             nmh_writer,
             correlation,
             clients,
@@ -393,14 +402,9 @@ pub(super) fn settle_disconnected_pending(
     let Some(store) = store else {
         return;
     };
-    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
     for entry in pending {
         if entry.is_upload_dispatch {
-            if !entry.was_sent() {
-                guard.settle_unsent_cancel(&entry.forwarding_id);
-            } else {
-                guard.settle_sent_timeout_or_disconnect(&entry.forwarding_id, now_ms);
-            }
+            settle_upload_entry(store, &entry.forwarding_id, entry.was_sent(), now_ms);
         }
     }
 }
@@ -455,6 +459,49 @@ pub(super) fn handle_stage_completion(
     );
 }
 
+fn prepare_stage_reservation(
+    store: &Option<SharedStagingStore>,
+    client_session_id: &str,
+    file_count: usize,
+    deadline: Instant,
+) -> Result<(SharedStagingStore, u64, u64, Vec<PathBuf>, PathBuf), ProtocolError> {
+    let Some(store) = store.clone() else {
+        return Err(ProtocolError::new(
+            ErrorCode::FileAccessDenied,
+            "file staging store is not initialized",
+            false,
+            Outcome::NotStarted,
+        ));
+    };
+    if deadline <= Instant::now() {
+        return Err(ProtocolError::new(
+            ErrorCode::Timeout,
+            "file staging timed out before worker start; retry",
+            true,
+            Outcome::NotStarted,
+        ));
+    }
+    let now_ms = current_time_ms();
+    let (copy_id, started_policy_gen, allowed_roots, staging_root) = {
+        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+        let (copy_id, started_policy_gen, allowed_roots) =
+            guard.begin_copy_reservation(client_session_id, file_count, now_ms)?;
+        (
+            copy_id,
+            started_policy_gen,
+            allowed_roots,
+            guard.staging_root().to_path_buf(),
+        )
+    };
+    Ok((
+        store,
+        copy_id,
+        started_policy_gen,
+        allowed_roots,
+        staging_root,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_stage_request(
     connection_id: ConnectionId,
@@ -467,78 +514,29 @@ pub(super) fn dispatch_stage_request(
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
 ) {
-    let Some(store) = staging.store.clone() else {
-        correlation.release_local_stage_request(&connection_id, &request_id);
-        send_stage_error(
-            &connection_id,
+    let (store, copy_id, started_policy_gen, allowed_roots, staging_root) =
+        match prepare_stage_reservation(
+            &staging.store,
             &client_session_id,
-            request_id,
-            ProtocolError::new(
-                ErrorCode::FileAccessDenied,
-                "file staging store is not initialized",
-                false,
-                Outcome::NotStarted,
-            ),
-            nmh_writer,
-            correlation,
-            clients,
-            staging,
-        );
-        return;
-    };
-
-    if deadline <= Instant::now() {
-        correlation.release_local_stage_request(&connection_id, &request_id);
-        send_stage_error(
-            &connection_id,
-            &client_session_id,
-            request_id,
-            ProtocolError::new(
-                ErrorCode::Timeout,
-                "file staging timed out before worker start; retry",
-                true,
-                Outcome::NotStarted,
-            ),
-            nmh_writer,
-            correlation,
-            clients,
-            staging,
-        );
-        return;
-    }
-
-    let now_ms = current_time_ms();
-    let reservation = {
-        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .begin_copy_reservation(&client_session_id, source_paths.len(), now_ms)
-            .map(|(copy_id, started_policy_gen, allowed_roots)| {
-                (
-                    copy_id,
-                    started_policy_gen,
-                    allowed_roots,
-                    guard.staging_root().to_path_buf(),
-                )
-            })
-    };
-
-    let (copy_id, started_policy_gen, allowed_roots, staging_root) = match reservation {
-        Ok(res) => res,
-        Err(error) => {
-            correlation.release_local_stage_request(&connection_id, &request_id);
-            send_stage_error(
-                &connection_id,
-                &client_session_id,
-                request_id,
-                error,
-                nmh_writer,
-                correlation,
-                clients,
-                staging,
-            );
-            return;
-        }
-    };
+            source_paths.len(),
+            deadline,
+        ) {
+            Ok(res) => res,
+            Err(error) => {
+                correlation.release_local_stage_request(&connection_id, &request_id);
+                send_stage_error(
+                    &connection_id,
+                    &client_session_id,
+                    request_id,
+                    error,
+                    nmh_writer,
+                    correlation,
+                    clients,
+                    staging,
+                );
+                return;
+            }
+        };
 
     staging.next_task_id = staging.next_task_id.wrapping_add(1);
     let task_id = staging.next_task_id;
@@ -706,6 +704,36 @@ pub(super) fn handle_profile_canonicalization_done(
     flush_ready_profile_sync_pongs(staging, nmh_writer);
 }
 
+fn prepare_upload_dispatch(
+    store: &Option<SharedStagingStore>,
+    fwd_id: &str,
+    client_session_id: &str,
+    staging_ids: &[agy_protocol::StagingId],
+    deadline: Instant,
+) -> Result<(SharedStagingStore, Vec<agy_protocol::StagedFileEntry>), ProtocolError> {
+    let Some(store) = store.clone() else {
+        return Err(ProtocolError::new(
+            ErrorCode::FileAccessDenied,
+            "file staging store is not initialized",
+            false,
+            Outcome::NotStarted,
+        ));
+    };
+    if deadline <= Instant::now() {
+        return Err(ProtocolError::new(
+            ErrorCode::Timeout,
+            "upload dispatch timed out before transmission; retry",
+            true,
+            Outcome::NotStarted,
+        ));
+    }
+    let resolved_files = {
+        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reserve_for_dispatch(fwd_id, client_session_id, staging_ids, current_time_ms())?
+    };
+    Ok((store, resolved_files))
+}
+
 pub(super) fn dispatch_upload_request(
     upload: PendingUploadDispatch,
     nmh_writer: &NmhWriter,
@@ -727,57 +755,14 @@ pub(super) fn dispatch_upload_request(
         deadline,
     } = upload;
 
-    let Some(store) = staging.store.clone() else {
-        correlation.remove_by_forwarding_id(&fwd_id);
-        send_error_response(
-            &connection_id,
-            &client_session_id,
-            original_id,
-            ProtocolError::new(
-                ErrorCode::FileAccessDenied,
-                "file staging store is not initialized",
-                false,
-                Outcome::NotStarted,
-            ),
-            nmh_writer,
-            correlation,
-            clients,
-            staging,
-        );
-        return;
-    };
-
-    if deadline <= Instant::now() {
-        correlation.remove_by_forwarding_id(&fwd_id);
-        send_error_response(
-            &connection_id,
-            &client_session_id,
-            original_id,
-            ProtocolError::new(
-                ErrorCode::Timeout,
-                "upload dispatch timed out before transmission; retry",
-                true,
-                Outcome::NotStarted,
-            ),
-            nmh_writer,
-            correlation,
-            clients,
-            staging,
-        );
-        return;
-    }
-
-    let reserved = {
-        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-        guard.reserve_for_dispatch(
-            &fwd_id,
-            &client_session_id,
-            &upload_input.staging_ids,
-            current_time_ms(),
-        )
-    };
-    let resolved_files = match reserved {
-        Ok(files) => files,
+    let (store, resolved_files) = match prepare_upload_dispatch(
+        &staging.store,
+        &fwd_id,
+        &client_session_id,
+        &upload_input.staging_ids,
+        deadline,
+    ) {
+        Ok(res) => res,
         Err(err) => {
             correlation.remove_by_forwarding_id(&fwd_id);
             send_error_response(
@@ -898,6 +883,32 @@ mod tests {
     use crate::client_conn::SharedClientBudgets;
     use agy_protocol::CommandRequest;
 
+    fn make_inactive_test_task(
+        connection_id: &ConnectionId,
+        client_session_id: &str,
+        request_id: &str,
+        deadline: Instant,
+        cancelled: bool,
+        timed_out: bool,
+    ) -> ActiveStagingTask {
+        ActiveStagingTask {
+            connection_id: connection_id.clone(),
+            client_session_id: client_session_id.to_owned(),
+            request_id: request_id.to_owned(),
+            deadline,
+            cancelled,
+            timed_out,
+            disconnected: false,
+            cancel: CancellationToken::new(),
+            handle: tokio::spawn(async {}),
+        }
+    }
+
+    fn assert_dup_invalid_params(err: ProtocolError) {
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+        assert_eq!(err.outcome, Outcome::NotStarted);
+    }
+
     #[tokio::test]
     async fn handle_stage_completion_keeps_reused_reservation_after_cancel_or_timeout() {
         let (stage_done_tx, _stage_done_rx) = mpsc::channel(4);
@@ -941,31 +952,11 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         staging.active_tasks.insert(
             1,
-            ActiveStagingTask {
-                connection_id: conn_id.clone(),
-                client_session_id: sess_id.clone(),
-                request_id: req_id.clone(),
-                deadline,
-                cancelled: true,
-                timed_out: false,
-                disconnected: false,
-                cancel: CancellationToken::new(),
-                handle: tokio::spawn(async {}),
-            },
+            make_inactive_test_task(&conn_id, &sess_id, &req_id, deadline, true, false),
         );
         staging.active_tasks.insert(
             2,
-            ActiveStagingTask {
-                connection_id: conn_id.clone(),
-                client_session_id: sess_id.clone(),
-                request_id: req_id.clone(),
-                deadline,
-                cancelled: false,
-                timed_out: true,
-                disconnected: false,
-                cancel: CancellationToken::new(),
-                handle: tokio::spawn(async {}),
-            },
+            make_inactive_test_task(&conn_id, &sess_id, &req_id, deadline, false, true),
         );
 
         let status_cmd = CommandRequest::BrowserStatus(agy_protocol::StatusInput {});
@@ -982,23 +973,23 @@ mod tests {
             &mut clients,
         );
         assert!(!staging.active_tasks.contains_key(&1));
-        let dup_stage_err = correlation
-            .register_local_stage_request(conn_id.clone(), sess_id.clone(), req_id.clone())
-            .unwrap_err();
-        assert_eq!(dup_stage_err.code, ErrorCode::InvalidParams);
-        assert_eq!(dup_stage_err.outcome, Outcome::NotStarted);
-        let dup_req_err = correlation
-            .register_request_at(
-                conn_id.clone(),
-                sess_id.clone(),
-                req_id.clone(),
-                &status_cmd,
-                Instant::now(),
-                5_000,
-            )
-            .unwrap_err();
-        assert_eq!(dup_req_err.code, ErrorCode::InvalidParams);
-        assert_eq!(dup_req_err.outcome, Outcome::NotStarted);
+        assert_dup_invalid_params(
+            correlation
+                .register_local_stage_request(conn_id.clone(), sess_id.clone(), req_id.clone())
+                .unwrap_err(),
+        );
+        assert_dup_invalid_params(
+            correlation
+                .register_request_at(
+                    conn_id.clone(),
+                    sess_id.clone(),
+                    req_id.clone(),
+                    &status_cmd,
+                    Instant::now(),
+                    5_000,
+                )
+                .unwrap_err(),
+        );
 
         // Late completion for timed-out task must also leave the reused reservation active.
         handle_stage_completion(
@@ -1012,11 +1003,11 @@ mod tests {
             &mut clients,
         );
         assert!(staging.active_tasks.is_empty());
-        let dup_after_timeout = correlation
-            .register_local_stage_request(conn_id.clone(), sess_id.clone(), req_id.clone())
-            .unwrap_err();
-        assert_eq!(dup_after_timeout.code, ErrorCode::InvalidParams);
-        assert_eq!(dup_after_timeout.outcome, Outcome::NotStarted);
+        assert_dup_invalid_params(
+            correlation
+                .register_local_stage_request(conn_id.clone(), sess_id.clone(), req_id.clone())
+                .unwrap_err(),
+        );
 
         // Explicit release of the live reservation allows reuse again.
         assert!(correlation.release_local_stage_request(&conn_id, &req_id));

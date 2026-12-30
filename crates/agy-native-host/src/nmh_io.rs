@@ -123,28 +123,39 @@ enum ReadOutcome {
     Eof,
 }
 
-fn read_next_nmh_frame<R: Read>(
+fn read_exact_or_eof<R: Read>(
     reader: &mut R,
-    max_bytes: usize,
-) -> Result<ReadOutcome, FramingError> {
-    let mut len_buf = [0u8; 4];
+    buf: &mut [u8],
+    allow_clean_eof: bool,
+) -> Result<bool, FramingError> {
     let mut read = 0usize;
-    while read < 4 {
-        let n = match reader.read(&mut len_buf[read..]) {
+    while read < buf.len() {
+        let n = match reader.read(&mut buf[read..]) {
             Ok(n) => n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(FramingError::Io(err)),
         };
         if n == 0 {
-            if read == 0 {
-                return Ok(ReadOutcome::Eof);
+            if allow_clean_eof && read == 0 {
+                return Ok(false);
             }
             return Err(FramingError::TruncatedFrame {
-                expected: 4,
+                expected: buf.len(),
                 actual: read,
             });
         }
         read += n;
+    }
+    Ok(true)
+}
+
+fn read_next_nmh_frame<R: Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<ReadOutcome, FramingError> {
+    let mut len_buf = [0u8; 4];
+    if !read_exact_or_eof(reader, &mut len_buf, true)? {
+        return Ok(ReadOutcome::Eof);
     }
 
     let raw_len = u32::from_le_bytes(len_buf);
@@ -155,21 +166,7 @@ fn read_next_nmh_frame<R: Read>(
     let _ = validate_frame_len(len, max_bytes)?;
 
     let mut payload = vec![0u8; len];
-    let mut payload_read = 0usize;
-    while payload_read < len {
-        let n = match reader.read(&mut payload[payload_read..]) {
-            Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(FramingError::Io(err)),
-        };
-        if n == 0 {
-            return Err(FramingError::TruncatedFrame {
-                expected: len,
-                actual: payload_read,
-            });
-        }
-        payload_read += n;
-    }
+    let _ = read_exact_or_eof(reader, &mut payload, false)?;
 
     match decode_frame::<Envelope>(&payload, max_bytes) {
         Ok(env) => Ok(ReadOutcome::Frame(Box::new(env))),
@@ -212,14 +209,25 @@ pub struct NmhWriter {
 }
 
 impl NmhWriter {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, WriterQueueState> {
+        self.shared.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_open_state(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, WriterQueueState>, NativeHostError> {
+        let guard = self.lock_state();
+        if guard.closed || guard.write_failed {
+            return Err(NativeHostError::WriterClosed);
+        }
+        Ok(guard)
+    }
+
     /// Enqueue a high-priority control frame (`hello_ack`, `auth_error`, `cancel`,
     /// `client_disconnected`, `host.draining`, `ping`/`pong`, `resume_sessions_request`).
     pub fn send_control(&self, envelope: Envelope) -> Result<(), NativeHostError> {
         let encoded_bytes = validate_outbound_nmh(&envelope)?;
-        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed || guard.write_failed {
-            return Err(NativeHostError::WriterClosed);
-        }
+        let mut guard = self.lock_open_state()?;
         if guard.control.len() >= NMH_CONTROL_QUEUE_CAPACITY {
             warn!("nmh control queue full; rejecting frame");
             return Err(NativeHostError::Backpressure(
@@ -252,10 +260,7 @@ impl NmhWriter {
         deadline: Instant,
     ) -> Result<(), NativeHostError> {
         let encoded_bytes = validate_outbound_nmh(&envelope)?;
-        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed || guard.write_failed {
-            return Err(NativeHostError::WriterClosed);
-        }
+        let mut guard = self.lock_open_state()?;
         if guard.normal_bytes.saturating_add(encoded_bytes) > self.shared.max_normal_bytes {
             return Err(NativeHostError::Backpressure(
                 "native messaging normal outbound queue budget exceeded".to_owned(),
@@ -276,7 +281,7 @@ impl NmhWriter {
 
     /// Remove an unsent normal-lane request matching `forwarding_id`.
     pub fn cancel_normal_by_forwarding_id(&self, forwarding_id: &str) -> bool {
-        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_state();
         if let Some(pos) = guard
             .normal
             .iter()
@@ -291,7 +296,7 @@ impl NmhWriter {
 
     /// Remove all unsent normal-lane requests belonging to `connection_id`.
     pub fn cancel_normal_by_connection_id(&self, connection_id: &ConnectionId) -> usize {
-        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_state();
         let mut removed_count = 0usize;
         let mut removed_bytes = 0usize;
         guard.normal.retain(|item| {
@@ -310,7 +315,7 @@ impl NmhWriter {
     /// Atomically purge all unsent normal-lane frames (run on shutdown BEFORE
     /// draining correlations so unsent requests classify strictly as `not_started`).
     pub fn purge_all_normal(&self) -> usize {
-        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_state();
         let count = guard.normal.len();
         guard.normal.clear();
         guard.normal_bytes = 0;
@@ -321,16 +326,12 @@ impl NmhWriter {
     /// Current queued normal-lane byte count.
     #[must_use]
     pub fn queued_normal_bytes(&self) -> usize {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .normal_bytes
+        self.lock_state().normal_bytes
     }
 
     /// Signal the writer thread to drain remaining queued frames and exit.
     pub fn close(&self) {
-        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_state();
         guard.closed = true;
         self.shared.cond.notify_all();
     }
@@ -339,7 +340,7 @@ impl NmhWriter {
     /// call to finish.
     pub fn wait_empty_timeout(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
-        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_state();
         while !(guard.write_failed
             || (!guard.in_flight_write && guard.control.is_empty() && guard.normal.is_empty()))
         {
@@ -361,9 +362,70 @@ impl NmhWriter {
     /// Pause or resume dequeuing (available for unit/integration tests).
     #[doc(hidden)]
     pub fn set_paused_for_test(&self, paused: bool) {
-        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_state();
         guard.paused_for_test = paused;
         self.shared.cond.notify_all();
+    }
+}
+
+fn prepare_normal_frame(item: &mut QueuedEnvelope) -> bool {
+    if let Some(deadline) = item.deadline {
+        let now = Instant::now();
+        if deadline <= now {
+            // Drop expired unsent request; leave sent_flag = false so
+            // deadline sweep classifies it cleanly as TIMEOUT/not_started.
+            debug!(
+                fwd_id = item.forwarding_id.as_deref().unwrap_or(""),
+                "dropping expired unsent NMH request before write"
+            );
+            return false;
+        }
+        let rem = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, u128::from(MAX_SAFE_INT)) as u64;
+        match item.envelope {
+            Envelope::Request(ref mut req) => {
+                req.deadline_ms = SafeU64::new(rem).unwrap_or(req.deadline_ms);
+            }
+            Envelope::UploadDispatch(ref mut upload) => {
+                upload.deadline_ms = SafeU64::new(rem).unwrap_or(upload.deadline_ms);
+            }
+            _ => {}
+        }
+    }
+    if let Some(ref sent) = item.sent_flag {
+        sent.store(true, Ordering::Release);
+    }
+    true
+}
+
+fn pop_next_writer_item(shared: &WriterShared) -> Option<QueuedEnvelope> {
+    let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if guard.paused_for_test && !guard.closed {
+            guard = shared.cond.wait(guard).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        // Strict priority: always drain control frames before normal frames.
+        if let Some(item) = guard.control.pop_front() {
+            guard.in_flight_write = true;
+            return Some(item);
+        }
+        if let Some(mut item) = guard.normal.pop_front() {
+            guard.normal_bytes = guard.normal_bytes.saturating_sub(item.encoded_bytes);
+            if !prepare_normal_frame(&mut item) {
+                continue;
+            }
+            guard.in_flight_write = true;
+            return Some(item);
+        }
+        if guard.closed {
+            shared.cond.notify_all();
+            return None;
+        }
+        shared.cond.notify_all();
+        guard = shared.cond.wait(guard).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -389,78 +451,7 @@ where
     let handle = thread::Builder::new()
         .name("agy-nmh-writer".to_owned())
         .spawn(move || {
-            loop {
-                let next_item = {
-                    let mut guard = thread_shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    loop {
-                        if guard.paused_for_test && !guard.closed {
-                            guard = thread_shared
-                                .cond
-                                .wait(guard)
-                                .unwrap_or_else(|e| e.into_inner());
-                            continue;
-                        }
-                        // Strict priority: always drain control frames before normal frames.
-                        if let Some(item) = guard.control.pop_front() {
-                            guard.in_flight_write = true;
-                            break Some(item);
-                        }
-                        if let Some(mut item) = guard.normal.pop_front() {
-                            guard.normal_bytes =
-                                guard.normal_bytes.saturating_sub(item.encoded_bytes);
-                            if let Some(deadline) = item.deadline {
-                                let now = Instant::now();
-                                if deadline <= now {
-                                    // Drop expired unsent request; leave sent_flag = false so
-                                    // deadline sweep classifies it cleanly as TIMEOUT/not_started.
-                                    debug!(
-                                        fwd_id = item.forwarding_id.as_deref().unwrap_or(""),
-                                        "dropping expired unsent NMH request before write"
-                                    );
-                                    continue;
-                                }
-                                let rem = deadline
-                                    .saturating_duration_since(now)
-                                    .as_millis()
-                                    .clamp(1, u128::from(MAX_SAFE_INT))
-                                    as u64;
-                                match item.envelope {
-                                    Envelope::Request(ref mut req) => {
-                                        req.deadline_ms =
-                                            SafeU64::new(rem).unwrap_or(req.deadline_ms);
-                                    }
-                                    Envelope::UploadDispatch(ref mut upload) => {
-                                        upload.deadline_ms =
-                                            SafeU64::new(rem).unwrap_or(upload.deadline_ms);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if let Some(ref sent) = item.sent_flag {
-                                sent.store(true, Ordering::Release);
-                            }
-                            guard.in_flight_write = true;
-                            break Some(item);
-                        }
-                        if guard.closed {
-                            thread_shared.cond.notify_all();
-                            break None;
-                        }
-                        thread_shared.cond.notify_all();
-                        guard = thread_shared
-                            .cond
-                            .wait(guard)
-                            .unwrap_or_else(|e| e.into_inner());
-                    }
-                };
-
-                let Some(item) = next_item else {
-                    break;
-                };
-
+            while let Some(item) = pop_next_writer_item(&thread_shared) {
                 let res = write_frame(&mut writer, &item.envelope, MAX_NATIVE_TO_EXT_BYTES);
 
                 let mut guard = thread_shared
