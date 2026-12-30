@@ -1,0 +1,273 @@
+import { PROTOCOL_VERSION_MAX } from "../shared/generated/limits.js";
+import type {
+  ActiveDialogEntry,
+  DialogInput,
+  DialogOutput,
+  Envelope,
+  StatusOutput,
+  TabSummary,
+} from "../shared/generated/protocol.js";
+import { buildActionDelta } from "./action-delta.js";
+import type { RequesterContext } from "./m3-ports.js";
+import { type LeaseRecord, PolicyError, makeProtocolError } from "./min-policy.js";
+import { computeNormalizedParamsHash } from "./policy-engine.js";
+import { buildTabSummary, getDisplayTabUrl, validateTabUrls } from "./tab-handlers.js";
+import {
+  type M1SharedDeps,
+  assertLeaseOwnership,
+  assertOperationAllowedForHandoff,
+  assertRequestMutationAllowed,
+  assertRequestNotPaused,
+  buildTabRuntimeState,
+  getM4GateForEnvelope,
+  makeRequesterContext,
+  originFromUrlString,
+} from "./m1-handlers-shared.js";
+
+async function resolveDialogOriginPolicy(
+  deps: M1SharedDeps,
+  params: DialogInput,
+): Promise<string> {
+  // On a tab without a populated frame tree, verify top-level tab URL policy before handling.
+  if (!(deps.targetResolver.hasFrameTree?.(params.tabId) ?? false) && deps.tabsApi) {
+    let tab: chrome.tabs.Tab;
+    try {
+      tab = await deps.tabsApi.get(params.tabId);
+    } catch {
+      throw new PolicyError(
+        makeProtocolError(
+          "TAB_NOT_FOUND",
+          `Tab ${params.tabId} was not found.`,
+          "not_started",
+          false,
+        ),
+      );
+    }
+    const urlCheck = validateTabUrls(deps.policy, tab, true);
+    if (!urlCheck.ok) {
+      throw new PolicyError(urlCheck.error);
+    }
+    return getDisplayTabUrl(tab, "about:blank");
+  }
+  return "about:blank";
+}
+
+async function checkDialogApprovalGate(
+  deps: M1SharedDeps,
+  env: Extract<Envelope, { kind: "request" }>,
+  params: DialogInput,
+  lease: LeaseRecord,
+  requester: RequesterContext,
+  initialOriginUrl: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const gate = getM4GateForEnvelope(deps, env);
+  if (!gate || !deps.dialogCoordinator) return;
+
+  let dialogOriginUrl = initialOriginUrl;
+  const activeDialogInfo = deps.dialogCoordinator.getDialogInfoForRequester(
+    params.tabId,
+    requester,
+  );
+  if (activeDialogInfo?.url) {
+    dialogOriginUrl = activeDialogInfo.url;
+  } else if (dialogOriginUrl === "about:blank" && deps.tabsApi) {
+    try {
+      const tab = await deps.tabsApi.get(params.tabId);
+      dialogOriginUrl = getDisplayTabUrl(tab, "about:blank");
+    } catch {
+      // Best-effort metadata fetch.
+    }
+  }
+  const origin = originFromUrlString(dialogOriginUrl);
+  const redactedOrigin = deps.redactor ? deps.redactor.redactUrl(origin) : origin;
+  const normalizedParamsHash = await computeNormalizedParamsHash("browser_dialog", params);
+  const gateRes = await gate.checkOrConsume({
+    context: "dialog_control",
+    tabId: params.tabId,
+    commandName: "browser_dialog",
+    origin: dialogOriginUrl,
+    targetOrigins: [origin],
+    normalizedParamsHash,
+    resolvedTargets: [],
+    leaseGeneration: lease.leaseGeneration,
+    attachmentGeneration: deps.debuggerTransport.getAttachmentGeneration(params.tabId) ?? null,
+    topDocumentGeneration: deps.policy.getDocumentGeneration(params.tabId),
+    targetFrameDocumentGeneration: deps.policy.getDocumentGeneration(params.tabId),
+    authorityRevision: deps.humanHandoff?.getTabAuthorityRevision(params.tabId) ?? 0,
+    dialogGeneration: params.dialogGeneration,
+    humanDetails: {
+      commandName: "browser_dialog",
+      context: "dialog_control",
+      tabId: params.tabId,
+      origin: redactedOrigin,
+      targetOrigins: [redactedOrigin],
+      summary: `${params.action === "accept" ? "Accept" : "Dismiss"} ${activeDialogInfo?.dialogType ?? "browser"} dialog on ${redactedOrigin}`,
+      actionDescription: `Handle active JavaScript dialog (${params.action})`,
+      dialogType: activeDialogInfo?.dialogType,
+    },
+    redactedSummary: `${params.action === "accept" ? "Accept" : "Dismiss"} dialog on ${redactedOrigin}`,
+  });
+  if (!gateRes.ok) {
+    throw new PolicyError(gateRes.error);
+  }
+  assertRequestMutationAllowed(deps, signal);
+  assertOperationAllowedForHandoff(deps, params.tabId, "browser_dialog");
+  assertLeaseOwnership(deps, params.tabId, env);
+}
+
+async function fetchDialogTabMetadata(
+  tabsApi: M1SharedDeps["tabsApi"],
+  tabId: number,
+): Promise<{ url: string; title: string }> {
+  let url = "about:blank";
+  let title = "";
+  if (tabsApi) {
+    try {
+      const tab = await tabsApi.get(tabId);
+      url = getDisplayTabUrl(tab, "about:blank");
+      title = tab.title ?? "";
+    } catch {
+      // Best-effort metadata fetch; never attach debugger.
+    }
+  }
+  return { url, title };
+}
+
+export async function handleDialogCommand(
+  deps: M1SharedDeps,
+  env: Extract<Envelope, { kind: "request" }>,
+  params: DialogInput,
+  signal: AbortSignal,
+): Promise<DialogOutput> {
+  assertRequestNotPaused(deps);
+  assertOperationAllowedForHandoff(deps, params.tabId, "browser_dialog");
+  if (!deps.dialogCoordinator) {
+    throw new PolicyError(
+      makeProtocolError(
+        "INTERNAL_ERROR",
+        "Dialog coordinator is not configured.",
+        "not_started",
+        false,
+      ),
+    );
+  }
+  const lease = assertLeaseOwnership(deps, params.tabId, env);
+  const requester = makeRequesterContext(env);
+  const dialogOriginUrl = await resolveDialogOriginPolicy(deps, params);
+
+  // Context 3: dialog control-lane approval gate (strict mode) while dialog is active.
+  await checkDialogApprovalGate(deps, env, params, lease, requester, dialogOriginUrl, signal);
+
+  const result = await deps.dialogCoordinator.handleDialog(
+    params.tabId,
+    params,
+    lease,
+    requester,
+    signal,
+  );
+
+  const { url, title } = await fetchDialogTabMetadata(deps.tabsApi, params.tabId);
+
+  // Re-check requester authorization after awaiting metadata fetch so follow-up
+  // dialog disclosure always matches current lease/origin policy.
+  const followUpDialog = deps.dialogCoordinator.getDialogInfoForRequester(
+    params.tabId,
+    requester,
+  );
+
+  const summary = followUpDialog
+    ? `Dialog ${result.accepted ? "accepted" : "dismissed"}; follow-up dialog opened`
+    : `Dialog ${result.accepted ? "accepted" : "dismissed"}`;
+
+  const delta = buildActionDelta({
+    attachmentGeneration: deps.debuggerTransport.getAttachmentGeneration(params.tabId) ?? null,
+    documentGeneration: deps.policy.getDocumentGeneration(params.tabId),
+    url,
+    title,
+    focusedRef: null,
+    runtimeState: buildTabRuntimeState(deps, params.tabId),
+    dialog: followUpDialog,
+    summary,
+    redactor: deps.redactor,
+  });
+
+  return {
+    tabId: params.tabId,
+    dialogGeneration: result.dialogGeneration,
+    handled: result.handled,
+    delta,
+  };
+}
+
+export async function handleStatusCommand(
+  deps: M1SharedDeps,
+  requester: RequesterContext = {},
+): Promise<StatusOutput> {
+  const identity = deps.getIdentity();
+  const hostGeneration = deps.getHostGeneration();
+  const leases = deps.policy.listLeases();
+  const controlledTabs: TabSummary[] = [];
+
+  if (deps.tabsApi) {
+    for (const lease of leases) {
+      try {
+        const tab = await deps.tabsApi.get(lease.tabId);
+        controlledTabs.push(
+          buildTabSummary(tab, buildTabRuntimeState(deps, lease.tabId), lease, deps.redactor),
+        );
+      } catch {
+        // Tab may have just closed before reconciliation ran.
+      }
+    }
+  }
+
+  const activeDialogs: ActiveDialogEntry[] = [];
+  if (deps.dialogCoordinator) {
+    // Ensure requester-aware authorization runs through DialogCoordinator (never attaches debugger).
+    const allowedDialogs = deps.dialogCoordinator.listActiveDialogsForRequester(requester);
+    const allowedByGen = new Set(allowedDialogs.map((d) => d.dialogGeneration));
+    for (const lease of leases) {
+      const info = deps.dialogCoordinator.getDialogInfoForRequester(lease.tabId, requester);
+      if (info && allowedByGen.has(info.dialogGeneration)) {
+        activeDialogs.push({ tabId: lease.tabId, dialog: info });
+      }
+    }
+  } else {
+    activeDialogs.push(...deps.getActiveDialogs());
+  }
+
+  const connected = deps.isConnected();
+  const profileLabel = identity.profileLabel ?? null;
+  const pendingApprovals = deps.approvalStore
+    ? deps.approvalStore.listPendingForClient(requester.clientSessionId ?? "")
+    : deps.getPendingApprovals();
+
+  return {
+    activeDialogs,
+    activeProfileId: identity.profileId,
+    autonomyMode: deps.getAutonomyMode(),
+    browserSessionId: identity.browserSessionId,
+    connected,
+    controlledTabs,
+    hostGeneration,
+    instanceId: identity.instanceId,
+    paused: deps.isEffectivelyPaused(),
+    pendingApprovals,
+    profileId: identity.profileId,
+    profileLabel,
+    profiles: [
+      {
+        browserName: "chrome",
+        browserSessionId: identity.browserSessionId,
+        connected,
+        extensionVersion: identity.extensionVersion ?? "0.1.0",
+        hostGeneration: hostGeneration ?? "0",
+        isDefault: true,
+        profileId: identity.profileId,
+        profileLabel,
+      },
+    ],
+    protocolVersion: PROTOCOL_VERSION_MAX,
+  };
+}
