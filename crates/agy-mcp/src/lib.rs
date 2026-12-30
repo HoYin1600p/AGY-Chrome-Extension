@@ -4,6 +4,8 @@ pub mod client_pool;
 pub mod error;
 pub mod ipc_backend;
 pub mod server;
+mod server_dispatch;
+mod server_upload;
 pub mod tools;
 
 pub use client_pool::{

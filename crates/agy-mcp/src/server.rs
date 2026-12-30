@@ -1,7 +1,12 @@
 //! Official `rmcp` 3.17.1 stdio MCP server exposing the 23 live tools.
 
-use crate::client_pool::{ClientPool, select_live_profile};
-use crate::error::{McpBridgeError, invalid_params_error};
+use crate::client_pool::ClientPool;
+use crate::error::McpBridgeError;
+use crate::server_dispatch::{
+    CallMeta, dispatch_simple, dispatch_status, dispatch_with_approval, dispatch_with_deadline,
+    to_json_call_result, unexpected_response, unwrap_call_result,
+};
+use crate::server_upload::dispatch_upload_files;
 use crate::tools::{
     BrowserClickParams, BrowserConsoleParams, BrowserDialogParams, BrowserDownloadsParams,
     BrowserEvalParams, BrowserFillFormParams, BrowserNavigateParams, BrowserNetworkParams,
@@ -9,28 +14,22 @@ use crate::tools::{
     BrowserScreenshotParams, BrowserScrollParams, BrowserSnapshotParams, BrowserStatusParams,
     BrowserTabClaimParams, BrowserTabListParams, BrowserTabOpenParams, BrowserTabReleaseParams,
     BrowserTypeParams, BrowserUploadFilesParams, BrowserWaitParams, DEFAULT_WAIT_TIMEOUT_MS,
-    UploadCacheKey, UploadCacheLookup, UploadStagingCache, build_click_input, build_console_input,
-    build_dialog_input, build_downloads_input, build_eval_input, build_fill_form_input,
-    build_navigate_input, build_network_input, build_pointer_input, build_press_key_input,
-    build_read_text_input, build_request_human_input, build_screenshot_input, build_scroll_input,
-    build_snapshot_input, build_status_input, build_tab_claim_input, build_tab_list_input,
-    build_tab_open_input, build_tab_release_input, build_type_input, build_upload_files_input,
-    build_wait_input, disconnected_status_result, format_json_result_default,
-    format_read_text_result_default, format_screenshot_result_default,
-    format_snapshot_result_default, format_status_result, hash_upload_paths,
-    is_unknown_or_expired_staging_error, json_success_result, parse_approval_continuation,
-    parse_profile_id, parse_session_handle, resolve_wait_ipc_deadline_ms, validate_upload_paths,
+    UploadStagingCache, build_click_input, build_console_input, build_dialog_input,
+    build_downloads_input, build_eval_input, build_fill_form_input, build_navigate_input,
+    build_network_input, build_pointer_input, build_press_key_input, build_read_text_input,
+    build_request_human_input, build_screenshot_input, build_scroll_input, build_snapshot_input,
+    build_tab_claim_input, build_tab_list_input, build_tab_open_input, build_tab_release_input,
+    build_type_input, build_wait_input, format_read_text_result_default,
+    format_screenshot_result_default, format_snapshot_result_default, json_success_result,
+    resolve_wait_ipc_deadline_ms,
 };
-use agy_protocol::{
-    ApprovalPendingDetails, CommandRequest, CommandResponse, ErrorCode, Outcome, ProtocolError,
-};
+use agy_protocol::{CommandRequest, CommandResponse};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// MCP server bridging Antigravity tool calls over local authenticated IPC.
 #[derive(Clone)]
@@ -56,28 +55,6 @@ impl McpServer {
     pub fn pool(&self) -> &Arc<ClientPool> {
         &self.pool
     }
-
-    fn now_ms() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-    }
-
-    fn lock_upload_cache(&self) -> std::sync::MutexGuard<'_, UploadStagingCache> {
-        self.upload_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn unexpected_response(expected: &str, actual: &CommandResponse) -> CallToolResult {
-        let err = ProtocolError::new(
-            ErrorCode::InternalError,
-            format!("expected {expected} response, got {:?}", actual.name()),
-            false,
-            Outcome::Unknown,
-        );
-        McpBridgeError::protocol_error_to_call_result(&err)
-    }
 }
 
 #[tool_router]
@@ -92,57 +69,7 @@ impl McpServer {
         Parameters(params): Parameters<BrowserStatusParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        let total_deadline_ms = self
-            .pool
-            .default_deadline_ms()
-            .clamp(1, agy_protocol::MAX_SAFE_INT);
-        let deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_millis(total_deadline_ms);
-
-        let discovered = match self
-            .pool
-            .discover_profiles_until(deadline, total_deadline_ms, &context.ct)
-            .await
-        {
-            Ok(list) => list,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        if discovered.is_empty() && requested_profile.is_none() {
-            return disconnected_status_result();
-        }
-
-        let summaries: Vec<_> = discovered.iter().map(|p| p.summary.clone()).collect();
-        let req = CommandRequest::BrowserStatus(build_status_input());
-        match self
-            .pool
-            .call_command_with_discovered_until(
-                &discovered,
-                requested_profile.as_ref(),
-                None,
-                req,
-                deadline,
-                total_deadline_ms,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserStatus(status) => format_status_result(status, summaries),
-                other => Self::unexpected_response("browser_status", &other),
-            },
-            Err(err)
-                if err.code == ErrorCode::NoConnectedProfile && requested_profile.is_none() =>
-            {
-                disconnected_status_result()
-            }
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        dispatch_status(&self.pool, params, context).await
     }
 
     /// List open Chrome tabs in the selected profile.
@@ -155,28 +82,21 @@ impl McpServer {
         Parameters(params): Parameters<BrowserTabListParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let input = build_tab_list_input(&params);
-
-        match self
-            .pool
-            .call_command(
-                requested_profile.as_ref(),
-                None,
-                CommandRequest::BrowserTabList(input),
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserTabList(output) => json_success_result(&output),
-                other => Self::unexpected_response("browser_tab_list", &other),
+        dispatch_simple(
+            &self.pool,
+            CallMeta::profile_only(params.profile_id.as_deref()),
+            || {
+                Ok(CommandRequest::BrowserTabList(build_tab_list_input(
+                    &params,
+                )))
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserTabList(output) => json_success_result(&output),
+                other => unexpected_response("browser_tab_list", &other),
+            },
+        )
+        .await
     }
 
     /// Open a browser tab to the specified URL (use `"about:blank"` for a blank tab).
@@ -189,32 +109,15 @@ impl McpServer {
         Parameters(params): Parameters<BrowserTabOpenParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let approval_continuation =
-            match parse_approval_continuation(params.approval_continuation.as_ref()) {
-                Ok(cont) => cont,
-                Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-            };
-        let input = match build_tab_open_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command_with_approval(
-                requested_profile.as_ref(),
-                None,
-                CommandRequest::BrowserTabOpen(input),
-                approval_continuation,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
+        dispatch_with_approval(
+            &self.pool,
+            CallMeta::profile_with_approval(
+                params.profile_id.as_deref(),
+                params.approval_continuation.as_ref(),
+            ),
+            || build_tab_open_input(&params).map(CommandRequest::BrowserTabOpen),
+            context,
+            |resp| match resp {
                 CommandResponse::BrowserTabOpen(mut output) => {
                     // Defense-in-depth: never expose resumeCredential to MCP callers.
                     if let Some(ref mut lease) = output.lease {
@@ -222,10 +125,10 @@ impl McpServer {
                     }
                     json_success_result(&output)
                 }
-                other => Self::unexpected_response("browser_tab_open", &other),
+                other => unexpected_response("browser_tab_open", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Claim a control lease on an existing Chrome tab.
@@ -238,38 +141,28 @@ impl McpServer {
         Parameters(params): Parameters<BrowserTabClaimParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let approval_continuation =
-            match parse_approval_continuation(params.approval_continuation.as_ref()) {
-                Ok(cont) => cont,
-                Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-            };
-        let input = build_tab_claim_input(&params);
-
-        match self
-            .pool
-            .call_command_with_approval(
-                requested_profile.as_ref(),
-                None,
-                CommandRequest::BrowserTabClaim(input),
-                approval_continuation,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
+        dispatch_with_approval(
+            &self.pool,
+            CallMeta::profile_with_approval(
+                params.profile_id.as_deref(),
+                params.approval_continuation.as_ref(),
+            ),
+            || {
+                Ok(CommandRequest::BrowserTabClaim(build_tab_claim_input(
+                    &params,
+                )))
+            },
+            context,
+            |resp| match resp {
                 CommandResponse::BrowserTabClaim(mut output) => {
                     // Defense-in-depth: never expose resumeCredential to MCP callers.
                     output.lease.resume_credential = None;
                     json_success_result(&output)
                 }
-                other => Self::unexpected_response("browser_tab_claim", &other),
+                other => unexpected_response("browser_tab_claim", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Release a control lease on a controlled Chrome tab, optionally closing it.
@@ -282,38 +175,25 @@ impl McpServer {
         Parameters(params): Parameters<BrowserTabReleaseParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let approval_continuation =
-            match parse_approval_continuation(params.approval_continuation.as_ref()) {
-                Ok(cont) => cont,
-                Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-            };
-        let input = build_tab_release_input(&params);
-
-        match self
-            .pool
-            .call_command_with_approval(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserTabRelease(input),
-                approval_continuation,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserTabRelease(output) => json_success_result(&output),
-                other => Self::unexpected_response("browser_tab_release", &other),
+        dispatch_with_approval(
+            &self.pool,
+            CallMeta::full(
+                params.profile_id.as_deref(),
+                params.session.as_deref(),
+                params.approval_continuation.as_ref(),
+            ),
+            || {
+                Ok(CommandRequest::BrowserTabRelease(build_tab_release_input(
+                    &params,
+                )))
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserTabRelease(output) => json_success_result(&output),
+                other => unexpected_response("browser_tab_release", &other),
+            },
+        )
+        .await
     }
 
     /// Capture an accessibility and DOM snapshot of a controlled tab.
@@ -326,40 +206,19 @@ impl McpServer {
         Parameters(params): Parameters<BrowserSnapshotParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let input = match build_snapshot_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserSnapshot(input),
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
+        dispatch_simple(
+            &self.pool,
+            CallMeta::with_session(params.profile_id.as_deref(), params.session.as_deref()),
+            || build_snapshot_input(&params).map(CommandRequest::BrowserSnapshot),
+            context,
+            |resp| match resp {
                 CommandResponse::BrowserSnapshot(output) => {
-                    match format_snapshot_result_default(output) {
-                        Ok(result) => result,
-                        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                    }
+                    unwrap_call_result(format_snapshot_result_default(output))
                 }
-                other => Self::unexpected_response("browser_snapshot", &other),
+                other => unexpected_response("browser_snapshot", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Read text from a controlled tab (page, frame, ref, or viewport coordinates).
@@ -372,40 +231,19 @@ impl McpServer {
         Parameters(params): Parameters<BrowserReadTextParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let input = match build_read_text_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserReadText(input),
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
+        dispatch_simple(
+            &self.pool,
+            CallMeta::with_session(params.profile_id.as_deref(), params.session.as_deref()),
+            || build_read_text_input(&params).map(CommandRequest::BrowserReadText),
+            context,
+            |resp| match resp {
                 CommandResponse::BrowserReadText(output) => {
-                    match format_read_text_result_default(output) {
-                        Ok(result) => result,
-                        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                    }
+                    unwrap_call_result(format_read_text_result_default(output))
                 }
-                other => Self::unexpected_response("browser_read_text", &other),
+                other => unexpected_response("browser_read_text", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Navigate a controlled tab (`goto`, `back`, `forward`, or `reload`).
@@ -418,41 +256,21 @@ impl McpServer {
         Parameters(params): Parameters<BrowserNavigateParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let approval_continuation =
-            match parse_approval_continuation(params.approval_continuation.as_ref()) {
-                Ok(cont) => cont,
-                Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-            };
-        let input = match build_navigate_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command_with_approval(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserNavigate(input),
-                approval_continuation,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
+        dispatch_with_approval(
+            &self.pool,
+            CallMeta::full(
+                params.profile_id.as_deref(),
+                params.session.as_deref(),
+                params.approval_continuation.as_ref(),
+            ),
+            || build_navigate_input(&params).map(CommandRequest::BrowserNavigate),
+            context,
+            |resp| match resp {
                 CommandResponse::BrowserNavigate(output) => json_success_result(&output),
-                other => Self::unexpected_response("browser_navigate", &other),
+                other => unexpected_response("browser_navigate", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Capture a screenshot of a controlled tab, enforcing the 8 MiB MCP output budget.
@@ -465,40 +283,19 @@ impl McpServer {
         Parameters(params): Parameters<BrowserScreenshotParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let input = match build_screenshot_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserScreenshot(input),
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
+        dispatch_simple(
+            &self.pool,
+            CallMeta::with_session(params.profile_id.as_deref(), params.session.as_deref()),
+            || build_screenshot_input(&params).map(CommandRequest::BrowserScreenshot),
+            context,
+            |resp| match resp {
                 CommandResponse::BrowserScreenshot(output) => {
-                    match format_screenshot_result_default(output) {
-                        Ok(result) => result,
-                        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                    }
+                    unwrap_call_result(format_screenshot_result_default(output))
                 }
-                other => Self::unexpected_response("browser_screenshot", &other),
+                other => unexpected_response("browser_screenshot", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Click an element reference or viewport coordinates in a controlled tab.
@@ -511,46 +308,21 @@ impl McpServer {
         Parameters(params): Parameters<BrowserClickParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let approval_continuation =
-            match parse_approval_continuation(params.approval_continuation.as_ref()) {
-                Ok(cont) => cont,
-                Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-            };
-        let input = match build_click_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command_with_approval(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserClick(input),
-                approval_continuation,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserClick(output) => {
-                    match format_json_result_default(&output) {
-                        Ok(result) => result,
-                        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                    }
-                }
-                other => Self::unexpected_response("browser_click", &other),
+        dispatch_with_approval(
+            &self.pool,
+            CallMeta::full(
+                params.profile_id.as_deref(),
+                params.session.as_deref(),
+                params.approval_continuation.as_ref(),
+            ),
+            || build_click_input(&params).map(CommandRequest::BrowserClick),
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserClick(output) => to_json_call_result(&output),
+                other => unexpected_response("browser_click", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Type text into a targeted or currently focused element in a controlled tab.
@@ -563,44 +335,21 @@ impl McpServer {
         Parameters(params): Parameters<BrowserTypeParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let approval_continuation =
-            match parse_approval_continuation(params.approval_continuation.as_ref()) {
-                Ok(cont) => cont,
-                Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-            };
-        let input = match build_type_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command_with_approval(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserType(input),
-                approval_continuation,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserType(output) => match format_json_result_default(&output) {
-                    Ok(result) => result,
-                    Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                },
-                other => Self::unexpected_response("browser_type", &other),
+        dispatch_with_approval(
+            &self.pool,
+            CallMeta::full(
+                params.profile_id.as_deref(),
+                params.session.as_deref(),
+                params.approval_continuation.as_ref(),
+            ),
+            || build_type_input(&params).map(CommandRequest::BrowserType),
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserType(output) => to_json_call_result(&output),
+                other => unexpected_response("browser_type", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Press a keyboard key with optional modifiers in a controlled tab.
@@ -613,46 +362,21 @@ impl McpServer {
         Parameters(params): Parameters<BrowserPressKeyParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let approval_continuation =
-            match parse_approval_continuation(params.approval_continuation.as_ref()) {
-                Ok(cont) => cont,
-                Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-            };
-        let input = match build_press_key_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command_with_approval(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserPressKey(input),
-                approval_continuation,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserPressKey(output) => {
-                    match format_json_result_default(&output) {
-                        Ok(result) => result,
-                        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                    }
-                }
-                other => Self::unexpected_response("browser_press_key", &other),
+        dispatch_with_approval(
+            &self.pool,
+            CallMeta::full(
+                params.profile_id.as_deref(),
+                params.session.as_deref(),
+                params.approval_continuation.as_ref(),
+            ),
+            || build_press_key_input(&params).map(CommandRequest::BrowserPressKey),
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserPressKey(output) => to_json_call_result(&output),
+                other => unexpected_response("browser_press_key", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Fill one or more form fields in a controlled tab and optionally submit.
@@ -665,46 +389,21 @@ impl McpServer {
         Parameters(params): Parameters<BrowserFillFormParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let approval_continuation =
-            match parse_approval_continuation(params.approval_continuation.as_ref()) {
-                Ok(cont) => cont,
-                Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-            };
-        let input = match build_fill_form_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command_with_approval(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserFillForm(input),
-                approval_continuation,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserFillForm(output) => {
-                    match format_json_result_default(&output) {
-                        Ok(result) => result,
-                        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                    }
-                }
-                other => Self::unexpected_response("browser_fill_form", &other),
+        dispatch_with_approval(
+            &self.pool,
+            CallMeta::full(
+                params.profile_id.as_deref(),
+                params.session.as_deref(),
+                params.approval_continuation.as_ref(),
+            ),
+            || build_fill_form_input(&params).map(CommandRequest::BrowserFillForm),
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserFillForm(output) => to_json_call_result(&output),
+                other => unexpected_response("browser_fill_form", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Perform hover, move, or drag pointer interactions in a controlled tab.
@@ -717,46 +416,21 @@ impl McpServer {
         Parameters(params): Parameters<BrowserPointerParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let approval_continuation =
-            match parse_approval_continuation(params.approval_continuation.as_ref()) {
-                Ok(cont) => cont,
-                Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-            };
-        let input = match build_pointer_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command_with_approval(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserPointer(input),
-                approval_continuation,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserPointer(output) => {
-                    match format_json_result_default(&output) {
-                        Ok(result) => result,
-                        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                    }
-                }
-                other => Self::unexpected_response("browser_pointer", &other),
+        dispatch_with_approval(
+            &self.pool,
+            CallMeta::full(
+                params.profile_id.as_deref(),
+                params.session.as_deref(),
+                params.approval_continuation.as_ref(),
+            ),
+            || build_pointer_input(&params).map(CommandRequest::BrowserPointer),
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserPointer(output) => to_json_call_result(&output),
+                other => unexpected_response("browser_pointer", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Scroll the viewport or a target element in a controlled tab.
@@ -769,46 +443,21 @@ impl McpServer {
         Parameters(params): Parameters<BrowserScrollParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let approval_continuation =
-            match parse_approval_continuation(params.approval_continuation.as_ref()) {
-                Ok(cont) => cont,
-                Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-            };
-        let input = match build_scroll_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command_with_approval(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserScroll(input),
-                approval_continuation,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserScroll(output) => {
-                    match format_json_result_default(&output) {
-                        Ok(result) => result,
-                        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                    }
-                }
-                other => Self::unexpected_response("browser_scroll", &other),
+        dispatch_with_approval(
+            &self.pool,
+            CallMeta::full(
+                params.profile_id.as_deref(),
+                params.session.as_deref(),
+                params.approval_continuation.as_ref(),
+            ),
+            || build_scroll_input(&params).map(CommandRequest::BrowserScroll),
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserScroll(output) => to_json_call_result(&output),
+                other => unexpected_response("browser_scroll", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Accept or dismiss an active JavaScript dialog fenced by `dialogGeneration`.
@@ -821,46 +470,21 @@ impl McpServer {
         Parameters(params): Parameters<BrowserDialogParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let approval_continuation =
-            match parse_approval_continuation(params.approval_continuation.as_ref()) {
-                Ok(cont) => cont,
-                Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-            };
-        let input = match build_dialog_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command_with_approval(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserDialog(input),
-                approval_continuation,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserDialog(output) => {
-                    match format_json_result_default(&output) {
-                        Ok(result) => result,
-                        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                    }
-                }
-                other => Self::unexpected_response("browser_dialog", &other),
+        dispatch_with_approval(
+            &self.pool,
+            CallMeta::full(
+                params.profile_id.as_deref(),
+                params.session.as_deref(),
+                params.approval_continuation.as_ref(),
+            ),
+            || build_dialog_input(&params).map(CommandRequest::BrowserDialog),
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserDialog(output) => to_json_call_result(&output),
+                other => unexpected_response("browser_dialog", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Wait for a condition in a controlled tab with IPC deadline headroom.
@@ -873,43 +497,24 @@ impl McpServer {
         Parameters(params): Parameters<BrowserWaitParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let input = match build_wait_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let wait_timeout_ms = input
-            .timeout_ms
-            .map_or(DEFAULT_WAIT_TIMEOUT_MS, agy_protocol::SafeU64::get);
-        let ipc_deadline_ms = resolve_wait_ipc_deadline_ms(wait_timeout_ms);
-
-        match self
-            .pool
-            .call_command_with_deadline(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserWait(input),
-                ipc_deadline_ms,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserWait(output) => match format_json_result_default(&output) {
-                    Ok(result) => result,
-                    Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                },
-                other => Self::unexpected_response("browser_wait", &other),
+        dispatch_with_deadline(
+            &self.pool,
+            CallMeta::with_session(params.profile_id.as_deref(), params.session.as_deref()),
+            || {
+                let input = build_wait_input(&params)?;
+                let wait_timeout_ms = input
+                    .timeout_ms
+                    .map_or(DEFAULT_WAIT_TIMEOUT_MS, agy_protocol::SafeU64::get);
+                let ipc_deadline_ms = resolve_wait_ipc_deadline_ms(wait_timeout_ms);
+                Ok((CommandRequest::BrowserWait(input), ipc_deadline_ms))
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserWait(output) => to_json_call_result(&output),
+                other => unexpected_response("browser_wait", &other),
+            },
+        )
+        .await
     }
 
     /// Read redacted console entries for a controlled tab.
@@ -922,40 +527,17 @@ impl McpServer {
         Parameters(params): Parameters<BrowserConsoleParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let input = match build_console_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserConsole(input),
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserConsole(output) => {
-                    match format_json_result_default(&output) {
-                        Ok(result) => result,
-                        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                    }
-                }
-                other => Self::unexpected_response("browser_console", &other),
+        dispatch_simple(
+            &self.pool,
+            CallMeta::with_session(params.profile_id.as_deref(), params.session.as_deref()),
+            || build_console_input(&params).map(CommandRequest::BrowserConsole),
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserConsole(output) => to_json_call_result(&output),
+                other => unexpected_response("browser_console", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Read redacted network request/response entries for a controlled tab.
@@ -968,40 +550,17 @@ impl McpServer {
         Parameters(params): Parameters<BrowserNetworkParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let input = match build_network_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserNetwork(input),
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserNetwork(output) => {
-                    match format_json_result_default(&output) {
-                        Ok(result) => result,
-                        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                    }
-                }
-                other => Self::unexpected_response("browser_network", &other),
+        dispatch_simple(
+            &self.pool,
+            CallMeta::with_session(params.profile_id.as_deref(), params.session.as_deref()),
+            || build_network_input(&params).map(CommandRequest::BrowserNetwork),
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserNetwork(output) => to_json_call_result(&output),
+                other => unexpected_response("browser_network", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// List recent Chrome downloads with redacted metadata and basename-only filenames.
@@ -1014,40 +573,17 @@ impl McpServer {
         Parameters(params): Parameters<BrowserDownloadsParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let input = match build_downloads_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserDownloads(input),
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserDownloads(output) => {
-                    match format_json_result_default(&output) {
-                        Ok(result) => result,
-                        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                    }
-                }
-                other => Self::unexpected_response("browser_downloads", &other),
+        dispatch_simple(
+            &self.pool,
+            CallMeta::with_session(params.profile_id.as_deref(), params.session.as_deref()),
+            || build_downloads_input(&params).map(CommandRequest::BrowserDownloads),
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserDownloads(output) => to_json_call_result(&output),
+                other => unexpected_response("browser_downloads", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Evaluate a JavaScript expression in a controlled tab's main world.
@@ -1060,44 +596,21 @@ impl McpServer {
         Parameters(params): Parameters<BrowserEvalParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let approval_continuation =
-            match parse_approval_continuation(params.approval_continuation.as_ref()) {
-                Ok(cont) => cont,
-                Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-            };
-        let input = match build_eval_input(&params) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command_with_approval(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserEval(input),
-                approval_continuation,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserEval(output) => match format_json_result_default(&output) {
-                    Ok(result) => result,
-                    Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                },
-                other => Self::unexpected_response("browser_eval", &other),
+        dispatch_with_approval(
+            &self.pool,
+            CallMeta::full(
+                params.profile_id.as_deref(),
+                params.session.as_deref(),
+                params.approval_continuation.as_ref(),
+            ),
+            || build_eval_input(&params).map(CommandRequest::BrowserEval),
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserEval(output) => to_json_call_result(&output),
+                other => unexpected_response("browser_eval", &other),
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+        )
+        .await
     }
 
     /// Hand control of a tab to the human operator and wait for completion or resolution.
@@ -1110,41 +623,20 @@ impl McpServer {
         Parameters(params): Parameters<BrowserRequestHumanParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(handle) => handle,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let (input, ipc_deadline_ms) = match build_request_human_input(&params) {
-            Ok(pair) => pair,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command_with_deadline(
-                requested_profile.as_ref(),
-                session,
-                CommandRequest::BrowserRequestHuman(input),
-                ipc_deadline_ms,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserRequestHuman(output) => {
-                    match format_json_result_default(&output) {
-                        Ok(result) => result,
-                        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                    }
-                }
-                other => Self::unexpected_response("browser_request_human", &other),
+        dispatch_with_deadline(
+            &self.pool,
+            CallMeta::with_session(params.profile_id.as_deref(), params.session.as_deref()),
+            || {
+                let (input, ipc_deadline_ms) = build_request_human_input(&params)?;
+                Ok((CommandRequest::BrowserRequestHuman(input), ipc_deadline_ms))
             },
-            Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-        }
+            context,
+            |resp| match resp {
+                CommandResponse::BrowserRequestHuman(output) => to_json_call_result(&output),
+                other => unexpected_response("browser_request_human", &other),
+            },
+        )
+        .await
     }
 
     /// Stage 1..=64 local files inside the native host's private staging root and attach them
@@ -1158,209 +650,7 @@ impl McpServer {
         Parameters(params): Parameters<BrowserUploadFilesParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let requested_profile = match parse_profile_id(params.profile_id.as_deref()) {
-            Ok(id) => id,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        // Reject missing session BEFORE staging any files on the host.
-        let session = match parse_session_handle(params.session.as_deref()) {
-            Ok(Some(handle)) => handle,
-            Ok(None) => {
-                return McpBridgeError::protocol_error_to_call_result(&invalid_params_error(
-                    "browser_upload_files requires a non-empty session handle",
-                ));
-            }
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let approval_continuation =
-            match parse_approval_continuation(params.approval_continuation.as_ref()) {
-                Ok(cont) => cont,
-                Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-            };
-        if let Err(err) = validate_upload_paths(&params.paths) {
-            return McpBridgeError::protocol_error_to_call_result(&err);
-        }
-        let paths_hash = hash_upload_paths(&params.paths);
-        // Validate target early before doing any IPC or staging work.
-        if let Err(err) = crate::tools::parse_ref_target(&params.target) {
-            return McpBridgeError::protocol_error_to_call_result(&err);
-        }
-
-        let total_deadline_ms = self
-            .pool
-            .default_deadline_ms()
-            .clamp(1, agy_protocol::MAX_SAFE_INT);
-        let deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_millis(total_deadline_ms);
-
-        let discovered = match self
-            .pool
-            .discover_profiles_until(deadline, total_deadline_ms, &context.ct)
-            .await
-        {
-            Ok(list) => list,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        let selected = match select_live_profile(&discovered, requested_profile.as_ref()) {
-            Ok(profile) => profile.clone(),
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-        let pinned_profile_id = selected.summary.profile_id.clone();
-        let pinned_host_generation = selected.summary.host_generation.clone();
-        let now_ms = Self::now_ms();
-
-        // Always prune expired entries and invalidate entries from prior host generations.
-        {
-            let mut cache = self.lock_upload_cache();
-            cache.prune_and_invalidate_profile(&pinned_profile_id, &pinned_host_generation, now_ms);
-        }
-
-        let staging_ids = if let Some(ref continuation) = approval_continuation {
-            let key = UploadCacheKey {
-                profile_id: pinned_profile_id.clone(),
-                host_generation: pinned_host_generation.clone(),
-                approval_id: continuation.approval_id.clone(),
-            };
-            let lookup = {
-                let mut cache = self.lock_upload_cache();
-                cache.lookup_for_retry(&key, &paths_hash, now_ms)
-            };
-            match lookup {
-                UploadCacheLookup::Hit(ids) => ids,
-                UploadCacheLookup::MissOrExpired => {
-                    return McpBridgeError::protocol_error_to_call_result(&ProtocolError::new(
-                        ErrorCode::ApprovalInvalidated,
-                        "cached staged files for approvalContinuation are missing or expired; submit a fresh upload without approvalContinuation and obtain new approval",
-                        false,
-                        Outcome::NotStarted,
-                    ));
-                }
-                UploadCacheLookup::HashMismatch => {
-                    return McpBridgeError::protocol_error_to_call_result(&ProtocolError::new(
-                        ErrorCode::ApprovalInvalidated,
-                        "upload paths do not match the staged files bound to this approvalContinuation; cached entry evicted — submit a fresh upload and obtain new approval",
-                        false,
-                        Outcome::NotStarted,
-                    ));
-                }
-            }
-        } else {
-            let stage_outcome = match self
-                .pool
-                .stage_files_until(
-                    &discovered,
-                    Some(&pinned_profile_id),
-                    Some(&pinned_host_generation),
-                    params.paths.clone(),
-                    deadline,
-                    total_deadline_ms,
-                    context.ct.clone(),
-                )
-                .await
-            {
-                Ok(out) => out,
-                Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-            };
-            if stage_outcome.profile.profile_id != pinned_profile_id
-                || stage_outcome.profile.host_generation != pinned_host_generation
-            {
-                return McpBridgeError::protocol_error_to_call_result(&ProtocolError::new(
-                    ErrorCode::IpcDisconnected,
-                    "host generation changed during file staging; please retry",
-                    false,
-                    Outcome::NotStarted,
-                ));
-            }
-            stage_outcome
-                .staged
-                .into_iter()
-                .map(|entry| entry.staging_id)
-                .collect()
-        };
-
-        let input = match build_upload_files_input(&params, staging_ids.clone()) {
-            Ok(inp) => inp,
-            Err(err) => return McpBridgeError::protocol_error_to_call_result(&err),
-        };
-
-        match self
-            .pool
-            .call_command_with_approval_until(
-                &discovered,
-                Some(&pinned_profile_id),
-                Some(&pinned_host_generation),
-                Some(session),
-                CommandRequest::BrowserUploadFiles(input),
-                approval_continuation.clone(),
-                deadline,
-                total_deadline_ms,
-                context.ct,
-            )
-            .await
-        {
-            Ok(outcome) => match outcome.response {
-                CommandResponse::BrowserUploadFiles(output) => {
-                    if let Some(ref cont) = approval_continuation {
-                        let key = UploadCacheKey {
-                            profile_id: pinned_profile_id,
-                            host_generation: pinned_host_generation,
-                            approval_id: cont.approval_id.clone(),
-                        };
-                        self.lock_upload_cache().remove(&key);
-                    }
-                    match format_json_result_default(&output) {
-                        Ok(result) => result,
-                        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
-                    }
-                }
-                other => Self::unexpected_response("browser_upload_files", &other),
-            },
-            Err(err) => {
-                if err.code == ErrorCode::ApprovalPending
-                    && let Some(ref details_val) = err.details
-                    && let Ok(details) =
-                        serde_json::from_value::<ApprovalPendingDetails>(details_val.clone())
-                {
-                    let key = UploadCacheKey {
-                        profile_id: pinned_profile_id,
-                        host_generation: pinned_host_generation,
-                        approval_id: details.approval_id,
-                    };
-                    self.lock_upload_cache().insert(
-                        key,
-                        paths_hash,
-                        staging_ids,
-                        details.expires_at_ms.get(),
-                        Self::now_ms(),
-                    );
-                } else if let Some(ref cont) = approval_continuation {
-                    let key = UploadCacheKey {
-                        profile_id: pinned_profile_id,
-                        host_generation: pinned_host_generation,
-                        approval_id: cont.approval_id.clone(),
-                    };
-                    if is_unknown_or_expired_staging_error(&err) {
-                        self.lock_upload_cache().remove(&key);
-                        let mut wrapped = err.clone();
-                        wrapped.message = format!(
-                            "{} (cached staging invalidated; submit a fresh upload without approvalContinuation and obtain new approval)",
-                            err.message
-                        );
-                        return McpBridgeError::protocol_error_to_call_result(&wrapped);
-                    }
-                    if matches!(
-                        err.code,
-                        ErrorCode::ApprovalRejected
-                            | ErrorCode::ApprovalExpired
-                            | ErrorCode::ApprovalInvalidated
-                    ) {
-                        self.lock_upload_cache().remove(&key);
-                    }
-                }
-                McpBridgeError::protocol_error_to_call_result(&err)
-            }
-        }
+        dispatch_upload_files(&self.pool, &self.upload_cache, params, context).await
     }
 }
 
