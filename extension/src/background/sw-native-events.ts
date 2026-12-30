@@ -7,6 +7,7 @@ import type { CdpSessionTracker } from "./cdp-session-tracker.js";
 import type { ConsoleBuffer } from "./console-buffer.js";
 import { redactDialogInfo } from "./dialog-coordinator.js";
 import type { OverlaySyncController } from "./human-handoff.js";
+import type { IdleDetachController } from "./idle-detach-controller.js";
 import type { M1Handlers } from "./m1-handlers.js";
 import { APPROVAL_EXPIRY_ALARM_NAME } from "./m4-constants.js";
 import type { NativeBridge } from "./native-bridge.js";
@@ -81,11 +82,37 @@ export function createBrokerEmitters(
   return { emitBrokerEvent, emitProfileUpdated };
 }
 
+function extractEnvelopeTabId(env: Parameters<M1Handlers["handleEnvelope"]>[0]): number | undefined {
+  if (env.kind === "upload_dispatch") {
+    return env.tabId;
+  }
+  if (env.kind === "request") {
+    const raw = (env.command.params as { tabId?: unknown } | undefined)?.tabId;
+    return typeof raw === "number" ? raw : undefined;
+  }
+  return undefined;
+}
+
+function extractOpenedTabId(
+  response: Awaited<ReturnType<M1Handlers["handleEnvelope"]>>,
+): number | undefined {
+  if (
+    response &&
+    response.kind === "response" &&
+    response.body.status === "ok" &&
+    response.body.result.tool === "browser_tab_open"
+  ) {
+    return response.body.result.data.tab.tabId;
+  }
+  return undefined;
+}
+
 export function createNativeBridgeOptions(deps: {
   refs: SwMutableRefs;
   settingsStore: SettingsStore;
   ensureInit: () => Promise<void>;
   emitProfileUpdated: (settings?: Settings) => string | null;
+  idleDetach?: Pick<IdleDetachController, "markBusy" | "markIdle">;
 }): NativeBridgeOptions {
   return {
     onReconcile: async (_helloAck, ctx) => {
@@ -108,10 +135,26 @@ export function createNativeBridgeOptions(deps: {
     },
     onEnvelope: async (env, ctx) => {
       await deps.ensureInit();
-      const response = await deps.refs.handlers?.handleEnvelope(env, {
-        portGeneration: ctx.portGeneration,
-        signal: ctx.signal,
-      });
+      const envTabId = extractEnvelopeTabId(env);
+      if (envTabId !== undefined) {
+        deps.idleDetach?.markBusy(envTabId);
+      }
+      let response: Awaited<ReturnType<M1Handlers["handleEnvelope"]>> | undefined;
+      try {
+        response = await deps.refs.handlers?.handleEnvelope(env, {
+          portGeneration: ctx.portGeneration,
+          signal: ctx.signal,
+        });
+      } finally {
+        if (envTabId !== undefined) {
+          deps.idleDetach?.markIdle(envTabId);
+        }
+        const openedTabId = response ? extractOpenedTabId(response) : undefined;
+        if (openedTabId !== undefined && openedTabId !== envTabId) {
+          deps.idleDetach?.markBusy(openedTabId);
+          deps.idleDetach?.markIdle(openedTabId);
+        }
+      }
       if (response) {
         const sendRes = ctx.replyDetailed(response);
         if (!sendRes.ok) {

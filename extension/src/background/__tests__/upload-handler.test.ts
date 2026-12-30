@@ -421,4 +421,332 @@ describe("UploadHandler", () => {
     expect(out.delta.title).not.toContain("UP_SECRET");
     expect(out.delta.title).toContain("[REDACTED]");
   });
+
+  it("uploads via unique descendant <input type=\"file\"> inside a button/dropzone", async () => {
+    const allowGate: M4GatePort = {
+      getApprovalContinuation: () => undefined,
+      getRequester: () => ({}),
+      validateContinuationIfPresent: vi.fn(async () => ({ ok: true as const })),
+      checkOrConsume: vi.fn(async () => ({ ok: true as const })),
+    };
+    const pendingGate: M4GatePort = {
+      getApprovalContinuation: () => undefined,
+      getRequester: () => ({}),
+      validateContinuationIfPresent: vi.fn(async () => ({ ok: true as const })),
+      checkOrConsume: vi.fn(async () => ({
+        ok: false as const,
+        error: {
+          code: "APPROVAL_PENDING" as const,
+          message: "Approval required",
+          outcome: "not_started" as const,
+          retryable: false,
+          details: { approvalId: "apr-desc", operationId: "op-desc", expiresAtMs: Date.now() + 60_000 },
+        },
+      })),
+    };
+
+    const makeDescendantHarness = () => {
+      const sendCommand = vi.fn(
+        async (_target: unknown, method: string, params?: Record<string, unknown>) => {
+          if (method === "DOM.describeNode") {
+            if (params?.backendNodeId === 99) {
+              return { node: { nodeName: "INPUT", attributes: ["type", "file", "multiple", ""] } };
+            }
+            if (params?.depth === -1) {
+              return {
+                node: {
+                  nodeName: "BUTTON",
+                  backendNodeId: 42,
+                  attributes: ["type", "button"],
+                  children: [
+                    {
+                      nodeName: "INPUT",
+                      backendNodeId: 99,
+                      attributes: ["type", "file", "multiple", ""],
+                    },
+                  ],
+                },
+              };
+            }
+            return { node: { nodeName: "BUTTON", attributes: ["type", "button"] } };
+          }
+          return {};
+        },
+      );
+      const base = makeUploadHarness();
+      const handler = createUploadHandler({
+        policy: {
+          checkUrlAllowed: vi.fn(() => ({ ok: true, url: new URL("https://example.com/") })),
+          isLeaseCurrent: vi.fn(() => true),
+          getDocumentGeneration: vi.fn(() => "3"),
+        } as never,
+        targetResolver: base.targetResolver as never,
+        actionTarget: { getFocusedRef: vi.fn(async () => null) } as never,
+        attachmentCoordinator: {
+          ensureFullyPrepared: vi.fn(async () => ({ physicalAttachId: "phys-6", attachmentGeneration: "7" })),
+          getAttachmentGeneration: vi.fn(() => "7"),
+        } as never,
+        dialogCoordinator: {
+          hasActiveDialog: vi.fn(() => false),
+          getDialogInfoForRequester: vi.fn(() => null),
+        } as never,
+        scheduler: {
+          ...base.scheduler,
+          runNormalLane: vi.fn(
+            async (tabId: number, _lease: LeaseRecord, deadlineAtMs: number, signal: AbortSignal, op: (ctx: OperationContext) => Promise<unknown>) =>
+              op({
+                tabId,
+                physicalAttachId: "phys-6",
+                getAttachmentGeneration: () => "7",
+                getLiveDocumentGeneration: () => "3",
+                assertDocumentGeneration: () => {},
+                scopedCdp: { sendCommand } as never,
+                signal,
+                deadlineAtMs,
+                progress: {
+                  phase: "preparing",
+                  mutatingDispatched: false,
+                  decisiveDispatched: false,
+                  confirmed: false,
+                  witnessKind: "decisive_dispatched_or_settled",
+                  stepsCompleted: 0,
+                },
+                trackRawOperation: async (_l, f) => f(),
+                isTerminated: () => false,
+                assertActive: () => {},
+                registerCleanup: () => {},
+                unregisterCleanup: () => {},
+              }),
+          ),
+        } as never,
+        getStagingRoot: () => "C:\\staging\\run1",
+        isAllowedFileSchemeAccess: async () => true,
+      });
+      return { handler, sendCommand };
+    };
+
+    const hPending = makeDescendantHarness();
+    await expect(
+      hPending.handler.uploadFiles(makeRequest(), LEASE, Date.now() + 30_000, new AbortController().signal, pendingGate),
+    ).rejects.toMatchObject({ protocolError: { code: "APPROVAL_PENDING", outcome: "not_started" } });
+    expect(hPending.sendCommand.mock.calls.filter((c) => c[1] === "DOM.setFileInputFiles")).toHaveLength(0);
+
+    const hAllow = makeDescendantHarness();
+    const out = await hAllow.handler.uploadFiles(
+      makeRequest(),
+      LEASE,
+      Date.now() + 30_000,
+      new AbortController().signal,
+      allowGate,
+    );
+    expect(out.fileCount).toBe(1);
+    const setCalls = hAllow.sendCommand.mock.calls.filter((c) => c[1] === "DOM.setFileInputFiles");
+    expect(setCalls).toHaveLength(1);
+    expect(setCalls[0]?.[2]).toMatchObject({ backendNodeId: 99 });
+  });
+
+  it("intercepts Page.fileChooserOpened for dropzone buttons with zero side effects before approval", async () => {
+    function makeChooserHarness(opts?: {
+      chooserEvent?: { frameId?: string; mode?: string; backendNodeId?: number } | "timeout";
+      blockedFrameId?: string;
+      files?: UploadDispatchRequest["resolvedFiles"];
+      stagingIds?: string[];
+    }) {
+      const listeners = new Set<(ev: { source: { tabId: number; sessionId?: string }; method: string; params?: object }) => void>();
+      const rawCdp = {
+        onEvent: (fn: (ev: { source: { tabId: number; sessionId?: string }; method: string; params?: object }) => void) => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+      };
+      const sendCommand = vi.fn(async (_target: unknown, method: string, _params?: Record<string, unknown>) => {
+        if (method === "DOM.describeNode") {
+          return { node: { nodeName: "BUTTON", backendNodeId: 42, attributes: ["type", "button"], children: [] } };
+        }
+        if (method === "Input.dispatchMouseEvent") {
+          if (opts?.chooserEvent !== "timeout") {
+            const p = _target as { tabId: number };
+            const evParams = opts?.chooserEvent ?? { frameId: "root", mode: "selectSingle", backendNodeId: 777 };
+            if ((sendCommand.mock.calls.filter((c) => c[1] === "Input.dispatchMouseEvent").length) === 3) {
+              queueMicrotask(() => {
+                for (const fn of listeners) {
+                  fn({ source: { tabId: p.tabId }, method: "Page.fileChooserOpened", params: evParams });
+                }
+              });
+            }
+          }
+          return {};
+        }
+        if (method === "DOM.resolveNode") return { object: { objectId: "obj-fc" } };
+        return {};
+      });
+      const recipient = {
+        tabId: 6,
+        attachmentGeneration: "7",
+        documentGeneration: "3",
+        frameId: "root",
+        sessionId: null,
+        sessionIncarnation: 1,
+        origin: "https://example.com",
+        backendNodeId: 42,
+        childDocRevision: 0,
+        ancestorFrameDeps: [],
+        point: { x: 100, y: 100 },
+        tagName: "button",
+        inputType: "button",
+        sensitive: false,
+      };
+      const base = makeUploadHarness();
+      const handler = createUploadHandler({
+        policy: {
+          checkUrlAllowed: vi.fn(() => ({ ok: true, url: new URL("https://example.com/") })),
+          isLeaseCurrent: vi.fn(() => true),
+          getDocumentGeneration: vi.fn(() => "3"),
+        } as never,
+        targetResolver: {
+          ...base.targetResolver,
+          isFrameAndAncestorsAllowedById: vi.fn((_tabId: number, frameId: string) =>
+            opts?.blockedFrameId ? frameId !== opts.blockedFrameId : true,
+          ),
+        } as never,
+        actionTarget: {
+          getFocusedRef: vi.fn(async () => null),
+          resolvePointerTarget: vi.fn(async () => recipient),
+          revalidatePointerTarget: vi.fn(async () => recipient),
+        } as never,
+        attachmentCoordinator: {
+          ensureFullyPrepared: vi.fn(async () => ({ physicalAttachId: "phys-6", attachmentGeneration: "7" })),
+          getAttachmentGeneration: vi.fn(() => "7"),
+        } as never,
+        dialogCoordinator: {
+          hasActiveDialog: vi.fn(() => false),
+          getDialogInfoForRequester: vi.fn(() => null),
+        } as never,
+        scheduler: {
+          ...base.scheduler,
+          ensureFocusEmulation: vi.fn(async () => {}),
+          runNormalLane: vi.fn(
+            async (tabId: number, _lease: LeaseRecord, deadlineAtMs: number, signal: AbortSignal, op: (ctx: OperationContext) => Promise<unknown>) =>
+              op({
+                tabId,
+                physicalAttachId: "phys-6",
+                getAttachmentGeneration: () => "7",
+                getLiveDocumentGeneration: () => "3",
+                assertDocumentGeneration: () => {},
+                scopedCdp: { sendCommand, onEvent: rawCdp.onEvent } as never,
+                signal,
+                deadlineAtMs,
+                progress: {
+                  phase: "preparing",
+                  mutatingDispatched: false,
+                  decisiveDispatched: false,
+                  confirmed: false,
+                  witnessKind: "decisive_dispatched_or_settled",
+                  stepsCompleted: 0,
+                },
+                trackRawOperation: async (_l, f) => f(),
+                isTerminated: () => false,
+                assertActive: () => {},
+                registerCleanup: () => {},
+                unregisterCleanup: () => {},
+              }),
+          ),
+        } as never,
+        getStagingRoot: () => "C:\\staging\\run1",
+        isAllowedFileSchemeAccess: async () => true,
+        rawCdp: { ...rawCdp, sendCommand } as never,
+      });
+      return { handler, sendCommand };
+    }
+
+    const pendingGate: M4GatePort = {
+      getApprovalContinuation: () => undefined,
+      getRequester: () => ({}),
+      validateContinuationIfPresent: vi.fn(async () => ({ ok: true as const })),
+      checkOrConsume: vi.fn(async () => ({
+        ok: false as const,
+        error: {
+          code: "APPROVAL_PENDING" as const,
+          message: "Approval required",
+          outcome: "not_started" as const,
+          retryable: false,
+          details: { approvalId: "apr-fc", operationId: "op-fc", expiresAtMs: Date.now() + 60_000 },
+        },
+      })),
+    };
+    const allowGate: M4GatePort = {
+      getApprovalContinuation: () => undefined,
+      getRequester: () => ({}),
+      validateContinuationIfPresent: vi.fn(async () => ({ ok: true as const })),
+      checkOrConsume: vi.fn(async () => ({ ok: true as const })),
+    };
+
+    // Stage 1: zero interception or click before approval
+    const hPending = makeChooserHarness();
+    await expect(
+      hPending.handler.uploadFiles(makeRequest(), LEASE, Date.now() + 30_000, new AbortController().signal, pendingGate),
+    ).rejects.toMatchObject({ protocolError: { code: "APPROVAL_PENDING", outcome: "not_started" } });
+    expect(hPending.sendCommand.mock.calls.filter((c) => c[1] === "Page.setInterceptFileChooserDialog")).toHaveLength(0);
+    expect(hPending.sendCommand.mock.calls.filter((c) => c[1] === "Input.dispatchMouseEvent")).toHaveLength(0);
+
+    // Stage 3 happy path: intercept on -> click -> setFileInputFiles(777) -> intercept off
+    const hOk = makeChooserHarness();
+    const out = await hOk.handler.uploadFiles(
+      makeRequest({ dispatchEvents: true }),
+      LEASE,
+      Date.now() + 30_000,
+      new AbortController().signal,
+      allowGate,
+    );
+    expect(out.fileCount).toBe(1);
+    const interceptCalls = hOk.sendCommand.mock.calls.filter((c) => c[1] === "Page.setInterceptFileChooserDialog");
+    expect(interceptCalls.map((c) => c[2])).toEqual([{ enabled: true }, { enabled: false }]);
+    const setCalls = hOk.sendCommand.mock.calls.filter((c) => c[1] === "DOM.setFileInputFiles");
+    expect(setCalls[0]?.[2]).toMatchObject({ backendNodeId: 777 });
+    expect(hOk.sendCommand.mock.calls.filter((c) => c[1] === "Runtime.callFunctionOn")).toHaveLength(1);
+
+    // Security: blocked frameId rejected & intercept disabled in finally
+    const hBlocked = makeChooserHarness({
+      blockedFrameId: "blocked-child",
+      chooserEvent: { frameId: "blocked-child", mode: "selectSingle", backendNodeId: 777 },
+    });
+    await expect(
+      hBlocked.handler.uploadFiles(makeRequest(), LEASE, Date.now() + 30_000, new AbortController().signal, allowGate),
+    ).rejects.toMatchObject({ protocolError: { code: "PROTECTED_ORIGIN", outcome: "unknown" } });
+    expect(
+      hBlocked.sendCommand.mock.calls.filter((c) => c[1] === "Page.setInterceptFileChooserDialog").map((c) => c[2]),
+    ).toEqual([{ enabled: true }, { enabled: false }]);
+
+    // Security: selectSingle with 2 files rejected & intercept disabled in finally
+    const hMulti = makeChooserHarness({
+      chooserEvent: { frameId: "root", mode: "selectSingle", backendNodeId: 777 },
+    });
+    await expect(
+      hMulti.handler.uploadFiles(
+        makeRequest({
+          stagingIds: ["stg-1", "stg-2"],
+          resolvedFiles: [
+            { stagingId: "stg-1", fileName: "a.png", byteSize: 1, stagedPath: "C:\\staging\\run1\\stg-1\\a.png" },
+            { stagingId: "stg-2", fileName: "b.png", byteSize: 2, stagedPath: "C:\\staging\\run1\\stg-2\\b.png" },
+          ],
+        }),
+        LEASE,
+        Date.now() + 30_000,
+        new AbortController().signal,
+        allowGate,
+      ),
+    ).rejects.toMatchObject({ protocolError: { code: "INVALID_PARAMS", outcome: "unknown" } });
+    expect(
+      hMulti.sendCommand.mock.calls.filter((c) => c[1] === "Page.setInterceptFileChooserDialog").map((c) => c[2]),
+    ).toEqual([{ enabled: true }, { enabled: false }]);
+
+    // Timeout without chooser -> INVALID_PARAMS (unknown) & intercept disabled in finally
+    const hTimeout = makeChooserHarness({ chooserEvent: "timeout" });
+    await expect(
+      hTimeout.handler.uploadFiles(makeRequest(), LEASE, Date.now() + 550, new AbortController().signal, allowGate),
+    ).rejects.toMatchObject({ protocolError: { code: "INVALID_PARAMS", outcome: "unknown" } });
+    expect(
+      hTimeout.sendCommand.mock.calls.filter((c) => c[1] === "Page.setInterceptFileChooserDialog").map((c) => c[2]),
+    ).toEqual([{ enabled: true }, { enabled: false }]);
+  });
 });

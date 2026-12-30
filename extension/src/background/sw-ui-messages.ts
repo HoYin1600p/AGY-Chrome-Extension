@@ -57,6 +57,9 @@ export interface UiMessageDeps {
   resumeGlobal: (
     expectedTransitionSeq: number,
   ) => Promise<"resumed" | "already_resumed" | "superseded">;
+  detachTabForUi?: (
+    tabId: number,
+  ) => Promise<{ readonly ok: true; readonly detached: boolean } | { readonly ok: false; readonly error: string }>;
 }
 
 async function buildUiStateSnapshot(deps: UiMessageDeps): Promise<UiStateSnapshot> {
@@ -348,6 +351,25 @@ async function handleReleaseTabMessage(
   return { ok: true, state: await buildUiStateSnapshot(deps) };
 }
 
+async function handleDetachTabMessage(
+  deps: UiMessageDeps,
+  tabId: number,
+): Promise<UiResponse> {
+  if (!deps.detachTabForUi) {
+    return {
+      ok: false,
+      error: "Debugger detach is unavailable.",
+      state: await buildUiStateSnapshot(deps),
+    };
+  }
+  const result = await deps.detachTabForUi(tabId);
+  broadcastUiStateChanged();
+  if (!result.ok) {
+    return { ok: false, error: result.error, state: await buildUiStateSnapshot(deps) };
+  }
+  return { ok: true, state: await buildUiStateSnapshot(deps) };
+}
+
 async function handlePrivilegedUiMessage(
   deps: UiMessageDeps,
   msg: ExtendedUiMessage,
@@ -396,6 +418,8 @@ async function handlePrivilegedUiMessage(
       return { ok: true, state: await buildUiStateSnapshot(deps) };
     case "ui.release_tab":
       return handleReleaseTabMessage(deps, msg.tabId);
+    case "ui.detach_tab":
+      return handleDetachTabMessage(deps, msg.tabId);
   }
 }
 

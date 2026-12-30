@@ -7,6 +7,7 @@ import type { CdpSessionTracker } from "./cdp-session-tracker.js";
 import type { ConsoleBuffer } from "./console-buffer.js";
 import type { DebuggerTransport } from "./debugger-transport.js";
 import type { DownloadTracker } from "./download-tracker.js";
+import type { IdleDetachController } from "./idle-detach-controller.js";
 import type { M1Handlers } from "./m1-handlers.js";
 import type { MinPolicy } from "./min-policy.js";
 import type { NativeBridge } from "./native-bridge.js";
@@ -129,6 +130,7 @@ export interface TabEventWiringDeps {
   bridge: NativeBridge;
   handlers: M1Handlers;
   ensureInit: () => Promise<void>;
+  idleDetach?: Pick<IdleDetachController, "clear">;
 }
 
 function extractTopFrameNavigated(
@@ -221,6 +223,7 @@ export function createTabEventListeners(deps: TabEventWiringDeps): {
   deps.debuggerTransport.onDetach((event) => {
     if (event.tabId === undefined) return;
     const tabId = event.tabId;
+    deps.idleDetach?.clear(tabId);
     deps.topFrameTracker.clearTab(tabId);
     deps.targetResolver.onTabDetached(tabId, event.attachmentGeneration);
     deps.cdpSessionTracker.onTabDetached(tabId);
@@ -280,6 +283,7 @@ export function createTabEventListeners(deps: TabEventWiringDeps): {
   });
 
   function onTabRemoved(tabId: number): void {
+    deps.idleDetach?.clear(tabId);
     deps.topFrameTracker.clearTab(tabId);
     deps.targetResolver.onTabDetached(tabId);
     deps.debuggerTransport.clearUserDetached?.(tabId);

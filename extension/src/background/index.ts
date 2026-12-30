@@ -15,6 +15,7 @@ import {
   createHumanHandoffManager,
   createOverlaySyncController,
 } from "./human-handoff.js";
+import { createIdleDetachController } from "./idle-detach-controller.js";
 import { createLifecycleTracker } from "./lifecycle-tracker.js";
 import { M1Handlers } from "./m1-handlers.js";
 import { DEFAULT_HANDOFF_DRAIN_CEILING_MS } from "./m4-constants.js";
@@ -45,7 +46,7 @@ import {
   createTabEventListeners,
   createTopFrameTracker,
 } from "./sw-tab-events.js";
-import { type SwMutableRefs } from "./sw-types.js";
+import { type SwMutableRefs, broadcastUiStateChanged } from "./sw-types.js";
 import { createOnMessageListener } from "./sw-ui-messages.js";
 
 // ---------------------------------------------------------------------------
@@ -320,6 +321,30 @@ const uploadHandler = createUploadHandler({
   getAuthorityRevision: (tabId) => humanHandoff.getTabAuthorityRevision(tabId),
   isPaused: isEffectivelyPaused,
   redactor,
+  rawCdp: debuggerTransport,
+  overlaySuppressor,
+});
+
+const idleDetach = createIdleDetachController({
+  isAttached: (tabId) => debuggerTransport.isAttached(tabId),
+  getAttachmentGeneration: (tabId) => debuggerTransport.getAttachmentGeneration(tabId),
+  isBusy: (tabId) =>
+    tabScheduler.getExecutionState(tabId) !== "idle" ||
+    attachmentCoordinator.countOtherUsers(tabId, new Set()) > 0 ||
+    dialogCoordinator.hasActiveDialog(tabId) ||
+    humanHandoff.isAdmissionBlocked(tabId) ||
+    approvalStore.listPendingForUi().some((a) => a.tabId === tabId),
+  hasActiveTelemetryCapture: (tabId) =>
+    cdpSessionTracker.isDomainEnabled(tabId, "log", null) ||
+    cdpSessionTracker.isDomainEnabled(tabId, "network", null),
+  detachTab: (tabId, reason, expectedLogicalGeneration) =>
+    attachmentCoordinator.detachTab(tabId, reason, {
+      expectedLogicalGeneration,
+      origin: "programmatic",
+    }),
+  onDetached: () => {
+    broadcastUiStateChanged();
+  },
 });
 
 const evalHandler = createEvalHandler({
@@ -392,6 +417,7 @@ const bridge = new NativeBridge(
     settingsStore,
     ensureInit: authority.ensureInit,
     emitProfileUpdated,
+    idleDetach,
   }),
 );
 refs.bridge = bridge;
@@ -458,6 +484,7 @@ const {
   bridge,
   handlers,
   ensureInit: authority.ensureInit,
+  idleDetach,
 });
 
 const { onInstalled, onStartup, onAlarm, onCommand } = createLifecycleListeners({
@@ -497,6 +524,7 @@ const onMessage = createOnMessageListener({
   pauseGlobal: authority.pauseGlobal,
   triggerEmergencyStop: authority.triggerEmergencyStop,
   resumeGlobal: authority.resumeGlobal,
+  detachTabForUi: (tabId) => idleDetach.detachNow(tabId),
 });
 
 chrome.runtime.onInstalled.addListener(onInstalled);

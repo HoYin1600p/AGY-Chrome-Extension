@@ -154,6 +154,7 @@ function PopupApp() {
         tabs={state?.controlledTabs ?? []}
         busyAction={busyAction}
         onRelease={(tabId) => void runAction(`release-${tabId}`, { type: "ui.release_tab", tabId })}
+        onHideBanner={(tabId) => void runAction(`detach-${tabId}`, { type: "ui.detach_tab", tabId })}
       />
     </main>
   );

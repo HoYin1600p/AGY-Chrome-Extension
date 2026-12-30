@@ -9,6 +9,17 @@ function authorityTone(authority: string): BadgeTone {
   return authority === "paused" ? "amber" : "red";
 }
 
+const HIDE_BANNER_TOOLTIP =
+  "Detach debugger to hide Chrome's top banner while keeping tab leased — Antigravity will re-attach automatically on the next command";
+
+function canHideBanner(tab: ControlledTab, hasDialog: boolean): boolean {
+  return (
+    tab.runtimeState.attachment === "attached" &&
+    tab.runtimeState.execution === "idle" &&
+    !hasDialog
+  );
+}
+
 export function ControlledTabsSection({
   tabs,
   busyAction,
@@ -65,21 +76,42 @@ export function ControlledTabsSection({
                       {tab.url}
                     </div>
                   </div>
-                  <ActionButton
-                    tone="neutral"
-                    disabled={busyAction !== null}
-                    padding="5px 9px"
-                    fontSize="11px"
-                    onClick={() =>
-                      void runAction(
-                        `release-${tab.tabId}`,
-                        { type: "ui.release_tab", tabId: tab.tabId },
-                        `Released tab ${tab.tabId}.`,
-                      )
-                    }
-                  >
-                    Release
-                  </ActionButton>
+                  <div style={{ display: "flex", gap: "4px", flexShrink: 0 }}>
+                    {canHideBanner(tab, hasDialog) && (
+                      <ActionButton
+                        tone="neutral"
+                        disabled={busyAction !== null}
+                        padding="5px 9px"
+                        fontSize="11px"
+                        onClick={() =>
+                          void runAction(
+                            `detach-${tab.tabId}`,
+                            { type: "ui.detach_tab", tabId: tab.tabId },
+                            `Detached debugger on tab ${tab.tabId} to hide Chrome's banner.`,
+                          )
+                        }
+                      >
+                        <span title={HIDE_BANNER_TOOLTIP}>
+                          {busyAction === `detach-${tab.tabId}` ? "…" : "Hide Banner"}
+                        </span>
+                      </ActionButton>
+                    )}
+                    <ActionButton
+                      tone="neutral"
+                      disabled={busyAction !== null}
+                      padding="5px 9px"
+                      fontSize="11px"
+                      onClick={() =>
+                        void runAction(
+                          `release-${tab.tabId}`,
+                          { type: "ui.release_tab", tabId: tab.tabId },
+                          `Released tab ${tab.tabId}.`,
+                        )
+                      }
+                    >
+                      Release
+                    </ActionButton>
+                  </div>
                 </div>
 
                 <div style={{ display: "flex", gap: "4px", flexWrap: "wrap", marginTop: "6px" }}>
@@ -110,10 +142,12 @@ export function ControlledTabsSummarySection({
   tabs,
   busyAction,
   onRelease,
+  onHideBanner,
 }: {
   tabs: readonly ControlledTab[];
   busyAction: string | null;
   onRelease: (tabId: number) => void;
+  onHideBanner?: (tabId: number) => void;
 }) {
   return (
     <section>
@@ -160,15 +194,34 @@ export function ControlledTabsSummarySection({
                   {tab.url}
                 </div>
               </div>
-              <ActionButton
-                tone="neutral"
-                disabled={busyAction !== null}
-                padding="4px 8px"
-                fontSize="11px"
-                onClick={() => onRelease(tab.tabId)}
-              >
-                {busyAction === `release-${tab.tabId}` ? "…" : "Release"}
-              </ActionButton>
+              <div style={{ display: "flex", gap: "4px", flexShrink: 0 }}>
+                {onHideBanner &&
+                  canHideBanner(
+                    tab,
+                    Boolean(tab.hasActiveDialog || tab.runtimeState.activeDialogGeneration),
+                  ) && (
+                    <ActionButton
+                      tone="neutral"
+                      disabled={busyAction !== null}
+                      padding="4px 8px"
+                      fontSize="11px"
+                      onClick={() => onHideBanner(tab.tabId)}
+                    >
+                      <span title={HIDE_BANNER_TOOLTIP}>
+                        {busyAction === `detach-${tab.tabId}` ? "…" : "Hide Banner"}
+                      </span>
+                    </ActionButton>
+                  )}
+                <ActionButton
+                  tone="neutral"
+                  disabled={busyAction !== null}
+                  padding="4px 8px"
+                  fontSize="11px"
+                  onClick={() => onRelease(tab.tabId)}
+                >
+                  {busyAction === `release-${tab.tabId}` ? "…" : "Release"}
+                </ActionButton>
+              </div>
             </li>
           ))}
         </ul>
