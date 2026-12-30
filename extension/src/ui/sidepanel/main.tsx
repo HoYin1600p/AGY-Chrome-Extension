@@ -11,6 +11,7 @@ import {
 } from "../shared/primitives.js";
 import { formatError, sendUiMessage, useUiStateSubscription } from "../shared/runtime.js";
 import { ControlledTabsSection } from "../shared/tabs.js";
+import { type ThemePreference, ThemeToggle, useUiTheme } from "../shared/theme.js";
 import {
   type SettingsDraft,
   SettingsForm,
@@ -36,9 +37,9 @@ function TabNavButton({
       style={{
         padding: "5px 10px",
         borderRadius: "6px",
-        border: active ? "1px solid #2563eb" : "1px solid #e2e8f0",
-        background: active ? "#eff6ff" : "#ffffff",
-        color: active ? "#1d4ed8" : "#334155",
+        border: active ? "1px solid var(--agy-tab-active-border)" : "1px solid var(--agy-border)",
+        background: active ? "var(--agy-tab-active-bg)" : "var(--agy-surface)",
+        color: active ? "var(--agy-tab-active-fg)" : "var(--agy-text-secondary)",
         fontSize: "12px",
         fontWeight: 600,
         cursor: "pointer",
@@ -60,6 +61,8 @@ function SidePanelHeader({
   onStop,
   onRefresh,
   onTabChange,
+  themePreference,
+  onThemeCycle,
 }: {
   state: UiStateSnapshot | null;
   isPaused: boolean;
@@ -71,12 +74,14 @@ function SidePanelHeader({
   onStop: () => void;
   onRefresh: () => void;
   onTabChange: (tab: ActiveTab) => void;
+  themePreference: ThemePreference;
+  onThemeCycle: () => void;
 }) {
   const connText = state ? (state.connected ? "Connected" : "Disconnected") : "Connecting";
   const showPaused = !state?.emergencyStopLatched && Boolean(state?.paused);
   return (
-    <header style={{ position: "sticky", top: 0, zIndex: 10, background: "#ffffff", borderBottom: "1px solid #e2e8f0", padding: "10px 12px" }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", marginBottom: "8px" }}>
+    <header style={{ position: "sticky", top: 0, zIndex: 10, background: "var(--agy-surface)", borderBottom: "1px solid var(--agy-border)", padding: "10px 12px" }}>
+      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "8px", marginBottom: "8px" }}>
         <div style={{ minWidth: 0 }}>
           <h1 style={{ fontSize: "15px", fontWeight: 700, margin: 0 }}>AGY Chrome Control</h1>
           <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "4px" }}>
@@ -87,6 +92,7 @@ function SidePanelHeader({
             {showPaused && <Badge text="Paused" tone="amber" />}
           </div>
         </div>
+        <ThemeToggle preference={themePreference} onCycle={onThemeCycle} />
       </div>
 
       <PauseStopControls
@@ -103,9 +109,9 @@ function SidePanelHeader({
             style={{
               padding: "6px 10px",
               borderRadius: "6px",
-              border: "1px solid #cbd5e1",
-              background: "#f8fafc",
-              color: "#0f172a",
+              border: "1px solid var(--agy-border-strong)",
+              background: "var(--agy-surface-alt)",
+              color: "var(--agy-text)",
               fontSize: "12px",
               cursor: "pointer",
               marginLeft: "auto",
@@ -133,6 +139,7 @@ function SidePanelHeader({
 }
 
 function SidePanelApp() {
+  const { preference, cyclePreference } = useUiTheme();
   const [state, setState] = useState<UiStateSnapshot | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>("console");
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -208,7 +215,7 @@ function SidePanelApp() {
   const attentionCount = (state?.pendingApprovals.length ?? 0) + (state?.openHandoffs.length ?? 0);
 
   return (
-    <div style={{ fontFamily: UI_FONT_FAMILY, color: "#0f172a", background: "#f8fafc", minHeight: "100vh", boxSizing: "border-box" }}>
+    <div style={{ fontFamily: UI_FONT_FAMILY, color: "var(--agy-text)", background: "var(--agy-bg)", minHeight: "100vh", boxSizing: "border-box" }}>
       <SidePanelHeader
         state={state}
         isPaused={isPaused}
@@ -216,6 +223,8 @@ function SidePanelApp() {
         activeTab={activeTab}
         attentionCount={attentionCount}
         draftDirty={draftDirty}
+        themePreference={preference}
+        onThemeCycle={cyclePreference}
         onPauseToggle={() =>
           void runAction(
             "pause-resume",

@@ -27,8 +27,8 @@ function EvalExpressionPreview({
           margin: 0,
           padding: "8px",
           borderRadius: "4px",
-          background: "#0f172a",
-          color: "#f8fafc",
+          background: "var(--agy-code-bg)",
+          color: "var(--agy-code-fg)",
           fontSize: "11px",
           overflow: "auto",
           whiteSpace: "pre-wrap",
@@ -47,7 +47,7 @@ function ApprovalDetails({ item }: { item: PendingApproval }) {
   const fileNames = item.fileNames ?? [];
   return (
     <>
-      <div style={{ color: "#334155", marginBottom: "6px" }}>
+      <div style={{ color: "var(--agy-text-secondary)", marginBottom: "6px" }}>
         <div>
           <strong>Origin:</strong>{" "}
           <span style={{ wordBreak: "break-all" }}>{item.origin || "(none)"}</span>
@@ -72,7 +72,7 @@ function ApprovalDetails({ item }: { item: PendingApproval }) {
           style={{
             margin: "0 0 6px",
             padding: "6px 8px",
-            background: "#f1f5f9",
+            background: "var(--agy-surface-alt)",
             borderRadius: "4px",
             fontSize: "11px",
           }}
@@ -95,7 +95,7 @@ function ApprovalDetails({ item }: { item: PendingApproval }) {
           style={{
             marginBottom: "6px",
             padding: "6px 8px",
-            background: "#f1f5f9",
+            background: "var(--agy-surface-alt)",
             borderRadius: "4px",
             fontSize: "11px",
           }}
@@ -161,8 +161,8 @@ export function ApprovalQueueSection({
             <article
               key={item.approvalId}
               style={{
-                background: "#ffffff",
-                border: "1px solid #cbd5e1",
+                background: "var(--agy-surface)",
+                border: "1px solid var(--agy-border-strong)",
                 borderRadius: "8px",
                 padding: "10px",
                 fontSize: "12px",
@@ -202,7 +202,9 @@ export function ApprovalQueueSection({
                     padding: "5px 8px",
                     fontSize: "12px",
                     borderRadius: "4px",
-                    border: "1px solid #cbd5e1",
+                    border: "1px solid var(--agy-border-strong)",
+                    background: "var(--agy-input-bg)",
+                    color: "var(--agy-text)",
                   }}
                 />
               </div>
@@ -254,7 +256,7 @@ export function ApprovalSummarySection({ approvals }: { approvals: readonly Pend
     <section style={{ marginBottom: "10px" }}>
       <CountHeading title="Pending Approvals" count={approvals.length} activeTone="red" />
       {approvals.length === 0 ? (
-        <div style={{ fontSize: "11px", color: "#64748b" }}>No pending approvals.</div>
+        <div style={{ fontSize: "11px", color: "var(--agy-text-muted)" }}>No pending approvals.</div>
       ) : (
         <ul style={{ listStyle: "none", padding: 0, margin: 0 }}>
           {approvals.slice(0, 3).map((item) => (
@@ -265,14 +267,14 @@ export function ApprovalSummarySection({ approvals }: { approvals: readonly Pend
                 padding: "5px 6px",
                 marginBottom: "4px",
                 borderRadius: "4px",
-                background: "#f8fafc",
-                border: "1px solid #e2e8f0",
+                background: "var(--agy-surface-alt)",
+                border: "1px solid var(--agy-border)",
               }}
             >
               <div style={{ fontWeight: 600 }}>
                 {item.commandName} · Tab {item.tabId}
               </div>
-              <div style={{ color: "#475569" }}>{truncateText(item.origin || item.summary, 64)}</div>
+              <div style={{ color: "var(--agy-text-subtle)" }}>{truncateText(item.origin || item.summary, 64)}</div>
             </li>
           ))}
         </ul>

@@ -145,4 +145,32 @@ describe("IdleDetachController", () => {
     const noopRes = await ctrl.detachNow(5);
     expect(noopRes).toEqual({ ok: true, detached: false });
   });
+
+  it("re-arms the idle timer when busy at first firing and detaches once idle", async () => {
+    let busy = true;
+    let attached = true;
+    const detachTab = vi.fn(async () => {
+      attached = false;
+      return true;
+    });
+    const ctrl = createIdleDetachController({
+      idleMs: 500,
+      isAttached: () => attached,
+      getAttachmentGeneration: () => (attached ? "4" : undefined),
+      isBusy: () => busy,
+      hasActiveTelemetryCapture: () => false,
+      detachTab,
+    });
+
+    ctrl.markBusy(11);
+    ctrl.markIdle(11);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(detachTab).not.toHaveBeenCalled();
+
+    busy = false;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(detachTab).toHaveBeenCalledTimes(1);
+    expect(detachTab).toHaveBeenCalledWith(11, "idle_auto_detach", "4");
+  });
 });

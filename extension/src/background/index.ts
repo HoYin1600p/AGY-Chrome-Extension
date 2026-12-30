@@ -5,6 +5,7 @@ import { createActionExecutor } from "./action-executor.js";
 import { createActionTarget } from "./action-target.js";
 import { createApprovalStore } from "./approval-store.js";
 import { createAttachmentCoordinator } from "./attachment-coordinator.js";
+import { createAutonomyContextMenu } from "./autonomy-context-menu.js";
 import { CdpSessionTracker } from "./cdp-session-tracker.js";
 import { ConsoleBuffer } from "./console-buffer.js";
 import { DebuggerTransport } from "./debugger-transport.js";
@@ -333,7 +334,7 @@ const idleDetach = createIdleDetachController({
     attachmentCoordinator.countOtherUsers(tabId, new Set()) > 0 ||
     dialogCoordinator.hasActiveDialog(tabId) ||
     humanHandoff.isAdmissionBlocked(tabId) ||
-    approvalStore.listPendingForUi().some((a) => a.tabId === tabId),
+    approvalStore.hasActiveGrantForTab(tabId),
   hasActiveTelemetryCapture: (tabId) =>
     cdpSessionTracker.isDomainEnabled(tabId, "log", null) ||
     cdpSessionTracker.isDomainEnabled(tabId, "network", null),
@@ -385,6 +386,14 @@ const waitHandlers = createWaitHandlers({
   redactor,
 });
 
+const autonomyMenu = createAutonomyContextMenu({
+  getMode: () => settingsStore.get().autonomyMode,
+  setMode: async (mode) => {
+    await authority.ensureInit();
+    await settingsStore.update({ autonomyMode: mode });
+  },
+});
+
 bindLifecycleAndSettingsListeners({
   policy,
   settingsStore,
@@ -398,6 +407,9 @@ bindLifecycleAndSettingsListeners({
   humanHandoff,
   topFrameTracker,
   emitProfileUpdated,
+  onSettingsChanged: (nextSettings) => {
+    autonomyMenu.sync(nextSettings.autonomyMode);
+  },
 });
 
 // ---------------------------------------------------------------------------
@@ -405,7 +417,12 @@ bindLifecycleAndSettingsListeners({
 // ---------------------------------------------------------------------------
 
 debuggerTransport.beginHydrationBuffer?.();
-void authority.ensureInit().catch(() => undefined);
+void authority
+  .ensureInit()
+  .then(() => {
+    autonomyMenu.sync(settingsStore.get().autonomyMode);
+  })
+  .catch(() => undefined);
 
 // ---------------------------------------------------------------------------
 // Native Bridge & M1/M4 Handlers
@@ -495,6 +512,7 @@ const { onInstalled, onStartup, onAlarm, onCommand } = createLifecycleListeners(
   hasPendingStartupReconcile: authority.hasPendingStartupReconcile,
   reconcileStartupHandoffGrants: authority.reconcileStartupHandoffGrants,
   triggerEmergencyStop: authority.triggerEmergencyStop,
+  onMenuSetup: () => autonomyMenu.setup(),
 });
 
 const onMessage = createOnMessageListener({
@@ -536,6 +554,9 @@ chrome.commands.onCommand.addListener(onCommand);
 chrome.runtime.onMessage.addListener(onMessage);
 chrome.downloads?.onCreated?.addListener(onDownloadCreated);
 chrome.downloads?.onChanged?.addListener(onDownloadChanged);
+chrome.contextMenus?.onClicked?.addListener((info) => {
+  void autonomyMenu.handleClick(info).catch(() => undefined);
+});
 
 // Kick off single-flight Native Messaging connection on service worker activation.
 void bridge.connect();

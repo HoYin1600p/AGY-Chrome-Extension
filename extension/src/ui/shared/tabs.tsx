@@ -46,8 +46,8 @@ export function ControlledTabsSection({
               <article
                 key={tab.tabId}
                 style={{
-                  background: "#ffffff",
-                  border: "1px solid #e2e8f0",
+                  background: "var(--agy-surface)",
+                  border: "1px solid var(--agy-border)",
                   borderRadius: "8px",
                   padding: "10px",
                   fontSize: "12px",
@@ -68,7 +68,7 @@ export function ControlledTabsSection({
                     <div
                       style={{
                         fontSize: "11px",
-                        color: "#475569",
+                        color: "var(--agy-text-subtle)",
                         wordBreak: "break-all",
                         marginTop: "2px",
                       }}
@@ -153,7 +153,7 @@ export function ControlledTabsSummarySection({
     <section>
       <CountHeading title="Controlled Tabs" count={tabs.length} />
       {tabs.length === 0 ? (
-        <div style={{ fontSize: "11px", color: "#64748b" }}>No tabs currently controlled.</div>
+        <div style={{ fontSize: "11px", color: "var(--agy-text-muted)" }}>No tabs currently controlled.</div>
       ) : (
         <ul style={{ listStyle: "none", padding: 0, margin: 0 }}>
           {tabs.map((tab) => (
@@ -168,8 +168,8 @@ export function ControlledTabsSummarySection({
                 padding: "5px 6px",
                 marginBottom: "4px",
                 borderRadius: "4px",
-                background: "#f8fafc",
-                border: "1px solid #e2e8f0",
+                background: "var(--agy-surface-alt)",
+                border: "1px solid var(--agy-border)",
               }}
             >
               <div style={{ minWidth: 0, flex: 1 }}>
@@ -185,7 +185,7 @@ export function ControlledTabsSummarySection({
                 </div>
                 <div
                   style={{
-                    color: "#64748b",
+                    color: "var(--agy-text-muted)",
                     overflow: "hidden",
                     textOverflow: "ellipsis",
                     whiteSpace: "nowrap",

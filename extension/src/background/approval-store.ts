@@ -223,6 +223,20 @@ export class ApprovalStore implements ApprovalStorePort {
     return out;
   }
 
+  public hasActiveGrantForTab(tabId: number): boolean {
+    const nowMs = this.state.now();
+    for (const rec of this.state.grants.values()) {
+      if (
+        rec.binding.tabId === tabId &&
+        (rec.status === "pending" || rec.status === "approved") &&
+        rec.expiresAtMs > nowMs
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   public publishGrant(
     approvalId: ApprovalId,
     shouldPublish?: () => boolean,

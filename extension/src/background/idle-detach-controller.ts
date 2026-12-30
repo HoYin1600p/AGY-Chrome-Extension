@@ -1,6 +1,6 @@
 import type { AttachmentGeneration } from "../shared/generated/protocol.js";
 
-export const DEFAULT_IDLE_DETACH_MS = 60_000;
+export const DEFAULT_IDLE_DETACH_MS = 300_000;
 
 export interface IdleDetachControllerDeps {
   readonly idleMs?: number;
@@ -74,10 +74,11 @@ export function createIdleDetachController(
     }
     const timer = setTimeout(() => {
       timersByTab.delete(tabId);
-      if (hasActiveRefs(tabId)) {
+      if (hasActiveRefs(tabId) || !deps.isAttached(tabId)) {
         return;
       }
-      if (!deps.isAttached(tabId) || deps.isBusy(tabId) || deps.hasActiveTelemetryCapture(tabId)) {
+      if (deps.isBusy(tabId) || deps.hasActiveTelemetryCapture(tabId)) {
+        scheduleIdleTimer(tabId);
         return;
       }
       void performProgrammaticDetach(tabId, "idle_auto_detach").catch(() => undefined);

@@ -354,7 +354,7 @@ export function createM1HandlerCallbacks(deps: {
         browserSessionId: id?.browserSessionId ?? "bs_pending",
         instanceId: id?.instanceId ?? "inst_pending",
         profileLabel: deps.settingsStore.get().profileLabel ?? null,
-        extensionVersion: chrome.runtime.getManifest?.().version ?? "0.1.0",
+        extensionVersion: chrome.runtime.getManifest?.().version ?? "0.1.1",
       };
     },
     getHostGeneration: () => deps.bridge.getHostGeneration(),
@@ -372,6 +372,7 @@ export function createLifecycleListeners(deps: {
   hasPendingStartupReconcile: () => boolean;
   reconcileStartupHandoffGrants: () => Promise<void>;
   triggerEmergencyStop: (reason?: string) => void;
+  onMenuSetup?: () => void;
 }): {
   onInstalled: (details: chrome.runtime.InstalledDetails) => void;
   onStartup: () => void;
@@ -379,10 +380,12 @@ export function createLifecycleListeners(deps: {
   onCommand: (command: string) => void;
 } {
   function onInstalled(_details: chrome.runtime.InstalledDetails): void {
+    deps.onMenuSetup?.();
     void deps.bridge.connect();
   }
 
   function onStartup(): void {
+    deps.onMenuSetup?.();
     void deps.bridge.connect();
   }
 

@@ -170,6 +170,7 @@ export function bindLifecycleAndSettingsListeners(deps: {
   humanHandoff: HumanHandoffManager;
   topFrameTracker: TopFrameTracker;
   emitProfileUpdated: (settings?: ReturnType<SettingsStore["get"]>) => string | null;
+  onSettingsChanged?: (settings: ReturnType<SettingsStore["get"]>) => void;
 }): void {
   deps.attachmentCoordinator.subscribePhysicalLifecycle?.({
     onDetach: (tabId) => {
@@ -205,6 +206,7 @@ export function bindLifecycleAndSettingsListeners(deps: {
     deps.networkBuffer.setBodiesEnabled(nextSettings.captureResponseBodies);
     deps.cdpSessionTracker.onBodyCaptureToggled();
     deps.emitProfileUpdated(nextSettings);
+    deps.onSettingsChanged?.(nextSettings);
     for (const lease of deps.policy.listLeases()) {
       void deps.humanHandoff.syncOverlayForTab(lease.tabId).catch(() => undefined);
     }
