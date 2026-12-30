@@ -1,0 +1,20 @@
+---
+metrics:
+  enabled: true
+  exclude_paths:
+    - "**/__tests__/**"
+    - "**/tests/**"
+    - "spikes/**"
+    - "extension/src/shared/generated/**"
+    - "protocol/fixtures/**"
+    - "protocol/schema/**"
+    - "scripts/e2e/**"
+duplication:
+  exclude_paths:
+    - "**/__tests__/**"
+    - "**/tests/**"
+    - "spikes/**"
+    - "extension/src/shared/generated/**"
+    - "protocol/fixtures/**"
+    - "protocol/schema/**"
+    - "scripts/e2e/**"
