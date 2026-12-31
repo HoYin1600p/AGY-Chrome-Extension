@@ -38,6 +38,7 @@ const REQUIRED_PERMISSIONS = [
   "sidePanel",
   "downloads",
   "notifications",
+  "contextMenus",
 ];
 
 const FORBIDDEN_PATTERNS = [

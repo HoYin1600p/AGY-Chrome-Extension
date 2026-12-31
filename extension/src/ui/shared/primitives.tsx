@@ -6,11 +6,11 @@ export const UI_FONT_FAMILY =
 export type BadgeTone = "neutral" | "green" | "amber" | "red" | "blue";
 
 const BADGE_COLORS: Record<BadgeTone, { bg: string; fg: string }> = {
-  neutral: { bg: "#e2e8f0", fg: "#334155" },
-  green: { bg: "#dcfce7", fg: "#166534" },
-  amber: { bg: "#fef3c7", fg: "#92400e" },
-  red: { bg: "#fee2e2", fg: "#991b1b" },
-  blue: { bg: "#dbeafe", fg: "#1e40af" },
+  neutral: { bg: "var(--agy-badge-neutral-bg)", fg: "var(--agy-badge-neutral-fg)" },
+  green: { bg: "var(--agy-badge-green-bg)", fg: "var(--agy-badge-green-fg)" },
+  amber: { bg: "var(--agy-badge-amber-bg)", fg: "var(--agy-badge-amber-fg)" },
+  red: { bg: "var(--agy-badge-red-bg)", fg: "var(--agy-badge-red-fg)" },
+  blue: { bg: "var(--agy-badge-blue-bg)", fg: "var(--agy-badge-blue-fg)" },
 };
 
 export function Badge({ text, tone = "neutral" }: { text: string; tone?: BadgeTone }) {
@@ -39,9 +39,17 @@ const BUTTON_STYLES: Record<ButtonTone, { border: string; bg: string; fg: string
   primary: { border: "#2563eb", bg: "#2563eb", fg: "#ffffff" },
   success: { border: "#16a34a", bg: "#16a34a", fg: "#ffffff" },
   danger: { border: "#dc2626", bg: "#dc2626", fg: "#ffffff" },
-  dangerOutline: { border: "#dc2626", bg: "#ffffff", fg: "#dc2626" },
-  neutral: { border: "#cbd5e1", bg: "#ffffff", fg: "#0f172a" },
-  teal: { border: "#cbd5e1", bg: "#0f766e", fg: "#ffffff" },
+  dangerOutline: {
+    border: "#dc2626",
+    bg: "var(--agy-danger-outline-bg)",
+    fg: "var(--agy-danger-outline-fg)",
+  },
+  neutral: {
+    border: "var(--agy-border-strong)",
+    bg: "var(--agy-surface)",
+    fg: "var(--agy-text)",
+  },
+  teal: { border: "var(--agy-border-strong)", bg: "#0f766e", fg: "#ffffff" },
 };
 
 export function ActionButton({
@@ -106,9 +114,21 @@ export function AlertBanner({
   onDismiss?: () => void;
 }) {
   const palette = {
-    red: { bg: "#fee2e2", fg: "#991b1b", border: "#fca5a5" },
-    green: { bg: "#dcfce7", fg: "#166534", border: "#86efac" },
-    amber: { bg: "#fef3c7", fg: "#92400e", border: "#fcd34d" },
+    red: {
+      bg: "var(--agy-alert-red-bg)",
+      fg: "var(--agy-alert-red-fg)",
+      border: "var(--agy-alert-red-border)",
+    },
+    green: {
+      bg: "var(--agy-alert-green-bg)",
+      fg: "var(--agy-alert-green-fg)",
+      border: "var(--agy-alert-green-border)",
+    },
+    amber: {
+      bg: "var(--agy-alert-amber-bg)",
+      fg: "var(--agy-alert-amber-fg)",
+      border: "var(--agy-alert-amber-border)",
+    },
   }[tone];
 
   return (
@@ -139,7 +159,7 @@ export function AlertBanner({
             padding: "2px 6px",
             borderRadius: "4px",
             border: `1px solid ${palette.border}`,
-            background: "#ffffff",
+            background: "var(--agy-surface)",
             color: palette.fg,
             fontSize: "11px",
             fontWeight: 600,
@@ -159,11 +179,11 @@ export function EmptyCard({ text }: { text: string }) {
     <div
       style={{
         fontSize: "12px",
-        color: "#64748b",
+        color: "var(--agy-text-muted)",
         padding: "10px",
-        background: "#ffffff",
+        background: "var(--agy-surface)",
         borderRadius: "8px",
-        border: "1px solid #e2e8f0",
+        border: "1px solid var(--agy-border)",
       }}
     >
       {text}

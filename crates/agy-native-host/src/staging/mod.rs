@@ -2,6 +2,7 @@
 //! and exclusive per-`fwd_id` reservation state machine.
 
 mod paths;
+mod protected_paths;
 mod store;
 mod worker;
 

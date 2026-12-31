@@ -53,7 +53,9 @@ export function draftToSettingsPayload(draft: SettingsDraft) {
 const INPUT_STYLE = {
   padding: "6px 8px",
   borderRadius: "6px",
-  border: "1px solid #cbd5e1",
+  border: "1px solid var(--agy-border-strong)",
+  background: "var(--agy-input-bg)",
+  color: "var(--agy-text)",
   fontSize: "12px",
 };
 
@@ -111,15 +113,15 @@ export function SettingsForm({
         display: "flex",
         flexDirection: "column",
         gap: "12px",
-        background: "#ffffff",
-        border: "1px solid #e2e8f0",
+        background: "var(--agy-surface)",
+        border: "1px solid var(--agy-border)",
         borderRadius: "8px",
         padding: "12px",
         fontSize: "12px",
       }}
     >
       {!draft ? (
-        <div style={{ color: "#64748b" }}>Loading settings…</div>
+        <div style={{ color: "var(--agy-text-muted)" }}>Loading settings…</div>
       ) : (
         <>
           <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
@@ -143,7 +145,7 @@ export function SettingsForm({
                   (ev.currentTarget as HTMLSelectElement).value as AutonomyMode,
                 )
               }
-              style={{ ...INPUT_STYLE, background: "#ffffff" }}
+              style={INPUT_STYLE}
             >
               <option value="autonomous">autonomous</option>
               <option value="confirm_sensitive">confirm_sensitive</option>
@@ -155,10 +157,10 @@ export function SettingsForm({
             style={{
               padding: "8px",
               borderRadius: "6px",
-              background: "#eff6ff",
-              border: "1px solid #bfdbfe",
+              background: "var(--agy-info-bg)",
+              border: "1px solid var(--agy-info-border)",
               fontSize: "11px",
-              color: "#1e40af",
+              color: "var(--agy-info-fg)",
             }}
           >
             <strong>Domain rule precedence:</strong> <code>block</code> always overrides{" "}
@@ -191,10 +193,10 @@ export function SettingsForm({
                 marginTop: "4px",
                 padding: "6px 8px",
                 borderRadius: "6px",
-                background: fileSchemeAccess === false ? "#fef3c7" : "#f8fafc",
-                border: `1px solid ${fileSchemeAccess === false ? "#fcd34d" : "#e2e8f0"}`,
+                background: fileSchemeAccess === false ? "var(--agy-alert-amber-bg)" : "var(--agy-surface-alt)",
+                border: `1px solid ${fileSchemeAccess === false ? "var(--agy-alert-amber-border)" : "var(--agy-border)"}`,
                 fontSize: "11px",
-                color: fileSchemeAccess === false ? "#92400e" : "#475569",
+                color: fileSchemeAccess === false ? "var(--agy-alert-amber-fg)" : "var(--agy-text-subtle)",
               }}
             >
               <strong>File upload setup:</strong> Enable Chrome&apos;s{" "}
@@ -239,7 +241,7 @@ export function SettingsForm({
                     (ev.currentTarget as HTMLSelectElement).value as ScreenshotFormat,
                   )
                 }
-                style={{ ...INPUT_STYLE, background: "#ffffff" }}
+                style={INPUT_STYLE}
               >
                 <option value="jpeg">jpeg</option>
                 <option value="webp">webp</option>
@@ -277,7 +279,7 @@ export function SettingsForm({
             />
             <span>
               <strong>Capture Response Bodies</strong> (default off)
-              <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>
+              <div style={{ fontSize: "11px", color: "var(--agy-text-muted)", marginTop: "2px" }}>
                 Captures redacted text response bodies in memory for network inspection.
               </div>
             </span>
@@ -308,9 +310,9 @@ export function SettingsForm({
               style={{
                 padding: "8px 12px",
                 borderRadius: "6px",
-                border: "1px solid #cbd5e1",
-                background: "#ffffff",
-                color: "#0f172a",
+                border: "1px solid var(--agy-border-strong)",
+                background: "var(--agy-surface)",
+                color: "var(--agy-text)",
                 fontSize: "12px",
                 cursor: busyAction !== null || !hasState ? "not-allowed" : "pointer",
               }}

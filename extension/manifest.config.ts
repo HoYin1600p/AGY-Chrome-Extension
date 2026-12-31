@@ -23,6 +23,7 @@ export const REQUIRED_PERMISSIONS = [
   "sidePanel",
   "downloads",
   "notifications",
+  "contextMenus",
 ] as const;
 
 export const REQUIRED_CSP_EXTENSION_PAGES =

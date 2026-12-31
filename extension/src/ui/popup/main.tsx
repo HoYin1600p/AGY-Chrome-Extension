@@ -12,8 +12,10 @@ import {
 } from "../shared/primitives.js";
 import { formatError, sendUiMessage, useUiStateSubscription } from "../shared/runtime.js";
 import { ControlledTabsSummarySection } from "../shared/tabs.js";
+import { ThemeToggle, useUiTheme } from "../shared/theme.js";
 
 function PopupApp() {
+  const { preference, cyclePreference } = useUiTheme();
   const [state, setState] = useState<UiStateSnapshot | null>(null);
   const [windowId, setWindowId] = useState<number | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -97,18 +99,21 @@ function PopupApp() {
   const bannerError = actionError ?? pollError;
 
   return (
-    <main style={{ width: "340px", padding: "12px", fontFamily: UI_FONT_FAMILY, color: "#0f172a", background: "#ffffff", boxSizing: "border-box" }}>
+    <main style={{ width: "340px", padding: "12px", fontFamily: UI_FONT_FAMILY, color: "var(--agy-text)", background: "var(--agy-surface)", boxSizing: "border-box" }}>
       <header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", marginBottom: "10px" }}>
         <div>
           <h1 style={{ fontSize: "15px", fontWeight: 700, margin: 0 }}>AGY Chrome Control</h1>
-          <div style={{ fontSize: "11px", color: "#475569", marginTop: "2px" }}>
+          <div style={{ fontSize: "11px", color: "var(--agy-text-subtle)", marginTop: "2px" }}>
             {state?.profileLabel || "Default Profile"} · {state?.autonomyMode ?? "loading"}
           </div>
         </div>
-        <Badge
-          text={state ? (state.connected ? "Connected" : "Disconnected") : "Connecting"}
-          tone={state?.connected ? "green" : "red"}
-        />
+        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+          <ThemeToggle preference={preference} onCycle={cyclePreference} />
+          <Badge
+            text={state ? (state.connected ? "Connected" : "Disconnected") : "Connecting"}
+            tone={state?.connected ? "green" : "red"}
+          />
+        </div>
       </header>
 
       {(state?.emergencyStopLatched || state?.paused) && (
@@ -154,6 +159,7 @@ function PopupApp() {
         tabs={state?.controlledTabs ?? []}
         busyAction={busyAction}
         onRelease={(tabId) => void runAction(`release-${tabId}`, { type: "ui.release_tab", tabId })}
+        onHideBanner={(tabId) => void runAction(`detach-${tabId}`, { type: "ui.detach_tab", tabId })}
       />
     </main>
   );

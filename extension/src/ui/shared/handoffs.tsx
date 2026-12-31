@@ -105,7 +105,7 @@ export function HandoffQueueSection({
             <article
               key={req.handoffId}
               style={{
-                background: "#ffffff",
+                background: "var(--agy-surface)",
                 border: req.drainUnresolved ? "1px solid #ef4444" : "1px solid #f59e0b",
                 borderRadius: "8px",
                 padding: "10px",
@@ -143,7 +143,7 @@ export function HandoffQueueSection({
               <div style={{ marginBottom: "4px" }}>
                 <strong>Reason:</strong> {req.reason}
               </div>
-              <div style={{ marginBottom: "8px", color: "#334155", whiteSpace: "pre-wrap" }}>
+              <div style={{ marginBottom: "8px", color: "var(--agy-text-secondary)", whiteSpace: "pre-wrap" }}>
                 {req.prompt}
               </div>
 
@@ -160,7 +160,9 @@ export function HandoffQueueSection({
                   padding: "5px 8px",
                   fontSize: "12px",
                   borderRadius: "4px",
-                  border: "1px solid #cbd5e1",
+                  border: "1px solid var(--agy-border-strong)",
+                  background: "var(--agy-input-bg)",
+                  color: "var(--agy-text)",
                   marginBottom: "6px",
                 }}
               />
@@ -186,7 +188,7 @@ export function HandoffSummarySection({ handoffs }: { handoffs: readonly OpenHan
     <section style={{ marginBottom: "10px" }}>
       <CountHeading title="Human Requests" count={handoffs.length} activeTone="amber" />
       {handoffs.length === 0 ? (
-        <div style={{ fontSize: "11px", color: "#64748b" }}>No open human requests.</div>
+        <div style={{ fontSize: "11px", color: "var(--agy-text-muted)" }}>No open human requests.</div>
       ) : (
         <ul style={{ listStyle: "none", padding: 0, margin: 0 }}>
           {handoffs.slice(0, 3).map((req) => (
@@ -197,14 +199,14 @@ export function HandoffSummarySection({ handoffs }: { handoffs: readonly OpenHan
                 padding: "5px 6px",
                 marginBottom: "4px",
                 borderRadius: "4px",
-                background: req.drainUnresolved ? "#fef2f2" : "#fffbeb",
-                border: `1px solid ${req.drainUnresolved ? "#fca5a5" : "#fde68a"}`,
+                background: req.drainUnresolved ? "var(--agy-handoff-err-bg)" : "var(--agy-handoff-warn-bg)",
+                border: `1px solid ${req.drainUnresolved ? "var(--agy-handoff-err-border)" : "var(--agy-handoff-warn-border)"}`,
               }}
             >
               <div style={{ fontWeight: 600 }}>
                 Tab {req.tabId} · {req.drainUnresolved ? "Drain Unresolved" : req.state}
               </div>
-              <div style={{ color: "#475569" }}>{truncateText(req.reason, 64)}</div>
+              <div style={{ color: "var(--agy-text-subtle)" }}>{truncateText(req.reason, 64)}</div>
             </li>
           ))}
         </ul>

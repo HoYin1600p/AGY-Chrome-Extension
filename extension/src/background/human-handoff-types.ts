@@ -65,7 +65,8 @@ export type ExtendedUiMessage =
       readonly note?: string;
     }
   | { readonly type: "ui.settings_update"; readonly settings: Partial<Settings> }
-  | { readonly type: "ui.release_tab"; readonly tabId: number };
+  | { readonly type: "ui.release_tab"; readonly tabId: number }
+  | { readonly type: "ui.detach_tab"; readonly tabId: number };
 
 // ---------------------------------------------------------------------------
 // Privileged UI & Overlay Sender Verification Types

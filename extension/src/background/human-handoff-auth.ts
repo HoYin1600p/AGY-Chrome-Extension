@@ -184,6 +184,7 @@ export const PRIVILEGED_UI_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   "ui.handoff_resolve",
   "ui.settings_update",
   "ui.release_tab",
+  "ui.detach_tab",
 ]);
 
 export const DOWNGRADE_OVERLAY_MESSAGE_TYPES: ReadonlySet<string> = new Set([

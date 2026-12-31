@@ -467,6 +467,7 @@ fn open_source_windows(
             Outcome::NotStarted,
         ));
     }
+    super::protected_paths::check_not_protected_upload_path(&canonical_path)?;
 
     Ok(OpenedSource {
         file,
@@ -560,6 +561,7 @@ fn open_source_unix(
             Outcome::NotStarted,
         ));
     }
+    super::protected_paths::check_not_protected_upload_path(&canonical_path)?;
 
     Ok(OpenedSource {
         file,

@@ -211,3 +211,82 @@ export async function describeUploadNode(
 export function isFileInputNode(nodeName: string, attrs: Record<string, string>): boolean {
   return nodeName.toUpperCase() === "INPUT" && (attrs.type ?? "").toLowerCase() === "file";
 }
+
+export function isNonFileFormControl(nodeName: string, attrs: Record<string, string>): boolean {
+  const tag = nodeName.toUpperCase();
+  if (tag === "TEXTAREA" || tag === "SELECT" || tag === "OPTION") {
+    return true;
+  }
+  return tag === "INPUT" && (attrs.type ?? "").toLowerCase() !== "file";
+}
+
+interface DescribedDomNode {
+  nodeName?: string;
+  backendNodeId?: number;
+  attributes?: string[];
+  children?: DescribedDomNode[];
+  shadowRoots?: DescribedDomNode[];
+  shadowRootType?: string;
+}
+
+export interface DescendantFileInputMatch {
+  readonly backendNodeId: number;
+  readonly attrs: Record<string, string>;
+}
+
+function collectDescendantFileInputs(
+  node: DescribedDomNode,
+  out: DescendantFileInputMatch[],
+  isRoot: boolean,
+): void {
+  const nodeName = node.nodeName ?? "";
+  const attrs = parseNodeAttributes(node.attributes);
+  if (nodeName.toUpperCase() === "AGY-CHROME-OVERLAY" || attrs["data-agy-overlay"] === "1") {
+    return;
+  }
+  if (!isRoot && isFileInputNode(nodeName, attrs) && typeof node.backendNodeId === "number") {
+    out.push({ backendNodeId: node.backendNodeId, attrs });
+    return;
+  }
+  if (Array.isArray(node.shadowRoots)) {
+    for (const sr of node.shadowRoots) {
+      if (sr.shadowRootType === "open") {
+        collectDescendantFileInputs(sr, out, false);
+      }
+    }
+  }
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      collectDescendantFileInputs(child, out, false);
+    }
+  }
+}
+
+/**
+ * Pure side-effect-free probe returning a descendant `<input type="file">` ONLY
+ * when exactly one exists inside `backendNodeId` (piercing open shadow roots
+ * only). Returns `null` when zero or multiple matches exist.
+ */
+export async function findUniqueDescendantFileInput(
+  ctx: OperationContext,
+  target: chrome.debugger.DebuggerSession,
+  backendNodeId: number,
+  attachmentGeneration: string,
+): Promise<DescendantFileInputMatch | null> {
+  try {
+    const desc = await ctx.scopedCdp.sendCommand<{ node?: DescribedDomNode }>(
+      target,
+      "DOM.describeNode",
+      { backendNodeId, depth: -1, pierce: true },
+      attachmentGeneration,
+      ctx.signal,
+    );
+    if (!desc?.node) return null;
+    const matches: DescendantFileInputMatch[] = [];
+    collectDescendantFileInputs(desc.node, matches, true);
+    return matches.length === 1 ? matches[0]! : null;
+  } catch (err) {
+    if (ctx.signal.aborted) throw err;
+    return null;
+  }
+}
