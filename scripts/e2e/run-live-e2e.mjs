@@ -948,6 +948,170 @@ function startColorServer() {
     ).join('') +
     `</body></html>`;
 
+  const buildV017ColabSimHtml = ({ exhaustBudget = false } = {}) => {
+    const editorValues = Array.from({ length: 6 }, (_, i) => {
+      const base = `cell_${i + 1}_` + 'import torch; x = torch.randn(64, 64); '.repeat(10);
+      if (i === 0) {
+        // Place supplementary Unicode (UTF-16 surrogate pairs) across the 80-code-point
+        // boundary (code points 79, 80, 81; UTF-16 index 80 splits the second emoji).
+        return base.slice(0, 78) + '🚀🚀🚀' + base.slice(78, 344);
+      }
+      return base.slice(0, 350);
+    });
+    const padBlock = exhaustBudget
+      ? `<div id="v017-budget-pad">` +
+        Array.from(
+          { length: 220 },
+          (_, i) => `<button id="v017-pad-${i}" type="button">Primary Pad Control ${i + 1}</button>`,
+        ).join('') +
+        `</div>`
+      : '';
+    return (
+      `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+      `<title>v0.1.7 Colab Sim Fixture${exhaustBudget ? ' (Budget)' : ''}</title>` +
+      `<style>` +
+      `body{margin:16px;font-family:sans-serif;}` +
+      `textarea{display:block;width:480px;height:48px;margin:4px 0;}` +
+      `#backend-alert{border:2px solid #b91c1c;padding:12px;margin:12px 0;background:#fef2f2;}` +
+      `#status-bar{margin-top:16px;padding:8px;border-top:1px solid #cbd5e1;}` +
+      `</style></head><body>` +
+      `<h1>v0.1.7 Colab Sim Fixture</h1>` +
+      `<div id="toolbar">` +
+      `<button id="manage-sessions-btn" type="button">Manage sessions</button> ` +
+      `<button id="trigger-reflow-btn" type="button">Trigger Reflow</button> ` +
+      `<button id="trigger-backend-err-btn" type="button">Trigger Backend Error</button> ` +
+      `<button id="noop-status-btn" type="button">Refresh Status</button>` +
+      `</div>` +
+      `<div id="manage-status">sessions_modal_open=false</div>` +
+      `<div id="terminate-status">SESSION_TERMINATED=false</div>` +
+      `<div id="shadow-terminate-status">SHADOW_SESSION_TERMINATED=false</div>` +
+      `<div id="reflow-status">reflow_count=0 reflow_start_epoch=0 reflow_end_epoch=0 reflow_duration_ms=0 manage_click_epoch=0 manage_click_after_reflow=false</div>` +
+      `<div id="editors">` +
+      editorValues
+        .map(
+          (val, i) =>
+            `<textarea id="editor-${i}" aria-label="Editor content">${val}</textarea>`,
+        )
+        .join('') +
+      `</div>` +
+      `<div id="backend-alert-host"></div>` +
+      padBlock +
+      `<colab-sessions-modal id="sessions-modal"></colab-sessions-modal>` +
+      `<div id="status-bar"><button id="runtime-chip-btn" type="button">L4 (Python 3)</button></div>` +
+      `<script>` +
+      `if (!customElements.get('x-icon-button')) {` +
+      `  customElements.define('x-icon-button', class extends HTMLElement {});` +
+      `}` +
+      `const manageBtn = document.getElementById('manage-sessions-btn');` +
+      `const reflowBtn = document.getElementById('trigger-reflow-btn');` +
+      `const errBtn = document.getElementById('trigger-backend-err-btn');` +
+      `const manageStatus = document.getElementById('manage-status');` +
+      `const terminateStatus = document.getElementById('terminate-status');` +
+      `const shadowTerminateStatus = document.getElementById('shadow-terminate-status');` +
+      `const reflowStatus = document.getElementById('reflow-status');` +
+      `const alertHost = document.getElementById('backend-alert-host');` +
+      `const modalHost = document.getElementById('sessions-modal');` +
+      `const shadow = modalHost.attachShadow({ mode: 'open' });` +
+      `shadow.innerHTML = '<div id="shadow-root-wrap"></div>';` +
+      `let populateTimer = null;` +
+      `let reflowCount = 0;` +
+      `let reflowStartEpoch = 0;` +
+      `let reflowEndEpoch = 0;` +
+      `let manageClickEpoch = 0;` +
+      `let manageClickAfterReflow = false;` +
+      `const syncReflowStatus = () => {` +
+      `  reflowStatus.textContent =` +
+      `    'reflow_count=' + reflowCount +` +
+      `    ' reflow_start_epoch=' + reflowStartEpoch +` +
+      `    ' reflow_end_epoch=' + reflowEndEpoch +` +
+      `    ' reflow_duration_ms=' + (reflowEndEpoch >= reflowStartEpoch && reflowStartEpoch > 0 ? reflowEndEpoch - reflowStartEpoch : 0) +` +
+      `    ' manage_click_epoch=' + manageClickEpoch +` +
+      `    ' manage_click_after_reflow=' + manageClickAfterReflow;` +
+      `};` +
+      `const openSessionsModal = () => {` +
+      `  if (populateTimer !== null) clearTimeout(populateTimer);` +
+      `  manageStatus.textContent = 'sessions_modal_open=true';` +
+      `  const wrap = shadow.getElementById('shadow-root-wrap');` +
+      `  const populateSessionsModal = () => {` +
+      `    wrap.innerHTML = ` +
+      `      '<div role="dialog" aria-modal="true" aria-label="Active sessions">' +` +
+      `      '<h2>Active sessions</h2>' +` +
+      `      '<table><thead><tr><th>Notebook</th><th>Runtime</th><th>Last execution</th><th>Action</th></tr></thead>' +` +
+      `      '<tbody>' +` +
+      `      '<tr><td>scratchpad</td><td>GPU</td><td>2 mins ago</td>' +` +
+      `      '<td><x-icon-button aria-label="Terminate scratchpad"><button id="term-btn" type="button" aria-label="">delete</button></x-icon-button></td></tr>' +` +
+      `      '<tr><td>scratchpad-shadow</td><td>GPU</td><td>1 min ago</td>' +` +
+      `      '<td><x-icon-button id="term-shadow-host" role="button" aria-label="Terminate scratchpad shadow"></x-icon-button></td></tr>' +` +
+      `      '</tbody></table></div>';` +
+      `    const termBtn = shadow.getElementById('term-btn');` +
+      `    if (termBtn) {` +
+      `      termBtn.addEventListener('click', () => {` +
+      `        terminateStatus.textContent = 'SESSION_TERMINATED=true';` +
+      `        const host = termBtn.closest('x-icon-button');` +
+      `        if (host) host.replaceWith(document.createTextNode('TERMINATED'));` +
+      `      });` +
+      `    }` +
+      `    const termShadowHost = shadow.getElementById('term-shadow-host');` +
+      `    if (termShadowHost) {` +
+      `      const btnShadow = termShadowHost.attachShadow({ mode: 'open' });` +
+      `      btnShadow.innerHTML = '<button id="term-shadow-btn" type="button" aria-label="">delete</button>';` +
+      `      const termShadowBtn = btnShadow.getElementById('term-shadow-btn');` +
+      `      if (termShadowBtn) {` +
+      `        termShadowBtn.addEventListener('click', () => {` +
+      `          shadowTerminateStatus.textContent = 'SHADOW_SESSION_TERMINATED=true';` +
+      `          termShadowHost.replaceWith(document.createTextNode('SHADOW_TERMINATED'));` +
+      `        });` +
+      `      }` +
+      `    }` +
+      `  };` +
+      `  if (${exhaustBudget ? 'true' : 'false'}) {` +
+      `    populateSessionsModal();` +
+      `    return;` +
+      `  }` +
+      `  wrap.innerHTML = '<div role="dialog" aria-modal="true" aria-label="Active sessions"><h2>Active sessions</h2><p>Loading sessions…</p></div>';` +
+      `  populateTimer = setTimeout(() => {` +
+      `    populateTimer = null;` +
+      `    populateSessionsModal();` +
+      `  }, 160);` +
+      `};` +
+      `manageBtn.addEventListener('click', () => {` +
+      `  if (reflowCount > 0) {` +
+      `    manageClickEpoch = Date.now();` +
+      `    manageClickAfterReflow = reflowEndEpoch > 0 && manageClickEpoch >= reflowEndEpoch;` +
+      `    syncReflowStatus();` +
+      `  }` +
+      `  openSessionsModal();` +
+      `});` +
+      `reflowBtn.addEventListener('click', () => {` +
+      `  reflowCount += 1;` +
+      `  reflowStartEpoch = Date.now();` +
+      `  reflowEndEpoch = 0;` +
+      `  manageClickEpoch = 0;` +
+      `  manageClickAfterReflow = false;` +
+      `  manageBtn.style.display = 'none';` +
+      `  syncReflowStatus();` +
+      `  setTimeout(() => {` +
+      `    manageBtn.style.display = '';` +
+      `    reflowEndEpoch = Date.now();` +
+      `    syncReflowStatus();` +
+      `  }, 200);` +
+      `});` +
+      `errBtn.addEventListener('click', () => {` +
+      `  alertHost.innerHTML = ` +
+      `    '<div id="backend-alert" role="alertdialog" aria-modal="true" aria-labelledby="backend-alert-title">' +` +
+      `    '<h2 id="backend-alert-title">Failed to assign a backend</h2>' +` +
+      `    '<p>No backend with GPU available</p>' +` +
+      `    '<button id="ba-more" type="button">More info</button> ' +` +
+      `    '<button id="ba-cancel" type="button">Cancel</button> ' +` +
+      `    '<button id="ba-connect" type="button">Connect</button>' +` +
+      `    '</div>';` +
+      `  const cancelBtn = document.getElementById('ba-cancel');` +
+      `  if (cancelBtn) cancelBtn.addEventListener('click', () => { alertHost.innerHTML = ''; });` +
+      `});` +
+      `</script></body></html>`
+    );
+  };
+
   const m4R14Html =
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>M4 R14 Fixture</title>` +
     `<style>` +
@@ -1109,6 +1273,10 @@ function startColorServer() {
       body = Buffer.from(v015CardLinkHtml, 'utf8');
     } else if (reqPath === '/v015-prose') {
       body = Buffer.from(v015ProseHtml, 'utf8');
+    } else if (reqPath === '/v017-colab-sim') {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      const exhaustBudget = reqUrl.searchParams.get('mode') === 'budget';
+      body = Buffer.from(buildV017ColabSimHtml({ exhaustBudget }), 'utf8');
     } else if (reqPath === '/health') {
       contentType = 'application/json; charset=utf-8';
       body = Buffer.from(JSON.stringify({ ok: true }), 'utf8');
@@ -6902,6 +7070,524 @@ async function main() {
       await updateSettingsViaSidePanel({ allow: [], block: [] });
     }
     step('Check 47: v0.1.5 card-link covered StaticText dedup, exact double-escape prose budget (>7.5 KB / <=10 KB .raw), and blocked-origin metadata protection with includeSnapshot=false');
+
+    // Check 48: v0.1.7 Colab shadow-modal settle/piercing, alertdialog context
+    // under interactiveOnly, 80-code-point inline value cap (+ '…'), and 280 ms
+    // connected-ref visibility retry.
+    const parseCompactRefLines = (snap) => {
+      const text = typeof snap?.content?.content === 'string' ? snap.content.content : '';
+      const lineRe = /^(\s*)\[(@e\d+)\]\s+([A-Za-z0-9_-]+)(?:\s+"((?:\\.|[^"\\])*)")?/;
+      const out = [];
+      for (const line of text.split(/\r?\n/)) {
+        const match = lineRe.exec(line);
+        if (!match) continue;
+        let name = '';
+        if (match[4] !== undefined) {
+          try {
+            name = JSON.parse(`"${match[4]}"`);
+          } catch {
+            name = match[4];
+          }
+        }
+        out.push({
+          indent: match[1].length,
+          ref: match[2],
+          role: match[3],
+          name,
+          raw: line,
+          expectedAttachmentGeneration: snap?.attachmentGeneration,
+          expectedDocumentGeneration: snap?.documentGeneration,
+        });
+      }
+      return out;
+    };
+
+    // Navigate explicitly first and verify the tab settles on /v017-colab-sim
+    // so any delayed blocked redirect from Check 47c is cleared before 48a starts.
+    // (48a) Async open-shadow dialog settle + shadow table + light-DOM and
+    // shadow-nested <x-icon-button> variants.
+    const v017Nav = (await mcp.callToolOk('browser_navigate', {
+      tabId: redTabId,
+      session: activeRedSession,
+      action: 'goto',
+      url: `${colorServer.origin}/v017-colab-sim`,
+      waitUntil: 'load',
+      includeSnapshot: true,
+    })).json;
+    const v017SettledWait = (await mcp.callToolOk('browser_wait', {
+      tabId: redTabId,
+      session: activeRedSession,
+      condition: { kind: 'text', text: 'v0.1.7 Colab Sim Fixture', present: true },
+      timeoutMs: 5_000,
+    })).json;
+    assert(
+      v017SettledWait?.satisfied === true,
+      `Check 48 (47c->48 transition): expected /v017-colab-sim fixture text before 48a, got: ${JSON.stringify(v017SettledWait)}`,
+    );
+    await sleep(250);
+    const v017UrlWait = (await mcp.callToolOk('browser_wait', {
+      tabId: redTabId,
+      session: activeRedSession,
+      condition: { kind: 'url', pattern: '/v017-colab-sim' },
+      timeoutMs: 5_000,
+    })).json;
+    assert(
+      v017UrlWait?.satisfied === true,
+      `Check 48 (47c->48 transition): expected tab to remain on /v017-colab-sim after delayed-redirect guard, got: ${JSON.stringify(v017UrlWait)}`,
+    );
+    const v017ManageRef = findCompactRefByName(
+      v017Nav?.delta?.snapshot,
+      'Manage sessions',
+      { role: 'button' },
+    );
+    assert(v017ManageRef, `Check 48a: missing Manage sessions button ref`);
+    const v017ManageClick = (await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v017Nav.delta.snapshot, v017ManageRef),
+      includeSnapshot: true,
+    })).json;
+    assert(
+      v017ManageClick?.delta?.snapshot &&
+        v017ManageClick?.delta?.snapshotSkippedReason === undefined,
+      `Check 48a: expected inline delta.snapshot after opening Manage sessions, got: ${JSON.stringify(v017ManageClick?.delta)}`,
+    );
+    const v017Wait = (await mcp.callToolOk('browser_wait', {
+      tabId: redTabId,
+      session: activeRedSession,
+      condition: { kind: 'text', text: 'Last execution', present: true },
+      timeoutMs: 5_000,
+    })).json;
+    assert(
+      v017Wait?.satisfied === true,
+      `Check 48a: expected browser_wait(kind: "text", text: "Last execution") satisfied=true, got: ${JSON.stringify(v017Wait)}`,
+    );
+    const v017ShadowText = await readPageText(mcp, redTabId, activeRedSession);
+    assert(
+      v017ShadowText.includes('scratchpad') &&
+        v017ShadowText.includes('scratchpad-shadow') &&
+        v017ShadowText.includes('GPU') &&
+        v017ShadowText.includes('Last execution'),
+      `Check 48a: expected browser_read_text to pierce open-shadow table, got: ${JSON.stringify(v017ShadowText.slice(0, 600))}`,
+    );
+    const v017ModalSnap = (await mcp.callToolOk('browser_snapshot', {
+      tabId: redTabId,
+      session: activeRedSession,
+      compact: true,
+      interactiveOnly: true,
+    })).json;
+    const v017ModalRefs = parseCompactRefLines(v017ModalSnap);
+    const v017LightTermRefs = v017ModalRefs.filter(
+      (r) => r.role.toLowerCase() === 'button' && r.name.toLowerCase() === 'terminate scratchpad',
+    );
+    const v017ShadowTermRefs = v017ModalRefs.filter(
+      (r) =>
+        r.role.toLowerCase() === 'button' &&
+        r.name.toLowerCase() === 'terminate scratchpad shadow',
+    );
+    assert(
+      v017LightTermRefs.length === 1,
+      `Check 48a: expected exactly 1 @eN ref for light-DOM Terminate scratchpad icon button, got ${v017LightTermRefs.length}, content=${JSON.stringify(String(v017ModalSnap?.content?.content || '').slice(0, 1200))}`,
+    );
+    assert(
+      v017ShadowTermRefs.length === 1,
+      `Check 48a: expected exactly 1 @eN ref for shadow-nested Terminate scratchpad shadow icon button (no duplicate host ref), got ${v017ShadowTermRefs.length}, content=${JSON.stringify(String(v017ModalSnap?.content?.content || '').slice(0, 1200))}`,
+    );
+    await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v017ModalSnap, v017LightTermRefs[0]),
+      includeSnapshot: false,
+    });
+    const v017AfterLightTerm = await readPageText(mcp, redTabId, activeRedSession);
+    assert(
+      v017AfterLightTerm.includes('SESSION_TERMINATED=true'),
+      `Check 48a: expected SESSION_TERMINATED=true after clicking light-DOM terminate ref, got: ${JSON.stringify(v017AfterLightTerm.slice(0, 600))}`,
+    );
+    await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v017ModalSnap, v017ShadowTermRefs[0]),
+      includeSnapshot: false,
+    });
+    const v017AfterShadowTerm = await readPageText(mcp, redTabId, activeRedSession);
+    assert(
+      v017AfterShadowTerm.includes('SHADOW_SESSION_TERMINATED=true'),
+      `Check 48a: expected SHADOW_SESSION_TERMINATED=true after clicking shadow-nested terminate ref, got: ${JSON.stringify(v017AfterShadowTerm.slice(0, 600))}`,
+    );
+
+    // (48a budget variant) Primary AX nodes exhaust inline budget before open-shadow modal.
+    // Assert directly on delta.snapshot (not only a follow-up standalone snapshot) that
+    // the fallback contract holds and the modal / Terminate action is retained.
+    const v017BudgetNav = (await mcp.callToolOk('browser_navigate', {
+      tabId: redTabId,
+      session: activeRedSession,
+      action: 'goto',
+      url: `${colorServer.origin}/v017-colab-sim?mode=budget`,
+      waitUntil: 'load',
+      includeSnapshot: true,
+    })).json;
+    const v017BudgetManageRef = findCompactRefByName(
+      v017BudgetNav?.delta?.snapshot,
+      'Manage sessions',
+      { role: 'button' },
+    );
+    assert(v017BudgetManageRef, `Check 48a (budget): missing Manage sessions button ref`);
+    const v017BudgetClickRes = await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v017BudgetNav.delta.snapshot, v017BudgetManageRef),
+      includeSnapshot: true,
+    });
+    const v017BudgetClick = v017BudgetClickRes.json;
+    const v017BudgetDeltaSnap = v017BudgetClick?.delta?.snapshot;
+    assert(
+      v017BudgetDeltaSnap &&
+        v017BudgetClick?.delta?.snapshotSkippedReason === undefined,
+      `Check 48a (budget): expected inline delta.snapshot on budget-exhausted fixture, got: ${JSON.stringify(v017BudgetClick?.delta)}`,
+    );
+    assert(
+      Array.isArray(v017BudgetDeltaSnap.refs) && v017BudgetDeltaSnap.refs.length === 0,
+      `Check 48a (budget): expected refs=[] on inline fallback delta.snapshot`,
+    );
+    assert(
+      v017BudgetDeltaSnap.truncated === true,
+      `Check 48a (budget): expected truncated=true on 220-node budget-exhausted inline delta.snapshot`,
+    );
+    const v017BudgetRawBytes = Buffer.byteLength(JSON.stringify(v017BudgetClickRes.raw), 'utf8');
+    assert(
+      v017BudgetRawBytes <= 10_240,
+      `Check 48a (budget): expected inline response <= 10240 B .raw, got ${v017BudgetRawBytes} B`,
+    );
+    const v017BudgetInlineText = String(v017BudgetDeltaSnap.content?.content || '');
+    assert(
+      v017BudgetInlineText.includes('Active sessions'),
+      `Check 48a (budget): expected delta.snapshot to retain Active sessions modal under AX budget exhaustion, content=${JSON.stringify(v017BudgetInlineText.slice(0, 1200))}`,
+    );
+    assert(
+      v017BudgetInlineText.includes('Last execution'),
+      `Check 48a (budget): expected deterministically populated delta.snapshot to include "Last execution" (not "Loading sessions"), content=${JSON.stringify(v017BudgetInlineText.slice(0, 1200))}`,
+    );
+    const hasExactButtonName = (text, label) => {
+      const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const matches = text.match(
+        new RegExp(`^[ \\t]*\\[@e\\d+\\][ \\t]+button[ \\t]+"${escaped}"(?:[ \\t]|$)`, 'gim'),
+      );
+      return (matches?.length ?? 0) === 1;
+    };
+    assert(
+      hasExactButtonName(v017BudgetInlineText, 'Terminate scratchpad') &&
+        hasExactButtonName(v017BudgetInlineText, 'Terminate scratchpad shadow'),
+      `Check 48a (budget): expected populated delta.snapshot to retain exactly one [@eN] button line each for "Terminate scratchpad" and "Terminate scratchpad shadow", content=${JSON.stringify(v017BudgetInlineText.slice(0, 1200))}`,
+    );
+    const v017BudgetWait = (await mcp.callToolOk('browser_wait', {
+      tabId: redTabId,
+      session: activeRedSession,
+      condition: { kind: 'text', text: 'Last execution', present: true },
+      timeoutMs: 5_000,
+    })).json;
+    assert(
+      v017BudgetWait?.satisfied === true,
+      `Check 48a (budget): expected browser_wait(kind: "text", text: "Last execution") satisfied=true`,
+    );
+    const v017BudgetText = await readPageText(mcp, redTabId, activeRedSession);
+    assert(
+      v017BudgetText.includes('scratchpad') &&
+        v017BudgetText.includes('scratchpad-shadow') &&
+        v017BudgetText.includes('Last execution'),
+      `Check 48a (budget): expected browser_read_text to pierce open-shadow table after AX budget exhaustion`,
+    );
+    const v017BudgetSnap = (await mcp.callToolOk('browser_snapshot', {
+      tabId: redTabId,
+      session: activeRedSession,
+      compact: true,
+      interactiveOnly: true,
+    })).json;
+    const v017BudgetRefs = parseCompactRefLines(v017BudgetSnap);
+    const v017BudgetLightTermRefs = v017BudgetRefs.filter(
+      (r) => r.role.toLowerCase() === 'button' && r.name.toLowerCase() === 'terminate scratchpad',
+    );
+    const v017BudgetShadowTermRefs = v017BudgetRefs.filter(
+      (r) =>
+        r.role.toLowerCase() === 'button' &&
+        r.name.toLowerCase() === 'terminate scratchpad shadow',
+    );
+    assert(
+      v017BudgetLightTermRefs.length === 1 && v017BudgetShadowTermRefs.length === 1,
+      `Check 48a (budget): expected exactly 1 light-DOM and 1 shadow-nested Terminate ref, got light=${v017BudgetLightTermRefs.length} shadow=${v017BudgetShadowTermRefs.length}`,
+    );
+    await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v017BudgetSnap, v017BudgetLightTermRefs[0]),
+      includeSnapshot: false,
+    });
+    const v017BudgetAfterLightTerm = await readPageText(mcp, redTabId, activeRedSession);
+    assert(
+      v017BudgetAfterLightTerm.includes('SESSION_TERMINATED=true'),
+      `Check 48a (budget): expected SESSION_TERMINATED=true after clicking light-DOM terminate ref`,
+    );
+    await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v017BudgetSnap, v017BudgetShadowTermRefs[0]),
+      includeSnapshot: false,
+    });
+    const v017BudgetAfterShadowTerm = await readPageText(mcp, redTabId, activeRedSession);
+    assert(
+      v017BudgetAfterShadowTerm.includes('SHADOW_SESSION_TERMINATED=true'),
+      `Check 48a (budget): expected SHADOW_SESSION_TERMINATED=true after clicking shadow-nested terminate ref`,
+    );
+
+    // (48b) Open "Failed to assign a backend" alertdialog preserves modal header,
+    // heading line, and StaticText body under interactiveOnly: true with @eN refs
+    // assigned EXCLUSIVELY to More info, Cancel, and Connect inside the alertdialog.
+    const v017ErrNav = (await mcp.callToolOk('browser_navigate', {
+      tabId: redTabId,
+      session: activeRedSession,
+      action: 'goto',
+      url: `${colorServer.origin}/v017-colab-sim`,
+      waitUntil: 'load',
+      includeSnapshot: true,
+    })).json;
+    const v017TriggerErrRef = findCompactRefByName(
+      v017ErrNav?.delta?.snapshot,
+      'Trigger Backend Error',
+      { role: 'button' },
+    );
+    assert(v017TriggerErrRef, `Check 48b: missing Trigger Backend Error button ref`);
+    await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v017ErrNav.delta.snapshot, v017TriggerErrRef),
+      includeSnapshot: false,
+    });
+    const v017ErrSnap = (await mcp.callToolOk('browser_snapshot', {
+      tabId: redTabId,
+      session: activeRedSession,
+      compact: true,
+      interactiveOnly: true,
+    })).json;
+    const v017ErrContent = String(v017ErrSnap?.content?.content || '');
+    const v017ErrLines = v017ErrContent.split(/\r?\n/);
+    const v017AlertStartIdx = v017ErrLines.findIndex((line) =>
+      /^\s*(?:\[@e\d+\]\s+)?alertdialog\b/.test(line),
+    );
+    assert(
+      v017AlertStartIdx !== -1,
+      `Check 48b: expected alertdialog modal header line under interactiveOnly=true, content=${JSON.stringify(v017ErrContent)}`,
+    );
+    const v017AlertIndent = (v017ErrLines[v017AlertStartIdx].match(/^\s*/) || [''])[0].length;
+    const v017AlertLines = [v017ErrLines[v017AlertStartIdx]];
+    for (let i = v017AlertStartIdx + 1; i < v017ErrLines.length; i += 1) {
+      const line = v017ErrLines[i];
+      if (!line.trim()) continue;
+      const indent = (line.match(/^\s*/) || [''])[0].length;
+      if (indent <= v017AlertIndent) break;
+      v017AlertLines.push(line);
+    }
+    assert(
+      !/^\s*\[@e\d+\]/.test(v017AlertLines[0]) &&
+        v017AlertLines[0].includes('Failed to assign a backend'),
+      `Check 48b: expected non-ref alertdialog header containing "Failed to assign a backend", got=${JSON.stringify(v017AlertLines[0])}`,
+    );
+    assert(
+      v017AlertLines.some(
+        (line) =>
+          !/^\s*\[@e\d+\]/.test(line) &&
+          /^\s*heading\s+"[^"]*Failed to assign a backend[^"]*"/.test(line),
+      ),
+      `Check 48b: expected non-ref heading line "Failed to assign a backend" inside alertdialog, block=${JSON.stringify(v017AlertLines)}`,
+    );
+    assert(
+      v017AlertLines.some(
+        (line) =>
+          !/^\s*\[@e\d+\]/.test(line) &&
+          /^\s*StaticText\s+"[^"]*No backend with GPU available[^"]*"/.test(line),
+      ),
+      `Check 48b: expected non-ref StaticText line "No backend with GPU available" inside alertdialog, block=${JSON.stringify(v017AlertLines)}`,
+    );
+    assert(
+      !v017AlertLines.some(
+        (line) =>
+          /^\s*\[@e\d+\]\s+(?:alertdialog|heading|StaticText)\b/.test(line),
+      ),
+      `Check 48b: alertdialog/heading/StaticText lines must never receive @eN refs, block=${JSON.stringify(v017AlertLines)}`,
+    );
+    const v017AlertRefLines = parseCompactRefLines({
+      ...v017ErrSnap,
+      content: { ...v017ErrSnap.content, content: v017AlertLines.join('\n') },
+    });
+    const v017AlertRefSummary = v017AlertRefLines
+      .map((r) => `${r.role}:${r.name}`)
+      .sort();
+    assert(
+      JSON.stringify(v017AlertRefSummary) ===
+        JSON.stringify(['button:Cancel', 'button:Connect', 'button:More info']),
+      `Check 48b: expected exclusive 3 @eN refs (More info, Cancel, Connect) inside alertdialog, got=${JSON.stringify(v017AlertRefSummary)}, block=${JSON.stringify(v017AlertLines)}`,
+    );
+    const v017CancelRef = v017AlertRefLines.find(
+      (r) => r.role === 'button' && r.name === 'Cancel',
+    );
+    assert(v017CancelRef, `Check 48b: missing Cancel button ref inside alertdialog`);
+    await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v017ErrSnap, v017CancelRef),
+      includeSnapshot: false,
+    });
+
+    // (48c) Six 350-char Editor content textareas cap inline value="..." at
+    // 80 Unicode code points + '…' (81 code points), set truncated === true,
+    // stay <= 10,240 B .raw, and retain button "L4 (Python 3)".
+    const v017CapClickBase = (await mcp.callToolOk('browser_snapshot', {
+      tabId: redTabId,
+      session: activeRedSession,
+      compact: true,
+      interactiveOnly: true,
+    })).json;
+    const v017RefreshRef = findCompactRefByName(
+      v017CapClickBase,
+      'Refresh Status',
+      { role: 'button' },
+    );
+    assert(v017RefreshRef, `Check 48c: missing Refresh Status button ref`);
+    const v017CapRes = await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v017CapClickBase, v017RefreshRef),
+      includeSnapshot: true,
+    });
+    const v017CapSnap = v017CapRes.json?.delta?.snapshot;
+    assert(
+      v017CapSnap && v017CapRes.json?.delta?.snapshotSkippedReason === undefined,
+      `Check 48c: expected inline delta.snapshot, got: ${JSON.stringify(v017CapRes.json?.delta)}`,
+    );
+    assert(
+      v017CapSnap.truncated === true,
+      `Check 48c: expected truncated === true when inline value previews are capped, got: ${JSON.stringify(v017CapSnap.truncated)}`,
+    );
+    const v017CapRawBytes = Buffer.byteLength(JSON.stringify(v017CapRes.raw), 'utf8');
+    assert(
+      v017CapRawBytes <= 10_240,
+      `Check 48c: expected inline response <= 10240 B .raw, got ${v017CapRawBytes} B`,
+    );
+    const v017CapText = String(v017CapSnap.content?.content || '');
+    const editorValueMatches = [
+      ...v017CapText.matchAll(/\btextbox\s+"Editor content"\s+value="((?:\\.|[^"\\])*)"/g),
+    ];
+    assert(
+      editorValueMatches.length === 6,
+      `Check 48c: expected all 6 Editor content value="..." previews in delta.snapshot, got ${editorValueMatches.length}, content=${JSON.stringify(v017CapText.slice(0, 1600))}`,
+    );
+    let sawBoundarySurrogatePair = false;
+    for (const m of editorValueMatches) {
+      let decoded = m[1];
+      try {
+        decoded = JSON.parse(`"${m[1]}"`);
+      } catch {
+        // keep raw match
+      }
+      const codePointLen = Array.from(decoded).length;
+      assert(
+        codePointLen === 81 && decoded.endsWith('…'),
+        `Check 48c: expected inline value preview capped at 80 code points + '…' (81 total), got len=${codePointLen} val=${JSON.stringify(decoded)}`,
+      );
+      assert(
+        !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(decoded),
+        `Check 48c: inline value preview must not contain lone UTF-16 surrogates, val=${JSON.stringify(decoded)}`,
+      );
+      if (decoded.endsWith('🚀🚀…')) {
+        assert(
+          decoded.length === 83,
+          `Check 48c: expected supplementary-Unicode preview to be 83 UTF-16 code units (81 code points), got ${decoded.length} val=${JSON.stringify(decoded)}`,
+        );
+        sawBoundarySurrogatePair = true;
+      }
+    }
+    assert(
+      sawBoundarySurrogatePair,
+      `Check 48c: expected at least one Editor content preview to end with "🚀🚀…" across the 80-code-point cap boundary`,
+    );
+    const v017RuntimeChip = findCompactRefByName(
+      v017CapSnap,
+      'L4 (Python 3)',
+      { role: 'button' },
+    );
+    assert(
+      v017RuntimeChip,
+      `Check 48c: expected button "L4 (Python 3)" retained in delta.snapshot, content=${JSON.stringify(v017CapText.slice(-800))}`,
+    );
+
+    // (48d) Transient 200 ms display: none reflow on Manage sessions right before
+    // browser_click on its existing @eN ref succeeds without ELEMENT_NOT_VISIBLE.
+    // Note: live MCP IPC timing between the Trigger Reflow click and the Manage
+    // sessions click is best-effort; wall-clock epochs from #reflow-status record
+    // whether dispatch fell inside the 200 ms hide window without flaking on CI jitter.
+    const v017ReflowSnap = (await mcp.callToolOk('browser_snapshot', {
+      tabId: redTabId,
+      session: activeRedSession,
+      compact: true,
+      interactiveOnly: true,
+    })).json;
+    const v017ReflowBtnRef = findCompactRefByName(
+      v017ReflowSnap,
+      'Trigger Reflow',
+      { role: 'button' },
+    );
+    const v017ReflowManageRef = findCompactRefByName(
+      v017ReflowSnap,
+      'Manage sessions',
+      { role: 'button' },
+    );
+    assert(
+      v017ReflowBtnRef && v017ReflowManageRef,
+      `Check 48d: missing Trigger Reflow or Manage sessions ref`,
+    );
+    await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v017ReflowSnap, v017ReflowBtnRef),
+      includeSnapshot: false,
+    });
+    const v017ReflowClickSentEpoch = Date.now();
+    const v017ReflowClick = (await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v017ReflowSnap, v017ReflowManageRef),
+      includeSnapshot: false,
+    })).json;
+    assert(
+      v017ReflowClick?.delta?.error === undefined,
+      `Check 48d: expected click during 200 ms reflow to succeed without ELEMENT_NOT_VISIBLE, got: ${JSON.stringify(v017ReflowClick)}`,
+    );
+    const v017ReflowText = await readPageText(mcp, redTabId, activeRedSession);
+    assert(
+      v017ReflowText.includes('sessions_modal_open=true'),
+      `Check 48d: expected sessions_modal_open=true after clicking Manage sessions across 200 ms reflow, got: ${JSON.stringify(v017ReflowText.slice(0, 600))}`,
+    );
+    const reflowMeta = {
+      count: Number((v017ReflowText.match(/reflow_count=(\d+)/) || [])[1] || 0),
+      startEpoch: Number((v017ReflowText.match(/reflow_start_epoch=(\d+)/) || [])[1] || 0),
+      endEpoch: Number((v017ReflowText.match(/reflow_end_epoch=(\d+)/) || [])[1] || 0),
+      durationMs: Number((v017ReflowText.match(/reflow_duration_ms=(\d+)/) || [])[1] || 0),
+      clickEpoch: Number((v017ReflowText.match(/manage_click_epoch=(\d+)/) || [])[1] || 0),
+      afterReflow: /manage_click_after_reflow=true/.test(v017ReflowText),
+    };
+    assert(
+      reflowMeta.count === 1 && reflowMeta.durationMs >= 180 && reflowMeta.afterReflow,
+      `Check 48d: expected 200 ms reflow to complete before click fired, got: ${JSON.stringify(reflowMeta)}`,
+    );
+    const v017ReflowOverlapped =
+      reflowMeta.startEpoch > 0 &&
+      v017ReflowClickSentEpoch >= reflowMeta.startEpoch &&
+      v017ReflowClickSentEpoch < reflowMeta.endEpoch;
+    const v017ReflowNote = v017ReflowOverlapped
+      ? `dispatch_overlapped_hide=true, duration_ms=${reflowMeta.durationMs}`
+      : `WARNING: INCONCLUSIVE for retry proof (dispatch_overlapped_hide=false; click arrived after 200 ms hide window), duration_ms=${reflowMeta.durationMs}`;
+    step(
+      `Check 48: v0.1.7 open-shadow dialog settle/piercing (light-DOM + shadow-nested icon button, +budget delta.snapshot), alertdialog interactiveOnly context (exclusive 3 refs), 6x 80+1 inline value cap (truncated=true, supplementary Unicode surrogate pair), and 200 ms reflow retry (${v017ReflowNote})`,
+    );
 
     // Release primary tab cleanly.
     const redRelease = await mcp.callToolOk('browser_tab_release', {

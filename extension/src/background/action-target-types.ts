@@ -24,7 +24,11 @@ export interface CreateActionTargetOptions {
 export const MAX_HIT_TEST_DEPTH = 16;
 export const MAX_FOCUS_DEPTH = 16;
 export const GEOMETRY_SETTLE_BUDGET_MS = 150;
+export const GEOMETRY_SETTLE_MAX_ITERATIONS = 16;
 export const GEOMETRY_TOLERANCE_PX = 2;
+export const TRANSIENT_VISIBILITY_RETRY_BUDGET_MS = 280;
+export const TRANSIENT_VISIBILITY_POLL_MS = 35;
+export const TRANSIENT_VISIBILITY_MAX_RETRIES = 8;
 
 export interface CdpBoxModelResult {
   model?: {
@@ -336,6 +340,15 @@ export function isBoxModelUnavailableError(err: unknown): boolean {
   return (
     msg.includes("could not compute box model") ||
     msg.includes("no box model")
+  );
+}
+
+export function isScrollUnavailableError(err: unknown): boolean {
+  if (isBoxModelUnavailableError(err)) return true;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes("node does not have a layout object") ||
+    msg.includes("not an element")
   );
 }
 

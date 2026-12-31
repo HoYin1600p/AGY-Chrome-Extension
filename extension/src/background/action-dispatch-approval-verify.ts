@@ -27,7 +27,8 @@ export interface PreparedApprovalTarget {
  * Prepares a pre-gate approval binding for pointer/keyboard targets.
  *
  * For `@eN` refs when `resolvePointerTarget` is available, performs a
- * side-effect-free hit-test (`allowScroll: false`) under overlay suppression so
+ * side-effect-free hit-test (`allowScroll: false, allowVisibilityRetry: false`)
+ * under overlay suppression so
  * approval binding and execution agree on enclosing-label control identity and
  * sensitivity for both forced and non-forced calls. Offscreen or occluded refs
  * fall back to `inspectTargetForApproval` and defer scrolling until after the
@@ -65,6 +66,7 @@ export async function prepareApprovalTarget(
         {
           force: options.force,
           allowScroll: false,
+          allowVisibilityRetry: false,
           allowLabelHit: options.allowLabelHit,
         },
         ctx,

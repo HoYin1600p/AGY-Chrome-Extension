@@ -60,12 +60,18 @@ import {
   hasSensitiveAutocomplete,
   isSensitiveInputAttrs,
 } from "./sensitive-input.js";
+import {
+  buildPageReadTextExpression,
+  buildReadNodeTextFunction,
+  buildTextWaitExpression,
+} from "./dom-text-scripts.js";
 import { shouldSuppressCoveredStaticText } from "./snapshot-ax-covered.js";
 import {
   type AxPruneNodeLike,
   LAYOUT_TABLE_ROLES,
-  PRIORITY_FALLBACK_ROLES,
+  MODAL_ROLES,
   capTextPreservingMasks,
+  createModalContextBudget,
   isDecorativeBulletSubtree,
   shouldPruneRedundantTextSubtree,
 } from "./snapshot-ax-prune.js";
@@ -76,9 +82,38 @@ import {
   planFallbackEmission,
   shouldFlattenLayoutTableNode,
 } from "./snapshot-fallback.js";
+import {
+  MAX_SHADOW_BOX_PROBES,
+  MAX_SHADOW_PROBE_MS,
+  VISIBILITY_PROBE_FUNCTION,
+  type SessionShadowCache,
+  type ShadowProbeResult,
+  type SlotOwnershipMap,
+  buildShadowCoverageSets,
+  buildShadowScopeInfo,
+  buildShadowSlotOwnershipMap,
+  canRecoverShadowBackendId,
+  createSessionShadowCache,
+  extractAriaLabelledByText,
+  extractCdpNodeText,
+  findIconButtonHostTarget,
+  firstNonEmptyTrimmed,
+  hasOwnButtonLabel,
+  isCustomButtonHostWithInnerButton,
+  orderShadowCandidates,
+  parseShadowProbeResult,
+  referencesExcludedLabelId,
+  resolveInheritedHostButtonLabel,
+  shouldEmitNonRefShadowRole,
+} from "./snapshot-open-shadow.js";
 
 export type { FrameEntry } from "./frame-reconciler.js";
-export { SENSITIVE_AUTOCOMPLETE_EXACT, hasSensitiveAutocomplete, isSensitiveInputAttrs };
+export {
+  SENSITIVE_AUTOCOMPLETE_EXACT,
+  buildTextWaitExpression,
+  hasSensitiveAutocomplete,
+  isSensitiveInputAttrs,
+};
 
 export interface OverlaySuppressor {
   acquire(
@@ -96,79 +131,6 @@ export const REF_COUNTERS_STORAGE_KEY = "agy_m2_ref_counters_v1";
 const BOX_REFRESH_CONCURRENCY = 8;
 const REDACTED_VALUE = "[REDACTED]";
 const MAX_WAIT_SNIPPET_BYTES = 512;
-
-export function buildTextWaitExpression(text: string): string {
-  return `(() => {
-      const needle = ${JSON.stringify(text)};
-      const root = document.body || document.documentElement;
-      const full = root ? (root.innerText || root.textContent || '') : '';
-      const idx = full.indexOf(needle);
-      if (idx === -1) return { matched: false, snippet: '' };
-      const maxLineExpand = 2048;
-      let lineStart = idx;
-      while (lineStart > 0 && idx - lineStart < maxLineExpand && full[lineStart - 1] !== '\\n' && full[lineStart - 1] !== '\\r') {
-        lineStart--;
-      }
-      let lineEnd = idx + needle.length;
-      while (lineEnd < full.length && lineEnd - (idx + needle.length) < maxLineExpand && full[lineEnd] !== '\\n' && full[lineEnd] !== '\\r') {
-        lineEnd++;
-      }
-      const leftLineComplete = lineStart === 0 || full[lineStart - 1] === '\\n' || full[lineStart - 1] === '\\r';
-      const rightLineComplete = lineEnd === full.length || full[lineEnd] === '\\n' || full[lineEnd] === '\\r';
-      if (!leftLineComplete || !rightLineComplete) {
-        return { matched: true, snippet: '', contextComplete: false };
-      }
-      let start = lineStart;
-      while (start > 0) {
-        let probe = start;
-        let wsSteps = 0;
-        while (probe > 0 && wsSteps < 18 && /\\s/.test(full[probe - 1])) {
-          probe--;
-          wsSteps++;
-        }
-        let needsPrevLine = false;
-        if (probe > 0 && full[probe - 1] === ':') {
-          needsPrevLine = true;
-          probe--;
-          let keyWsSteps = 0;
-          while (probe > 0 && keyWsSteps < 18 && /\\s/.test(full[probe - 1])) {
-            probe--;
-            keyWsSteps++;
-          }
-        } else if (probe > 0 && full[probe - 1] === '"') {
-          let cur = start;
-          let wsFwd = 0;
-          while (cur < lineEnd && wsFwd < 18 && /\\s/.test(full[cur])) {
-            cur++;
-            wsFwd++;
-          }
-          if (cur < lineEnd && full[cur] === ':') {
-            needsPrevLine = true;
-          }
-        }
-        if (!needsPrevLine) break;
-        if (idx - probe >= maxLineExpand) {
-          return { matched: true, snippet: '', contextComplete: false };
-        }
-        let prevLineStart = probe;
-        while (prevLineStart > 0 && idx - prevLineStart < maxLineExpand && full[prevLineStart - 1] !== '\\n' && full[prevLineStart - 1] !== '\\r') {
-          prevLineStart--;
-        }
-        if (prevLineStart > 0 && full[prevLineStart - 1] !== '\\n' && full[prevLineStart - 1] !== '\\r') {
-          return { matched: true, snippet: '', contextComplete: false };
-        }
-        if (prevLineStart >= start) break;
-        start = prevLineStart;
-      }
-      return {
-        matched: true,
-        snippet: full.slice(start, lineEnd),
-        matchOffset: idx - start,
-        matchLength: needle.length,
-        contextComplete: true,
-      };
-    })()`;
-}
 
 function truncateUtf8PreservingMasks(
   input: string,
@@ -263,6 +225,8 @@ export interface SnapshotCaptureOptions {
   maxSerializedContentBytes?: number | null;
   doubleEscapeBudget?: boolean;
   maxStaticTextChars?: number | null;
+  maxValueChars?: number | null;
+  maxLabelChars?: number | null;
   inlineFallbackInteractive?: boolean;
   deferPublish?: boolean;
 }
@@ -350,6 +314,7 @@ interface CdpAxNode {
   description?: CdpAxValue;
   value?: CdpAxValue;
   properties?: CdpAxProperty[];
+  ignoredReasons?: CdpAxProperty[];
   childIds?: string[];
   parentId?: string;
   backendDOMNodeId?: number;
@@ -427,8 +392,14 @@ interface IndexedDomNode {
   inOpenShadowRoot: boolean;
   inHiddenSubtree: boolean;
   inOverlay?: boolean;
+  inModalSubtree?: boolean;
+  hostLabel?: string;
   depth: number;
   node: CdpDomNode;
+  scopeNodesById?: ReadonlyMap<string, CdpDomNode>;
+  excludedLabelIds?: ReadonlySet<string>;
+  hostLightChildren?: ReadonlyArray<CdpDomNode>;
+  slotOwnershipMap?: SlotOwnershipMap;
 }
 
 interface SessionRecord {
@@ -748,37 +719,6 @@ function isElementHiddenByAttrs(attrs: Record<string, string>): boolean {
   return false;
 }
 
-function extractNodeText(node: CdpDomNode): string {
-  if (node.nodeType === 3 && typeof node.nodeValue === "string") {
-    return node.nodeValue;
-  }
-  const attrs = parseAttributes(node.attributes);
-  const tag = (node.nodeName ?? "").toUpperCase();
-  if (tag !== "" && (isOverlayElement(tag, attrs) || isSensitiveInputAttrs(tag, attrs))) {
-    return "";
-  }
-  if (isElementHiddenByAttrs(attrs)) {
-    return "";
-  }
-  let out = "";
-  if (node.shadowRoots) {
-    for (const sr of node.shadowRoots) {
-      if (sr.shadowRootType !== "open") continue;
-      if (sr.children) {
-        for (const child of sr.children) {
-          out += extractNodeText(child);
-        }
-      }
-    }
-  }
-  if (node.children) {
-    for (const child of node.children) {
-      out += extractNodeText(child);
-    }
-  }
-  return out.replace(/\s+/g, " ").trim();
-}
-
 function quadToBoundingBox(quad: readonly number[]): BoundingBox | undefined {
   if (quad.length < 8) return undefined;
   const xs = [quad[0]!, quad[2]!, quad[4]!, quad[6]!];
@@ -834,6 +774,9 @@ function inferRoleFromDom(nodeName: string, attrs: Record<string, string>): stri
   }
   if (/^H[1-6]$/.test(tag)) return "heading";
   if (tag === "IMG") return "img";
+  if (tag === "TR") return "row";
+  if (tag === "TD") return "cell";
+  if (tag === "TH") return "columnheader";
   if (tag === "DIALOG") return "dialog";
   if (tag === "FORM") return "form";
   if (tag === "NAV") return "navigation";
@@ -1022,19 +965,7 @@ function normalizeMaxBytes(raw: number | null | undefined): number {
   return raw;
 }
 
-const READ_NODE_TEXT_FUNCTION = `function() {
-  var tag = (this.tagName || "").toUpperCase();
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-    var t = tag === "INPUT" ? (this.getAttribute("type") || this.type || "").toLowerCase() : "";
-    var ac = (this.getAttribute("autocomplete") || "").toLowerCase().trim();
-    var tokens = ac ? ac.split(/\\s+/) : [];
-    var sensitive = t === "password" || tokens.some(function(tok) {
-      return tok === "current-password" || tok === "new-password" || tok === "one-time-code" || tok.indexOf("cc-") === 0;
-    });
-    if (sensitive) return "${REDACTED_VALUE}";
-  }
-  return typeof this.innerText === "string" && this.innerText.length > 0 ? this.innerText : (this.value ?? this.textContent ?? "");
-}`;
+const READ_NODE_TEXT_FUNCTION = buildReadNodeTextFunction(REDACTED_VALUE);
 
 /**
  * Manages CDP session preparation, OOPIF flattened routing, fail-closed
@@ -3927,8 +3858,10 @@ export class TargetResolver implements ActionTargetResolverPort {
     domByBackendId: Map<number, IndexedDomNode>,
     signal?: AbortSignal,
     cdp?: CdpPort,
+    options?: { collectShadowMetadata?: boolean },
   ): Promise<void> {
     throwIfAborted(signal);
+    const collectShadowMetadata = options?.collectShadowMetadata === true;
     const port = cdp ?? this.debuggerTransport;
     const startOwnerSession = sessionId !== null ? state.sessionsById.get(sessionId) : undefined;
     const ownerSessionIncarnation = startOwnerSession ? startOwnerSession.incarnation : null;
@@ -3978,13 +3911,20 @@ export class TargetResolver implements ActionTargetResolverPort {
       }
     }
 
+    const hostLabelByNode = collectShadowMetadata ? new Map<CdpDomNode, string>() : undefined;
+    const rootScopeInfo = collectShadowMetadata ? buildShadowScopeInfo(docRes.root) : undefined;
     const walk = (
       node: CdpDomNode,
       currentFrameId: string,
       inOpenShadowRoot: boolean,
       inHiddenSubtree: boolean,
       inSensitiveSubtree: boolean,
+      inModalSubtree: boolean,
       depth: number,
+      scopeNodesById?: ReadonlyMap<string, CdpDomNode>,
+      excludedLabelIds?: ReadonlySet<string>,
+      hostLightChildren?: ReadonlyArray<CdpDomNode>,
+      slotOwnershipMap?: SlotOwnershipMap,
     ): void => {
       const attrs = parseAttributes(node.attributes);
       const nodeName = node.nodeName ?? "";
@@ -4013,6 +3953,32 @@ export class TargetResolver implements ActionTargetResolverPort {
       const nextHiddenSubtree = inHiddenSubtree || isElementHiddenByAttrs(attrs);
       const isOverlay = isOverlayElement(nodeName, attrs);
       const nextSensitiveSubtree = inSensitiveSubtree || isSensitiveInputAttrs(nodeName, attrs);
+      const attrRole = collectShadowMetadata ? (attrs.role ?? "").trim().toLowerCase() : "";
+      const nextModalSubtree =
+        collectShadowMetadata &&
+        (inModalSubtree ||
+          (tag === "DIALOG" && "open" in attrs) ||
+          MODAL_ROLES.has(attrRole));
+      let hostLabel: string | undefined;
+      if (collectShadowMetadata && hostLabelByNode && !isOverlay && !nextSensitiveSubtree) {
+        const inheritedHostLabel = hostLabelByNode.get(node);
+        if (
+          inheritedHostLabel &&
+          (tag === "BUTTON" || attrRole === "button") &&
+          !hasOwnButtonLabel(node, attrs, scopeNodesById, hostLightChildren, slotOwnershipMap)
+        ) {
+          hostLabel = inheritedHostLabel;
+        }
+        if (tag.includes("-") && tag.endsWith("-BUTTON")) {
+          const hostOwnLabel = firstNonEmptyTrimmed(attrs["aria-label"], attrs.title);
+          if (hostOwnLabel !== "") {
+            const innerButton = findIconButtonHostTarget(node);
+            if (innerButton) {
+              hostLabelByNode.set(innerButton, hostOwnLabel);
+            }
+          }
+        }
+      }
       const indexed: IndexedDomNode = {
         nodeId: node.nodeId,
         backendNodeId: typeof node.backendNodeId === "number" ? node.backendNodeId : null,
@@ -4022,8 +3988,16 @@ export class TargetResolver implements ActionTargetResolverPort {
         inOpenShadowRoot,
         inHiddenSubtree: nextHiddenSubtree,
         ...(isOverlay ? { inOverlay: true } : {}),
+        ...(nextModalSubtree ? { inModalSubtree: true } : {}),
+        ...(hostLabel ? { hostLabel } : {}),
         depth,
         node,
+        ...(collectShadowMetadata && scopeNodesById ? { scopeNodesById } : {}),
+        ...(collectShadowMetadata && excludedLabelIds && excludedLabelIds.size > 0
+          ? { excludedLabelIds }
+          : {}),
+        ...(collectShadowMetadata && hostLightChildren ? { hostLightChildren } : {}),
+        ...(collectShadowMetadata && slotOwnershipMap ? { slotOwnershipMap } : {}),
       };
       if (indexed.backendNodeId !== null) {
         domByBackendId.set(indexed.backendNodeId, indexed);
@@ -4043,9 +4017,28 @@ export class TargetResolver implements ActionTargetResolverPort {
         for (const shadowRoot of node.shadowRoots) {
           // Only pierce explicit open shadow roots (skip closed & user-agent).
           if (shadowRoot.shadowRootType !== "open") continue;
+          const innerScopeInfo = collectShadowMetadata
+            ? buildShadowScopeInfo(shadowRoot)
+            : undefined;
+          const innerHostLight = collectShadowMetadata ? (node.children ?? []) : undefined;
+          const innerSlotOwnership = collectShadowMetadata
+            ? buildShadowSlotOwnershipMap(shadowRoot, innerHostLight!)
+            : undefined;
           if (shadowRoot.children) {
             for (const child of shadowRoot.children) {
-              walk(child, currentFrameId, true, nextHiddenSubtree, nextSensitiveSubtree, depth + 1);
+              walk(
+                child,
+                currentFrameId,
+                true,
+                nextHiddenSubtree,
+                nextSensitiveSubtree,
+                nextModalSubtree,
+                depth + 1,
+                innerScopeInfo?.byId,
+                innerScopeInfo?.excludedIds,
+                innerHostLight,
+                innerSlotOwnership,
+              );
             }
           }
         }
@@ -4057,18 +4050,53 @@ export class TargetResolver implements ActionTargetResolverPort {
         const childFrameEntry = childFrameId ? state.framesById.get(childFrameId) : undefined;
         // Fail closed: skip unregistered, srcdoc, degraded, or disallowed contentDocuments.
         if (childFrameEntry && childFrameEntry.allowed && childFrameEntry.identityDegraded !== true) {
-          walk(node.contentDocument, childFrameId, false, nextHiddenSubtree, nextSensitiveSubtree, depth + 1);
+          const childScopeInfo = collectShadowMetadata
+            ? buildShadowScopeInfo(node.contentDocument)
+            : undefined;
+          walk(
+            node.contentDocument,
+            childFrameId,
+            false,
+            nextHiddenSubtree,
+            nextSensitiveSubtree,
+            false,
+            depth + 1,
+            undefined,
+            childScopeInfo?.excludedIds,
+          );
         }
       }
 
       if (node.children) {
         for (const child of node.children) {
-          walk(child, currentFrameId, inOpenShadowRoot, nextHiddenSubtree, nextSensitiveSubtree, depth + 1);
+          walk(
+            child,
+            currentFrameId,
+            inOpenShadowRoot,
+            nextHiddenSubtree,
+            nextSensitiveSubtree,
+            nextModalSubtree,
+            depth + 1,
+            scopeNodesById,
+            excludedLabelIds,
+            hostLightChildren,
+            slotOwnershipMap,
+          );
         }
       }
     };
 
-    walk(docRes.root, defaultFrameId, false, false, false, 0);
+    walk(
+      docRes.root,
+      defaultFrameId,
+      false,
+      false,
+      false,
+      false,
+      0,
+      undefined,
+      rootScopeInfo?.excludedIds,
+    );
   }
 
   private async getNodeBox(
@@ -4762,6 +4790,18 @@ export class TargetResolver implements ActionTargetResolverPort {
         options.maxStaticTextChars > 0
           ? Math.floor(options.maxStaticTextChars)
           : null;
+      const maxValueChars =
+        typeof options.maxValueChars === "number" &&
+        Number.isFinite(options.maxValueChars) &&
+        options.maxValueChars > 0
+          ? Math.floor(options.maxValueChars)
+          : null;
+      const maxLabelChars =
+        typeof options.maxLabelChars === "number" &&
+        Number.isFinite(options.maxLabelChars) &&
+        options.maxLabelChars > 0
+          ? Math.floor(options.maxLabelChars)
+          : null;
       const inlineFallbackInteractive = options.inlineFallbackInteractive === true;
       const maxNodes = clampMaxNodes(options.maxNodes);
       const maxDepth = normalizeMaxDepth(options.maxDepth);
@@ -4884,7 +4924,13 @@ export class TargetResolver implements ActionTargetResolverPort {
       };
 
       const boundary = createUntrustedBoundary(this.randomHex);
-      const lines: Array<{ frameId: string; text: string; isNode: boolean; ref?: string }> = [];
+      const lines: Array<{
+        frameId: string;
+        text: string;
+        isNode: boolean;
+        ref?: string;
+        priorityTier?: 1 | 2 | 3 | 4;
+      }> = [];
       let refsMeta: SnapshotRefMeta[] = [];
       let visibleRefs: ElementRefEntry[] = [];
       const refMap = new Map<string, ElementRefEntry>();
@@ -4893,6 +4939,68 @@ export class TargetResolver implements ActionTargetResolverPort {
       const seenAxNodeIds = new Set<string>();
       const seenRedactedFrames = new Set<string>();
       const capturedFrameIds = new Set<string>();
+      const axCompleteFrameIds = new Set<string>();
+      const axCompleteFrameMeta = new Map<
+        string,
+        { sessionIncarnation: number | null; childDocRev: number }
+      >();
+      const isFrameAxComplete = (frameId: string): boolean => {
+        if (!axCompleteFrameIds.has(frameId)) return false;
+        const meta = axCompleteFrameMeta.get(frameId);
+        const frameEntry = state.framesById.get(frameId);
+        if (!meta || !frameEntry) return false;
+        const curRev = state.childDocRevisionByFrame.get(frameId) ?? 0;
+        return (
+          frameEntry.sessionIncarnation === meta.sessionIncarnation &&
+          curRev === meta.childDocRev
+        );
+      };
+      const sessionShadowCaches = new Map<string, SessionShadowCache>();
+      const shadowCacheSeenIds = new Map<SessionShadowCache, Map<string, Set<number>>>();
+      const getSessionShadowCache = (
+        sessionId: string | null,
+        sessionIncarnation: number | null,
+      ): SessionShadowCache => {
+        const cacheKey = sessionId ?? "__root__";
+        const existing = sessionShadowCaches.get(cacheKey);
+        if (existing && existing.sessionIncarnation === sessionIncarnation) {
+          return existing;
+        }
+        const created = createSessionShadowCache(sessionId, sessionIncarnation);
+        sessionShadowCaches.set(cacheKey, created);
+        return created;
+      };
+      const appendOpenShadowNodes = (
+        cache: SessionShadowCache,
+        nodes: ReadonlyArray<IndexedDomNode>,
+      ): void => {
+        let byFrame = shadowCacheSeenIds.get(cache);
+        if (!byFrame) {
+          byFrame = new Map<string, Set<number>>();
+          shadowCacheSeenIds.set(cache, byFrame);
+        }
+        for (const sNode of nodes) {
+          let list = cache.openShadowNodesByFrame.get(sNode.frameId);
+          if (!list) {
+            list = [];
+            cache.openShadowNodesByFrame.set(sNode.frameId, list);
+          }
+          let seenIds = byFrame.get(sNode.frameId);
+          if (!seenIds) {
+            seenIds = new Set<number>();
+            for (const existing of list) {
+              if (existing.backendNodeId !== null) seenIds.add(existing.backendNodeId);
+            }
+            byFrame.set(sNode.frameId, seenIds);
+          }
+          if (sNode.backendNodeId === null) {
+            list.push(sNode);
+          } else if (!seenIds.has(sNode.backendNodeId)) {
+            seenIds.add(sNode.backendNodeId);
+            list.push(sNode);
+          }
+        }
+      };
       const frameStartChildRev = new Map<string, number>();
       const parentByFrameId = new Map<string, string | null>();
       for (const [fId, entry] of state.framesById.entries()) {
@@ -4942,6 +5050,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           rootDomByBackendId,
           signal,
           cdp,
+          { collectShadowMetadata: true },
         );
         const rootAxPromise = port.sendCommand<CdpGetFullAxTreeResult>(
           makeTarget(tabId, null),
@@ -4983,8 +5092,19 @@ export class TargetResolver implements ActionTargetResolverPort {
         baseDepth: number;
         axNodes: CdpAxNode[];
         domByBackendId: ReadonlyMap<number, IndexedDomNode>;
+        shadowCache: SessionShadowCache;
+      }
+      interface CachedShadowSession {
+        sessionId: string | null;
+        sessionIncarnation: number | null;
+        defaultFrameId: string;
+        baseDepth: number;
+        shadowCache: SessionShadowCache;
+        isSessionValid: () => boolean;
       }
       const cachedAxBlocks: CachedAxBlock[] = [];
+      const cachedShadowSessions: CachedShadowSession[] = [];
+      const seenCachedShadowSessions = new Set<string>();
 
       let nodeCount = 0;
       let contentBytes = 0;
@@ -4993,8 +5113,220 @@ export class TargetResolver implements ActionTargetResolverPort {
       let byteBudgetExhausted = false;
       let textCapped = false;
       let fallbackTriggered = false;
+      let shadowIncomplete = false;
+      let lastPersistedRefNum = state.nextRefNum;
+      let shadowProbeCount = 0;
+      let shadowProbeElapsedMs = 0;
+      let modalCtxLinesUsed = 0;
+      let modalCtxBytesUsed = 0;
+      let lastEmittedFrameId: string | null = null;
+
+      const shouldSuppressCustomButtonHost = (
+        hostNode: CdpDomNode,
+        shadowCache: SessionShadowCache,
+      ): boolean => {
+        const innerButton = findIconButtonHostTarget(hostNode);
+        if (!innerButton) return false;
+        const innerBackendId =
+          typeof innerButton.backendNodeId === "number" ? innerButton.backendNodeId : null;
+        if (innerBackendId === null) return false;
+        return (
+          shadowCache.axCoveredBackendIds.has(innerBackendId) &&
+          !shadowCache.forbiddenBackendIds.has(innerBackendId)
+        );
+      };
+
+      const probeShadowVisibility = async (
+        sessionId: string | null,
+        shadowCache: SessionShadowCache,
+        backendNodeId: number | null,
+        nodeId: number,
+      ): Promise<ShadowProbeResult> => {
+        if (backendNodeId !== null && shadowCache.visibilityCache.has(backendNodeId)) {
+          return shadowCache.visibilityCache.get(backendNodeId)!;
+        }
+        const target = makeTarget(tabId, sessionId);
+        const resolveParams: Record<string, unknown> = {};
+        if (backendNodeId !== null) {
+          resolveParams.backendNodeId = backendNodeId;
+        } else if (nodeId > 0) {
+          resolveParams.nodeId = nodeId;
+        } else {
+          return { visible: false };
+        }
+        let objectId: string | undefined;
+        let probeResult: ShadowProbeResult;
+        const probeStart = Date.now();
+        try {
+          const resolved = await port.sendCommand<{ object?: { objectId?: string } }>(
+            target,
+            "DOM.resolveNode",
+            resolveParams,
+            attachmentGeneration,
+            signal,
+          );
+          objectId =
+            typeof resolved?.object?.objectId === "string" && resolved.object.objectId !== ""
+              ? resolved.object.objectId
+              : undefined;
+          if (!objectId) {
+            probeResult = { visible: false };
+          } else {
+            const callRes = await port.sendCommand<CdpRuntimeEvalResult>(
+              target,
+              "Runtime.callFunctionOn",
+              {
+                objectId,
+                functionDeclaration: VISIBILITY_PROBE_FUNCTION,
+                returnByValue: true,
+              },
+              attachmentGeneration,
+              signal,
+            );
+            probeResult = parseShadowProbeResult(callRes);
+          }
+        } catch (err) {
+          if (isAbortError(err) || signal?.aborted) throw err;
+          probeResult = { visible: false };
+        } finally {
+          try {
+            if (objectId) {
+              const releaseSignal = signal?.aborted ? AbortSignal.timeout(500) : signal;
+              await port
+                .sendCommand(
+                  target,
+                  "Runtime.releaseObject",
+                  { objectId },
+                  attachmentGeneration,
+                  releaseSignal,
+                )
+                .catch(() => undefined);
+            }
+          } finally {
+            shadowProbeElapsedMs += Math.max(0, Date.now() - probeStart);
+          }
+        }
+        if (backendNodeId !== null) {
+          shadowCache.visibilityCache.set(backendNodeId, probeResult);
+        }
+        return probeResult;
+      };
 
       const effectiveContentByteLimit = maxSerializedContentBytes ?? MAX_SNAPSHOT_CONTENT_BYTES;
+      const modalContextBudget = createModalContextBudget(
+        effectiveContentByteLimit,
+        maxStaticTextChars,
+      );
+
+      interface PreparedShadowCandidate {
+        role: string;
+        name: string;
+        displayName: string;
+        labelTruncated: boolean;
+        sensitive: boolean;
+        interactive: boolean;
+        isNonRefReadable: boolean;
+        assignShadowRef: boolean;
+        shadowTier: 1 | 2 | 3 | 4;
+      }
+      const prepareShadowCandidate = (
+        shadowNode: IndexedDomNode,
+        effectiveInteractiveOnly: boolean,
+      ): PreparedShadowCandidate | null => {
+        if (isCustomButtonHostWithInnerButton(shadowNode.node)) {
+          return null;
+        }
+        const role = inferRoleFromDom(shadowNode.nodeName, shadowNode.attributes);
+        if (!role) return null;
+        const isNonRefReadable = shouldEmitNonRefShadowRole(
+          role,
+          shadowNode.inModalSubtree === true,
+          effectiveInteractiveOnly,
+        );
+        const isStructuralTableRole =
+          role === "row" || role === "cell" || role === "columnheader";
+        const sensitive = isSensitiveInputAttrs(shadowNode.nodeName, shadowNode.attributes);
+        const interactive = !isStructuralTableRole && isInteractiveRole(role);
+        if (effectiveInteractiveOnly && !interactive && !isNonRefReadable) return null;
+        const labelledByText = sensitive
+          ? ""
+          : extractAriaLabelledByText(shadowNode.node, {
+              scopeNodesById: shadowNode.scopeNodesById,
+              hostLightChildren: shadowNode.hostLightChildren,
+              slotOwnershipMap: shadowNode.slotOwnershipMap,
+            });
+        const ownAttrName = sensitive
+          ? ""
+          : firstNonEmptyTrimmed(
+              shadowNode.attributes["aria-label"],
+              labelledByText,
+              shadowNode.attributes.placeholder,
+              shadowNode.attributes.title,
+            );
+        const ownContentText =
+          sensitive || ownAttrName !== ""
+            ? ""
+            : extractCdpNodeText(shadowNode.node, {
+                scopeNodesById: shadowNode.scopeNodesById,
+                hostLightChildren: shadowNode.hostLightChildren,
+                slotOwnershipMap: shadowNode.slotOwnershipMap,
+              });
+        const inheritedHostName =
+          !sensitive && ownAttrName === "" && role === "button" && shadowNode.hostLabel
+            ? resolveInheritedHostButtonLabel(shadowNode.hostLabel, ownContentText)
+            : null;
+        const rawName = sensitive
+          ? ""
+          : firstNonEmptyTrimmed(ownAttrName, inheritedHostName, ownContentText);
+        const sanitizedShadowName = sanitizeOutgoingString(rawName).trim();
+        const name = this.redactor ? this.redactor.redactText(sanitizedShadowName) : sanitizedShadowName;
+        if (!interactive && !isNonRefReadable && !isSemanticRefRole(role, name)) return null;
+        if (isNonRefReadable && name === "") return null;
+
+        const isModalContextLine =
+          effectiveInteractiveOnly && isNonRefReadable && shadowNode.inModalSubtree === true;
+        let displayName = name;
+        let labelTruncated = false;
+        const effectiveLabelCap = isModalContextLine
+          ? maxLabelChars !== null
+            ? Math.min(maxLabelChars, modalContextBudget.maxCharsPerLine)
+            : modalContextBudget.maxCharsPerLine
+          : maxLabelChars;
+        if (effectiveLabelCap !== null && displayName !== "" && displayName !== REDACTED_VALUE) {
+          const capped = capTextPreservingMasks(displayName, effectiveLabelCap, REDACTED_VALUE);
+          displayName = capped.text;
+          if (capped.truncated) labelTruncated = true;
+        }
+        const assignShadowRef = !isNonRefReadable;
+        const shadowTier: 1 | 2 | 3 | 4 =
+          shadowNode.inModalSubtree && interactive
+            ? 2
+            : shadowNode.inModalSubtree
+              ? 3
+              : 4;
+        return {
+          role,
+          name,
+          displayName,
+          labelTruncated,
+          sensitive,
+          interactive,
+          isNonRefReadable,
+          assignShadowRef,
+          shadowTier,
+        };
+      };
+      const formatShadowCandidateLine = (
+        shadowDepth: number,
+        prepared: PreparedShadowCandidate,
+        predictedRefNum: number,
+      ): string => {
+        const namePart = prepared.displayName !== "" ? ` ${JSON.stringify(prepared.displayName)}` : "";
+        const valPart = prepared.sensitive ? ` value=${JSON.stringify(REDACTED_VALUE)}` : "";
+        const linePrefix = prepared.assignShadowRef ? `[@e${predictedRefNum}] ` : "";
+        return `${"  ".repeat(shadowDepth)}${linePrefix}${prepared.role}${namePart}${valPart} [shadow]`;
+      };
+
       const lineExtraBytes = (text: string): number =>
         computeLineExtraBytes(
           lines.length > 0,
@@ -5007,14 +5339,27 @@ export class TargetResolver implements ActionTargetResolverPort {
         return contentBytes + lineExtraBytes(text) <= effectiveContentByteLimit;
       };
 
-      const pushLine = (frameId: string, text: string, isNode = false, ref?: string): boolean => {
+      const pushLine = (
+        frameId: string,
+        text: string,
+        isNode = false,
+        ref?: string,
+        priorityTier?: 1 | 2 | 3 | 4,
+      ): boolean => {
         const extra = lineExtraBytes(text);
         if (contentBytes + extra > effectiveContentByteLimit) {
           byteBudgetExhausted = true;
           return false;
         }
-        lines.push(ref !== undefined ? { frameId, text, isNode, ref } : { frameId, text, isNode });
+        lines.push({
+          frameId,
+          text,
+          isNode,
+          ...(ref !== undefined ? { ref } : {}),
+          ...(priorityTier !== undefined ? { priorityTier } : {}),
+        });
         contentBytes += extra;
+        lastEmittedFrameId = frameId;
         return true;
       };
 
@@ -5180,7 +5525,9 @@ export class TargetResolver implements ActionTargetResolverPort {
         sessionId: string | null,
         baseDepth: number,
         domByBackendId: ReadonlyMap<number, IndexedDomNode>,
-        seenBackendIds: Set<number>,
+        shadowCache: SessionShadowCache,
+        attemptEmittedBackendIds: Set<number>,
+        attemptSuppressedBackendIds: Set<number>,
         isDispatchValid?: (frameId: string) => boolean,
       ): Promise<void> => {
         const axById = new Map<string, CdpAxNode>();
@@ -5199,7 +5546,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           if (visited.has(node.nodeId)) return;
           visited.add(node.nodeId);
           if (typeof node.backendDOMNodeId === "number") {
-            seenBackendIds.add(node.backendDOMNodeId);
+            attemptSuppressedBackendIds.add(node.backendDOMNodeId);
           }
           if (node.childIds) {
             for (const cid of node.childIds) {
@@ -5232,6 +5579,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           depth: number,
           inheritedFrameId: string,
           suppressCoveredStaticText = false,
+          inModalSubtree = false,
         ): Promise<void> => {
           throwIfAborted(signal);
           if (nodeBudgetExhausted || byteBudgetExhausted) return;
@@ -5260,7 +5608,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           const backendNodeId =
             typeof axNode.backendDOMNodeId === "number" ? axNode.backendDOMNodeId : null;
           if (role === "InlineTextBox") {
-            if (backendNodeId !== null) seenBackendIds.add(backendNodeId);
+            if (backendNodeId !== null) attemptSuppressedBackendIds.add(backendNodeId);
             return;
           }
           const domMatch = backendNodeId !== null ? domByBackendId.get(backendNodeId) : undefined;
@@ -5272,18 +5620,26 @@ export class TargetResolver implements ActionTargetResolverPort {
             (domMatch !== undefined && isSensitiveInputAttrs(domMatch.nodeName, domMatch.attributes)) ||
             isPropertyTruthy(axNode, "protected") ||
             (domMatch === undefined && INPUT_LIKE_ROLES.has(lowerRole));
+          const inheritedHostName =
+            !isSensitiveNode && lowerRole === "button" && domMatch?.hostLabel
+              ? resolveInheritedHostButtonLabel(domMatch.hostLabel, rawName)
+              : null;
+          const effectiveRawName = inheritedHostName ?? rawName;
+          const isSkippedCustomButtonHost =
+            !isSensitiveNode &&
+            domMatch !== undefined &&
+            shouldSuppressCustomButtonHost(domMatch.node, shadowCache);
+          const hasExcludedLabelRef =
+            domMatch !== undefined &&
+            referencesExcludedLabelId(domMatch.attributes, domMatch.excludedLabelIds);
           const shouldRedactName =
-            isSensitiveNode &&
-            rawName !== "" &&
-            ((rawValueText !== "" && rawName.includes(rawValueText)) ||
-              (domMatch === undefined && (lowerRole === "listbox" || lowerRole === "combobox")));
-          const redactedNameBase = shouldRedactName ? REDACTED_VALUE : rawName;
+            hasExcludedLabelRef ||
+            (isSensitiveNode &&
+              effectiveRawName !== "" &&
+              ((rawValueText !== "" && effectiveRawName.includes(rawValueText)) ||
+                (domMatch === undefined && (lowerRole === "listbox" || lowerRole === "combobox"))));
+          const redactedNameBase = shouldRedactName ? REDACTED_VALUE : effectiveRawName;
           const name = this.redactor && !shouldRedactName ? this.redactor.redactText(redactedNameBase) : redactedNameBase;
-
-          // Record skipped ignored/hidden nodes so shadow DOM fallback cannot leak them.
-          if (shouldSkipSelf && backendNodeId !== null) {
-            seenBackendIds.add(backendNodeId);
-          }
 
           // Never descend into children of sensitive inputs, even if parent is ignored/hidden.
           if (isSensitiveNode && shouldSkipSelf) {
@@ -5291,12 +5647,23 @@ export class TargetResolver implements ActionTargetResolverPort {
             return;
           }
 
+          const nextInModalSubtree =
+            inModalSubtree || (!shouldSkipSelf && MODAL_ROLES.has(lowerRole));
           let nextDepth = depth;
           let childSuppress = suppressCoveredStaticText;
-          if (!shouldSkipSelf && inRequestedFrame) {
+          if (!shouldSkipSelf && inRequestedFrame && !isSkippedCustomButtonHost) {
             const interactive = isInteractiveRole(lowerRole);
             const semantic = isSemanticRefRole(lowerRole, name);
             const assignRef = interactive || (!interactiveOnly && semantic);
+            const isModalHeader = !interactive && MODAL_ROLES.has(lowerRole) && name !== "";
+            const isModalContextLine =
+              interactiveOnly &&
+              !interactive &&
+              !isSensitiveNode &&
+              (isModalHeader ||
+                (nextInModalSubtree &&
+                  (lowerRole === "heading" || role === "StaticText") &&
+                  name !== ""));
             if (suppressCoveredStaticText && role === "StaticText" && !isSensitiveNode && !assignRef) {
               markSubtreeBackendIds(axNode);
               return;
@@ -5305,10 +5672,6 @@ export class TargetResolver implements ActionTargetResolverPort {
             if (depth > maxDepth) {
               depthLimited = true;
               return;
-            }
-
-            if (backendNodeId !== null) {
-              seenBackendIds.add(backendNodeId);
             }
 
             if (isDecorativeBulletSubtree(axNode, axById)) {
@@ -5336,7 +5699,7 @@ export class TargetResolver implements ActionTargetResolverPort {
               name !== "" &&
               !shouldFlattenLayoutTableNode(axNode, role, name, pruneCtx);
             const emitLine = interactiveOnly
-              ? interactive
+              ? interactive || isModalContextLine
               : assignRef ||
                 isNamedLayoutTableNode ||
                 (!STRUCTURAL_CONTAINER_ROLES.has(role) && name !== "") ||
@@ -5349,70 +5712,139 @@ export class TargetResolver implements ActionTargetResolverPort {
                 return;
               }
               let displayName = name;
+              let labelTruncated = false;
               if (role === "StaticText" && maxStaticTextChars !== null && displayName !== "") {
-                const capped = capTextPreservingMasks(displayName, maxStaticTextChars, REDACTED_VALUE);
+                const capLimit = isModalContextLine
+                  ? modalContextBudget.maxCharsPerLine
+                  : maxStaticTextChars;
+                const capped = capTextPreservingMasks(displayName, capLimit, REDACTED_VALUE);
                 displayName = capped.text;
-                if (capped.truncated) textCapped = true;
+                if (capped.truncated) {
+                  textCapped = true;
+                  labelTruncated = true;
+                }
+              } else if (isModalContextLine && displayName !== "") {
+                const capLimit =
+                  maxLabelChars !== null
+                    ? Math.min(maxLabelChars, modalContextBudget.maxCharsPerLine)
+                    : modalContextBudget.maxCharsPerLine;
+                const capped = capTextPreservingMasks(displayName, capLimit, REDACTED_VALUE);
+                displayName = capped.text;
+                if (capped.truncated) {
+                  textCapped = true;
+                  labelTruncated = true;
+                }
+              } else if (
+                maxLabelChars !== null &&
+                displayName !== "" &&
+                displayName !== REDACTED_VALUE
+              ) {
+                const capped = capTextPreservingMasks(displayName, maxLabelChars, REDACTED_VALUE);
+                displayName = capped.text;
+                if (capped.truncated) {
+                  textCapped = true;
+                  labelTruncated = true;
+                }
               }
-              const valueText = isSensitiveNode
+              let valueText = isSensitiveNode
                 ? REDACTED_VALUE
                 : this.redactor
                   ? this.redactor.redactText(rawValueText)
                   : rawValueText;
+              if (!isSensitiveNode && maxValueChars !== null && valueText !== "") {
+                const cappedVal = capTextPreservingMasks(valueText, maxValueChars, REDACTED_VALUE);
+                valueText = cappedVal.text;
+                if (cappedVal.truncated) textCapped = true;
+              }
               const disabledTag = isPropertyTruthy(axNode, "disabled") ? " [disabled]" : "";
               const namePart = displayName !== "" ? ` ${JSON.stringify(displayName)}` : "";
               const valuePart = valueText !== "" ? ` value=${JSON.stringify(valueText)}` : "";
               const predictedPrefix = assignRef ? `[@e${state.nextRefNum}] ` : "";
               const lineText = `${"  ".repeat(depth)}${predictedPrefix}${role || "node"}${namePart}${valuePart}${disabledTag}`;
 
-              // Check line byte budget BEFORE allocating or recording any ref.
-              if (!canPushLine(lineText)) {
-                byteBudgetExhausted = true;
-                return;
-              }
-
-              let allocatedRef: string | null = null;
-              if (assignRef) {
-                allocatedRef = await addRefEntry(
-                  {
-                    role: lowerRole || role,
-                    name,
-                    frameId,
-                    sessionId,
-                    sessionIncarnation: frameEntry.sessionIncarnation,
-                    origin: frameEntry.origin,
-                    backendNodeId,
-                    nodeId: domMatch?.nodeId ?? null,
-                  },
-                  isDispatchValid,
-                );
-                if (allocatedRef === null) {
-                  return;
+              let skipModalContext = false;
+              if (isModalContextLine) {
+                const extraModalBytes = lineExtraBytes(lineText);
+                if (
+                  modalCtxLinesUsed >= modalContextBudget.maxLines ||
+                  modalCtxBytesUsed + extraModalBytes > modalContextBudget.maxBytes
+                ) {
+                  skipModalContext = true;
+                  textCapped = true;
                 }
               }
-              pushLine(frameId, lineText, true, allocatedRef ?? undefined);
-              nodeCount += 1;
-              if (isSensitiveNode) {
-                markSubtreeBackendIds(axNode);
-                return;
+
+              if (!skipModalContext) {
+                // Check line byte budget BEFORE allocating or recording any ref.
+                if (!canPushLine(lineText)) {
+                  byteBudgetExhausted = true;
+                  return;
+                }
+
+                let allocatedRef: string | null = null;
+                if (assignRef) {
+                  allocatedRef = await addRefEntry(
+                    {
+                      role: lowerRole || role,
+                      name,
+                      frameId,
+                      sessionId,
+                      sessionIncarnation: frameEntry.sessionIncarnation,
+                      origin: frameEntry.origin,
+                      backendNodeId,
+                      nodeId: domMatch?.nodeId ?? null,
+                    },
+                    isDispatchValid,
+                  );
+                  if (allocatedRef === null) {
+                    return;
+                  }
+                }
+                const priorityTier: 1 | 2 | 3 | 4 | undefined =
+                  nextInModalSubtree && interactive
+                    ? isPropertyTruthy(axNode, "focused")
+                      ? 1
+                      : 2
+                    : isModalContextLine || (nextInModalSubtree && !interactive)
+                      ? 3
+                      : 4;
+                pushLine(frameId, lineText, true, allocatedRef ?? undefined, priorityTier);
+                if (backendNodeId !== null) attemptEmittedBackendIds.add(backendNodeId);
+                if (assignRef && interactive && !isSensitiveNode && domMatch !== undefined) {
+                  const hostInnerBtn = findIconButtonHostTarget(domMatch.node);
+                  if (typeof hostInnerBtn?.backendNodeId === "number") {
+                    attemptSuppressedBackendIds.add(hostInnerBtn.backendNodeId);
+                  }
+                }
+                if (isModalContextLine) {
+                  modalCtxLinesUsed += 1;
+                  modalCtxBytesUsed += lineExtraBytes(lineText);
+                }
+                nodeCount += 1;
+                if (isSensitiveNode) {
+                  markSubtreeBackendIds(axNode);
+                  return;
+                }
+                if (
+                  !labelTruncated &&
+                  shouldPruneRedundantTextSubtree(axNode, role, name, isSensitiveNode, rawValueText, pruneCtx)
+                ) {
+                  markSubtreeBackendIds(axNode);
+                  return;
+                }
+                childSuppress =
+                  !labelTruncated &&
+                  (!interactiveOnly || nextInModalSubtree) &&
+                  shouldSuppressCoveredStaticText(
+                    axNode,
+                    role,
+                    name,
+                    isSensitiveNode,
+                    rawValueText,
+                    pruneCtx,
+                  );
+                nextDepth = depth + 1;
               }
-              if (
-                shouldPruneRedundantTextSubtree(axNode, role, name, isSensitiveNode, rawValueText, pruneCtx)
-              ) {
-                markSubtreeBackendIds(axNode);
-                return;
-              }
-              childSuppress =
-                !interactiveOnly &&
-                shouldSuppressCoveredStaticText(
-                  axNode,
-                  role,
-                  name,
-                  isSensitiveNode,
-                  rawValueText,
-                  pruneCtx,
-                );
-              nextDepth = depth + 1;
             } else if (isSensitiveNode) {
               markSubtreeBackendIds(axNode);
               return;
@@ -5423,7 +5855,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             for (const childId of axNode.childIds) {
               const child = axById.get(childId);
               if (!child) continue;
-              await visitAxNode(child, nextDepth, frameId, childSuppress);
+              await visitAxNode(child, nextDepth, frameId, childSuppress, nextInModalSubtree);
               if (nodeBudgetExhausted || byteBudgetExhausted) return;
             }
           }
@@ -5565,6 +5997,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             domByBackendId,
             signal,
             cdp,
+            { collectShadowMetadata: true },
           );
           assertSnapshotDispatchValid();
         }
@@ -5572,6 +6005,39 @@ export class TargetResolver implements ActionTargetResolverPort {
           handleInvalidSessionCapture();
           return;
         }
+
+        const shadowCache = getSessionShadowCache(
+          sessionId,
+          sessionRecord ? sessionRecord.incarnation : null,
+        );
+        appendOpenShadowNodes(shadowCache, openShadowNodes);
+        if (inlineFallbackInteractive) {
+          const shadowSessionKey = `${sessionId ?? "__root__"}:${sessionRecord ? sessionRecord.incarnation : "null"}`;
+          if (!seenCachedShadowSessions.has(shadowSessionKey)) {
+            seenCachedShadowSessions.add(shadowSessionKey);
+            cachedShadowSessions.push({
+              sessionId,
+              sessionIncarnation: sessionRecord ? sessionRecord.incarnation : null,
+              defaultFrameId,
+              baseDepth,
+              shadowCache,
+              isSessionValid: isSessionCaptureValid,
+            });
+          }
+        }
+
+        const resolveSensitiveForCoverage = (
+          node: AxPruneNodeLike,
+          nodeLowerRole: string,
+        ): boolean => {
+          const bId = typeof node.backendDOMNodeId === "number" ? node.backendDOMNodeId : null;
+          const dMatch = bId !== null ? domByBackendId.get(bId) : undefined;
+          return (
+            (dMatch !== undefined && isSensitiveInputAttrs(dMatch.nodeName, dMatch.attributes)) ||
+            isPropertyTruthy(node as CdpAxNode, "protected") ||
+            (dMatch === undefined && INPUT_LIKE_ROLES.has(nodeLowerRole))
+          );
+        };
 
         // Trusted per-frame origin header line.
         if (requestedFrameId === null || requestedFrameId === defaultFrameId) {
@@ -5586,7 +6052,8 @@ export class TargetResolver implements ActionTargetResolverPort {
           }
         }
 
-        const seenBackendIds = new Set<number>();
+        const attemptEmittedBackendIds = new Set<number>();
+        const attemptSuppressedBackendIds = new Set<number>();
         const axRes = useRootPrefetch
           ? rootAxRes
           : await port.sendCommand<CdpGetFullAxTreeResult>(
@@ -5596,7 +6063,23 @@ export class TargetResolver implements ActionTargetResolverPort {
               attachmentGeneration,
               signal,
             );
-        const axNodes = Array.isArray(axRes?.nodes) ? axRes.nodes : [];
+        const axNodesComplete = Array.isArray(axRes?.nodes);
+        const axNodes = axNodesComplete ? axRes!.nodes! : [];
+        if (axNodesComplete) {
+          axCompleteFrameIds.add(defaultFrameId);
+          axCompleteFrameMeta.set(defaultFrameId, {
+            sessionIncarnation: sessionRecord ? sessionRecord.incarnation : null,
+            childDocRev: state.childDocRevisionByFrame.get(defaultFrameId) ?? 0,
+          });
+        } else {
+          shadowIncomplete = true;
+        }
+        buildShadowCoverageSets(shadowCache, {
+          axNodes,
+          includeHidden,
+          domByBackendId,
+          isSensitiveAxNode: resolveSensitiveForCoverage,
+        });
         if (inlineFallbackInteractive) {
           cachedAxBlocks.push({
             sessionId,
@@ -5604,6 +6087,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             baseDepth,
             axNodes,
             domByBackendId,
+            shadowCache,
           });
         }
         await processAxTree(
@@ -5612,7 +6096,9 @@ export class TargetResolver implements ActionTargetResolverPort {
           sessionId,
           baseDepth,
           domByBackendId,
-          seenBackendIds,
+          shadowCache,
+          attemptEmittedBackendIds,
+          attemptSuppressedBackendIds,
           isFrameDispatchValid,
         );
         if (!isSessionCaptureValid()) {
@@ -5623,7 +6109,10 @@ export class TargetResolver implements ActionTargetResolverPort {
         // Fetch AX trees explicitly for allowed same-process child frames owned by this session.
         const snapshotSessionFrames = Array.from(state.framesById.values());
         for (const frame of snapshotSessionFrames) {
-          if (nodeBudgetExhausted || byteBudgetExhausted) break;
+          if (nodeBudgetExhausted || byteBudgetExhausted) {
+            shadowIncomplete = true;
+            break;
+          }
           if (frame.frameId === defaultFrameId) continue;
           if (frame.sessionId !== sessionId) continue;
           assertSnapshotDispatchValid();
@@ -5647,7 +6136,25 @@ export class TargetResolver implements ActionTargetResolverPort {
               attachmentGeneration,
               signal,
             );
-            const childNodes = Array.isArray(childAx?.nodes) ? childAx.nodes : [];
+            const childNodesComplete = Array.isArray(childAx?.nodes);
+            const childNodes = childNodesComplete ? childAx!.nodes! : [];
+            if (childNodesComplete) {
+              axCompleteFrameIds.add(frame.frameId);
+              axCompleteFrameMeta.set(frame.frameId, {
+                sessionIncarnation: sessionRecord ? sessionRecord.incarnation : null,
+                childDocRev: state.childDocRevisionByFrame.get(frame.frameId) ?? 0,
+              });
+            } else {
+              shadowIncomplete = true;
+            }
+            if (childNodes.length > 0) {
+              buildShadowCoverageSets(shadowCache, {
+                axNodes: childNodes,
+                includeHidden,
+                domByBackendId,
+                isSensitiveAxNode: resolveSensitiveForCoverage,
+              });
+            }
             if (inlineFallbackInteractive && childNodes.length > 0) {
               cachedAxBlocks.push({
                 sessionId,
@@ -5655,6 +6162,7 @@ export class TargetResolver implements ActionTargetResolverPort {
                 baseDepth: baseDepth + 1,
                 axNodes: childNodes,
                 domByBackendId,
+                shadowCache,
               });
             }
             if (childNodes.length > 0) {
@@ -5673,7 +6181,9 @@ export class TargetResolver implements ActionTargetResolverPort {
                 sessionId,
                 baseDepth + 1,
                 domByBackendId,
-                seenBackendIds,
+                shadowCache,
+                attemptEmittedBackendIds,
+                attemptSuppressedBackendIds,
                 isFrameDispatchValid,
               );
               if (!isSessionCaptureValid()) {
@@ -5683,6 +6193,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             }
           } catch (err) {
             if (isAbortError(err) || signal?.aborted) throw err;
+            shadowIncomplete = true;
             pushLine(
               frame.frameId,
               `${"  ".repeat(baseDepth + 1)}[frame ${JSON.stringify(frame.frameId)} unavailable]`,
@@ -5691,12 +6202,30 @@ export class TargetResolver implements ActionTargetResolverPort {
           }
         }
 
-        // Include pierced open Shadow DOM interactive/semantic nodes not already in AX tree.
+        // Include pierced open Shadow DOM interactive/semantic/readable nodes not covered by AX tree.
         const shadowDepth = baseDepth + 1;
-        for (const shadowNode of openShadowNodes) {
+        const orderedShadowNodes = orderShadowCandidates(openShadowNodes);
+        for (const shadowNode of orderedShadowNodes) {
           throwIfAborted(signal);
-          if (nodeBudgetExhausted || byteBudgetExhausted) break;
-          if (shadowNode.backendNodeId !== null && seenBackendIds.has(shadowNode.backendNodeId)) {
+          if (nodeBudgetExhausted || byteBudgetExhausted) {
+            shadowIncomplete = true;
+            break;
+          }
+          // Apply requestedFrameId filter BEFORE marking shadowIncomplete for incomplete frames.
+          if (requestedFrameId !== null && shadowNode.frameId !== requestedFrameId) continue;
+          // Zero-cost filters BEFORE any CDP probe.
+          if (!isFrameAxComplete(shadowNode.frameId)) {
+            shadowIncomplete = true;
+            continue;
+          }
+          if (
+            !canRecoverShadowBackendId(
+              shadowNode.backendNodeId,
+              shadowCache,
+              attemptEmittedBackendIds,
+              attemptSuppressedBackendIds,
+            )
+          ) {
             continue;
           }
           assertSnapshotDispatchValid();
@@ -5708,28 +6237,19 @@ export class TargetResolver implements ActionTargetResolverPort {
           if (!frameEntry || !frameEntry.allowed || !this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) {
             continue;
           }
-          if (requestedFrameId !== null && shadowNode.frameId !== requestedFrameId) continue;
           if (!includeHidden && shadowNode.inHiddenSubtree) continue;
 
           if (shadowDepth > maxDepth) {
             depthLimited = true;
             continue;
           }
-
-          const role = inferRoleFromDom(shadowNode.nodeName, shadowNode.attributes);
-          if (!role) continue;
-          const sensitive = isSensitiveInputAttrs(shadowNode.nodeName, shadowNode.attributes);
-          const rawName = sensitive
-            ? ""
-            : shadowNode.attributes["aria-label"] ??
-              shadowNode.attributes.placeholder ??
-              shadowNode.attributes.title ??
-              extractNodeText(shadowNode.node);
-          const sanitizedShadowName = sanitizeOutgoingString(rawName).trim();
-          const name = this.redactor ? this.redactor.redactText(sanitizedShadowName) : sanitizedShadowName;
-          const interactive = isInteractiveRole(role);
-          if (interactiveOnly && !interactive) continue;
-          if (!interactive && !isSemanticRefRole(role, name)) continue;
+          const prepared = prepareShadowCandidate(shadowNode, interactiveOnly);
+          if (!prepared) continue;
+          const isPrimaryShadowModalContext = interactiveOnly && prepared.shadowTier === 3;
+          if (isPrimaryShadowModalContext && modalCtxLinesUsed >= modalContextBudget.maxLines) {
+            textCapped = true;
+            continue;
+          }
 
           assertSnapshotDispatchValid();
           if (!isSessionCaptureValid()) {
@@ -5739,69 +6259,171 @@ export class TargetResolver implements ActionTargetResolverPort {
           if (!this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) {
             continue;
           }
-          // Capture ancestor deps BEFORE awaiting DOM.getBoxModel so post-await
-          // validation checks the pre-measurement ancestry.
-          const premeasuredAncestorFrameDeps =
-            shadowNode.frameId !== state.rootFrameId
-              ? this.collectAncestorFrameDeps(
-                  state,
-                  state.framesById.get(shadowNode.frameId)?.parentFrameId ?? null,
-                )
-              : undefined;
-          // Require a non-zero box for visible open-shadow fallback elements.
-          const boxRes = await this.getNodeBox(
-            tabId,
-            sessionId,
-            shadowNode.backendNodeId,
-            shadowNode.nodeId,
-            attachmentGeneration,
-            signal,
-            cdp,
-          );
-          assertSnapshotDispatchValid();
-          if (!isSessionCaptureValid()) {
-            handleInvalidSessionCapture();
-            return;
-          }
-          if (!this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) {
-            continue;
-          }
-          if (!includeHidden && (!boxRes || boxRes.box.width <= 0 || boxRes.box.height <= 0)) {
-            continue;
+
+          let boxRes: { box: BoundingBox; contentQuad: number[] } | null = null;
+          let premeasuredAncestorFrameDeps: AncestorFrameDependency[] | undefined;
+          if (!includeHidden) {
+            // Capture ancestor deps BEFORE awaiting DOM.getBoxModel so post-await
+            // validation checks the pre-measurement ancestry.
+            premeasuredAncestorFrameDeps =
+              shadowNode.frameId !== state.rootFrameId
+                ? this.collectAncestorFrameDeps(
+                    state,
+                    state.framesById.get(shadowNode.frameId)?.parentFrameId ?? null,
+                  )
+                : undefined;
+            const cachedBox =
+              shadowNode.backendNodeId !== null &&
+              shadowCache.boxCache.has(shadowNode.backendNodeId);
+            const cachedVisibility =
+              shadowNode.backendNodeId !== null &&
+              shadowCache.visibilityCache.has(shadowNode.backendNodeId);
+            if (cachedBox) {
+              boxRes = shadowCache.boxCache.get(shadowNode.backendNodeId!) ?? null;
+            } else {
+              if (
+                shadowProbeCount >= MAX_SHADOW_BOX_PROBES ||
+                shadowProbeElapsedMs >= MAX_SHADOW_PROBE_MS
+              ) {
+                shadowIncomplete = true;
+                break;
+              }
+              shadowProbeCount += 1;
+              const boxProbeStart = Date.now();
+              try {
+                boxRes = await this.getNodeBox(
+                  tabId,
+                  sessionId,
+                  shadowNode.backendNodeId,
+                  shadowNode.nodeId,
+                  attachmentGeneration,
+                  signal,
+                  cdp,
+                );
+              } finally {
+                shadowProbeElapsedMs += Math.max(0, Date.now() - boxProbeStart);
+              }
+              if (shadowNode.backendNodeId !== null) {
+                shadowCache.boxCache.set(shadowNode.backendNodeId, boxRes);
+              }
+            }
+            assertSnapshotDispatchValid();
+            if (!isSessionCaptureValid()) {
+              handleInvalidSessionCapture();
+              return;
+            }
+            if (!this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) {
+              continue;
+            }
+            if (!boxRes || boxRes.box.width <= 0 || boxRes.box.height <= 0) {
+              continue;
+            }
+            let probeResult: ShadowProbeResult;
+            if (cachedVisibility) {
+              probeResult = shadowCache.visibilityCache.get(shadowNode.backendNodeId!)!;
+            } else {
+              if (shadowProbeElapsedMs >= MAX_SHADOW_PROBE_MS) {
+                shadowIncomplete = true;
+                break;
+              }
+              probeResult = await probeShadowVisibility(
+                sessionId,
+                shadowCache,
+                shadowNode.backendNodeId,
+                shadowNode.nodeId,
+              );
+            }
+            if (probeResult.modalSearchIncomplete) {
+              shadowIncomplete = true;
+            }
+            assertSnapshotDispatchValid();
+            if (!isSessionCaptureValid()) {
+              handleInvalidSessionCapture();
+              return;
+            }
+            if (!this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) {
+              continue;
+            }
+            if (!probeResult.visible) {
+              continue;
+            }
           }
 
           if (nodeCount >= maxNodes) {
             nodeBudgetExhausted = true;
+            shadowIncomplete = true;
             break;
           }
 
-          const namePart = name !== "" ? ` ${JSON.stringify(name)}` : "";
-          const valPart = sensitive ? ` value=${JSON.stringify(REDACTED_VALUE)}` : "";
-          const lineText = `${"  ".repeat(shadowDepth)}[@e${state.nextRefNum}] ${role}${namePart}${valPart} [shadow]`;
-          if (!canPushLine(lineText)) {
+          const lineText = formatShadowCandidateLine(shadowDepth, prepared, state.nextRefNum);
+          if (isPrimaryShadowModalContext) {
+            const extraModalBytes = lineExtraBytes(lineText);
+            if (
+              modalCtxLinesUsed >= modalContextBudget.maxLines ||
+              modalCtxBytesUsed + extraModalBytes > modalContextBudget.maxBytes
+            ) {
+              textCapped = true;
+              continue;
+            }
+          }
+
+          const needsFrameHeader = lastEmittedFrameId !== shadowNode.frameId;
+          const headerDepth = shadowNode.frameId === defaultFrameId ? baseDepth : baseDepth + 1;
+          const frameHeaderLine = needsFrameHeader
+            ? `${"  ".repeat(headerDepth)}# frame ${JSON.stringify(shadowNode.frameId)} origin=${frameEntry.origin}`
+            : null;
+          const headerExtra = frameHeaderLine !== null ? lineExtraBytes(frameHeaderLine) : 0;
+          const nodeExtra =
+            frameHeaderLine !== null
+              ? computeLineExtraBytes(
+                  true,
+                  lineText,
+                  maxSerializedContentBytes !== null,
+                  doubleEscapeBudget,
+                )
+              : lineExtraBytes(lineText);
+          if (contentBytes + headerExtra + nodeExtra > effectiveContentByteLimit) {
             byteBudgetExhausted = true;
+            shadowIncomplete = true;
             break;
           }
 
-          const allocatedRef = await addRefEntry(
-            {
-              role,
-              name,
-              frameId: shadowNode.frameId,
-              sessionId,
-              sessionIncarnation: frameEntry.sessionIncarnation,
-              origin: frameEntry.origin,
-              backendNodeId: shadowNode.backendNodeId,
-              nodeId: shadowNode.nodeId,
-              premeasuredBox: boxRes,
-              premeasuredAncestorFrameDeps,
-            },
-            isFrameDispatchValid,
-          );
-          if (allocatedRef === null) {
-            continue;
+          let allocatedRef: string | null = null;
+          if (prepared.assignShadowRef) {
+            allocatedRef = await addRefEntry(
+              {
+                role: prepared.role,
+                name: prepared.name,
+                frameId: shadowNode.frameId,
+                sessionId,
+                sessionIncarnation: frameEntry.sessionIncarnation,
+                origin: frameEntry.origin,
+                backendNodeId: shadowNode.backendNodeId,
+                nodeId: shadowNode.nodeId,
+                premeasuredBox: boxRes,
+                premeasuredAncestorFrameDeps,
+              },
+              isFrameDispatchValid,
+            );
+            if (allocatedRef === null) {
+              continue;
+            }
           }
-          pushLine(shadowNode.frameId, lineText, true, allocatedRef);
+          if (prepared.labelTruncated) textCapped = true;
+          if (frameHeaderLine !== null) {
+            if (!pushLine(shadowNode.frameId, frameHeaderLine, false)) {
+              shadowIncomplete = true;
+              break;
+            }
+          }
+          pushLine(shadowNode.frameId, lineText, true, allocatedRef ?? undefined, prepared.shadowTier);
+          if (isPrimaryShadowModalContext) {
+            modalCtxLinesUsed += 1;
+            modalCtxBytesUsed += nodeExtra;
+          }
+          if (shadowNode.backendNodeId !== null) {
+            attemptEmittedBackendIds.add(shadowNode.backendNodeId);
+          }
           nodeCount += 1;
         }
       };
@@ -5890,210 +6512,898 @@ export class TargetResolver implements ActionTargetResolverPort {
       }
 
       const rebuildInteractiveFallback = async (): Promise<boolean> => {
-        const fbLines: Array<{ frameId: string; text: string; isNode: boolean; ref?: string }> = [];
+        const fbLines: Array<{
+          frameId: string;
+          text: string;
+          isNode: boolean;
+          ref?: string;
+          priorityTier?: 1 | 2 | 3 | 4;
+        }> = [];
         const fbRefMap = new Map<string, ElementRefEntry>();
         const fbVisibleRefs: ElementRefEntry[] = [];
         const fbRefsMeta: SnapshotRefMeta[] = [];
         const fbBundle = { refMap: fbRefMap, visibleRefs: fbVisibleRefs, refsMeta: fbRefsMeta };
+        const getFbSessionSet = (
+          map: Map<string | null, Set<number>>,
+          sid: string | null,
+        ): Set<number> => {
+          let set = map.get(sid);
+          if (!set) {
+            set = new Set<number>();
+            map.set(sid, set);
+          }
+          return set;
+        };
+        const fbAttemptEmittedBySession = new Map<string | null, Set<number>>();
+        const fbAttemptSuppressedBySession = new Map<string | null, Set<number>>();
+        const fbAttemptActionableBySession = new Map<string | null, Set<number>>();
         let fbNodeCount = 0;
         let fbContentBytes = 0;
         let fbNodeBudgetExhausted = false;
         let fbByteBudgetExhausted = false;
         let fbDepthLimited = false;
+        let fbTextCapped = false;
         let fbLastEmittedFrameId: string | null = null;
         const useJsonEscaping = maxSerializedContentBytes !== null;
 
-        const emittedAxKeys = new Set<string>();
+        interface FallbackCandidate {
+          preorder: number;
+          subOrder: number;
+          tier: 1 | 2 | 3 | 4;
+          group: 1 | 2;
+          isShadow: boolean;
+          sessionId: string | null;
+          headerDepth: number;
+          frameId: string;
+          frameOrigin: string;
+          sessionIncarnation: number | null;
+          backendNodeId: number | null;
+          nodeId: number | null;
+          role: string;
+          lowerRole: string;
+          name: string;
+          displayName: string;
+          valueText: string;
+          disabledTag: string;
+          depth: number;
+          assignRef: boolean;
+          interactive: boolean;
+          isModalContext: boolean;
+          isStatusPriority: boolean;
+          isFocusedPriority: boolean;
+          isSensitiveNode: boolean;
+          labelTruncated?: boolean;
+          suppressedInnerButtonBackendId?: number;
+          premeasuredBox?: { box: BoundingBox; contentQuad: number[] } | null;
+          premeasuredAncestorFrameDeps?: ReadonlyArray<AncestorFrameDependency>;
+        }
 
-        const emitFallbackNode = async (
-          block: CachedAxBlock,
-          axById: ReadonlyMap<string, CdpAxNode>,
-          axNode: CdpAxNode,
-          depth: number,
-          inheritedFrameId: string,
-          inPrioritySubtree: boolean,
-          visited: Set<string>,
-        ): Promise<void> => {
-          if (fbNodeBudgetExhausted) return;
-          const axKey = `${block.sessionId ?? "root"}:${axNode.nodeId}`;
-          if (visited.has(axKey)) return;
-          visited.add(axKey);
+        const seenFallbackAxKeys = new Set<string>();
+        const group1Candidates: FallbackCandidate[] = [];
+        const group2Candidates: FallbackCandidate[] = [];
+        const frameLastPreorder = new Map<string, number>();
+        let preorderSeq = 0;
 
-          const frameId =
-            typeof axNode.frameId === "string" && axNode.frameId !== ""
-              ? axNode.frameId
-              : inheritedFrameId;
-          const frameEntry = state.framesById.get(frameId);
-          if (!frameEntry || !frameEntry.allowed || !this.isFrameAndAncestorsAllowed(state, frameId)) {
-            return;
+        for (const block of cachedAxBlocks) {
+          const axById = new Map<string, CdpAxNode>();
+          const hasParent = new Set<string>();
+          for (const n of block.axNodes) {
+            axById.set(n.nodeId, n);
+            if (n.childIds) {
+              for (const cid of n.childIds) hasParent.add(cid);
+            }
           }
-          recordFrameCaptureStart(frameId);
-
-          const role = axString(axNode.role);
-          const lowerRole = role.toLowerCase();
-          if (role === "InlineTextBox") return;
-          const backendNodeId =
-            typeof axNode.backendDOMNodeId === "number" ? axNode.backendDOMNodeId : null;
-          const domMatch =
-            backendNodeId !== null ? block.domByBackendId.get(backendNodeId) : undefined;
-          if (domMatch && (domMatch.inOverlay || isOverlayElement(domMatch.nodeName, domMatch.attributes))) {
-            return;
-          }
-          const isSensitiveNode =
-            (domMatch !== undefined && isSensitiveInputAttrs(domMatch.nodeName, domMatch.attributes)) ||
-            isPropertyTruthy(axNode, "protected") ||
-            (domMatch === undefined && INPUT_LIKE_ROLES.has(lowerRole));
-          const isHidden = isPropertyTruthy(axNode, "hidden");
-          const shouldSkipSelf = axNode.ignored === true || (isHidden && !includeHidden);
-          if (isSensitiveNode && shouldSkipSelf) return;
-
-          const inRequestedFrame = requestedFrameId === null || frameId === requestedFrameId;
-          if (!shouldSkipSelf && inRequestedFrame && depth > maxDepth) {
-            fbDepthLimited = true;
-            return;
-          }
-
-          const priority = classifyFallbackPriority(
-            axNode,
-            lowerRole,
-            !shouldSkipSelf && inRequestedFrame,
-            inPrioritySubtree,
+          const roots = block.axNodes.filter(
+            (n) => !hasParent.has(n.nodeId) && (!n.parentId || !axById.has(n.parentId)),
           );
-          let nextDepth = depth;
-          if (priority.shouldConsider && !shouldSkipSelf && inRequestedFrame && !emittedAxKeys.has(axKey)) {
-            const rawName = sanitizeOutgoingString(axString(axNode.name)).trim();
-            const rawValueText = sanitizeOutgoingString(axString(axNode.value)).trim();
-            const shouldRedactName =
-              isSensitiveNode &&
-              rawName !== "" &&
-              ((rawValueText !== "" && rawName.includes(rawValueText)) ||
-                (domMatch === undefined && (lowerRole === "listbox" || lowerRole === "combobox")));
-            const redactedNameBase = shouldRedactName ? REDACTED_VALUE : rawName;
-            const name =
-              this.redactor && !shouldRedactName
-                ? this.redactor.redactText(redactedNameBase)
-                : redactedNameBase;
-            const interactive = isInteractiveRole(lowerRole);
-            const isContextHeader = !interactive && PRIORITY_FALLBACK_ROLES.has(lowerRole) && name !== "";
-            if (interactive || isContextHeader) {
-              if (fbNodeCount >= maxNodes) {
-                fbNodeBudgetExhausted = true;
+          const visited = new Set<string>();
+          const resolveIsSensitiveFb = (node: AxPruneNodeLike, nodeLowerRole: string): boolean => {
+            const bId = typeof node.backendDOMNodeId === "number" ? node.backendDOMNodeId : null;
+            const dMatch = bId !== null ? block.domByBackendId.get(bId) : undefined;
+            return (
+              (dMatch !== undefined && isSensitiveInputAttrs(dMatch.nodeName, dMatch.attributes)) ||
+              isPropertyTruthy(node as CdpAxNode, "protected") ||
+              (dMatch === undefined && INPUT_LIKE_ROLES.has(nodeLowerRole))
+            );
+          };
+          const resolveIsOverlayFb = (node: AxPruneNodeLike): boolean => {
+            const bId = typeof node.backendDOMNodeId === "number" ? node.backendDOMNodeId : null;
+            const dMatch = bId !== null ? block.domByBackendId.get(bId) : undefined;
+            return Boolean(
+              dMatch && (dMatch.inOverlay || isOverlayElement(dMatch.nodeName, dMatch.attributes)),
+            );
+          };
+          const markFbSuppressed = (node: CdpAxNode, mVisited = new Set<string>()): void => {
+            if (mVisited.has(node.nodeId)) return;
+            mVisited.add(node.nodeId);
+            if (typeof node.backendDOMNodeId === "number") {
+              getFbSessionSet(fbAttemptSuppressedBySession, block.sessionId).add(
+                node.backendDOMNodeId,
+              );
+            }
+            if (node.childIds) {
+              for (const cid of node.childIds) {
+                const child = axById.get(cid);
+                if (child) markFbSuppressed(child, mVisited);
+              }
+            }
+          };
+
+          const collectNode = (
+            axNode: CdpAxNode,
+            depth: number,
+            inheritedFrameId: string,
+            inModalSubtree: boolean,
+            inStatusSubtree: boolean,
+            suppressCoveredStaticText: boolean,
+          ): void => {
+            const axKey = `${block.sessionId ?? "root"}:${axNode.nodeId}`;
+            if (visited.has(axKey)) return;
+            visited.add(axKey);
+
+            const frameId =
+              typeof axNode.frameId === "string" && axNode.frameId !== ""
+                ? axNode.frameId
+                : inheritedFrameId;
+            const frameEntry = state.framesById.get(frameId);
+            if (!frameEntry || !frameEntry.allowed || !this.isFrameAndAncestorsAllowed(state, frameId)) {
+              return;
+            }
+            recordFrameCaptureStart(frameId);
+
+            const role = axString(axNode.role);
+            const lowerRole = role.toLowerCase();
+            const backendNodeId =
+              typeof axNode.backendDOMNodeId === "number" ? axNode.backendDOMNodeId : null;
+            if (role === "InlineTextBox") {
+              if (backendNodeId !== null) {
+                getFbSessionSet(fbAttemptSuppressedBySession, block.sessionId).add(backendNodeId);
+              }
+              return;
+            }
+            const domMatch =
+              backendNodeId !== null ? block.domByBackendId.get(backendNodeId) : undefined;
+            if (domMatch && (domMatch.inOverlay || isOverlayElement(domMatch.nodeName, domMatch.attributes))) {
+              markFbSuppressed(axNode);
+              return;
+            }
+            const isSensitiveNode =
+              (domMatch !== undefined && isSensitiveInputAttrs(domMatch.nodeName, domMatch.attributes)) ||
+              isPropertyTruthy(axNode, "protected") ||
+              (domMatch === undefined && INPUT_LIKE_ROLES.has(lowerRole));
+            const isHidden = isPropertyTruthy(axNode, "hidden");
+            const shouldSkipSelf = axNode.ignored === true || (isHidden && !includeHidden);
+            if (isSensitiveNode && shouldSkipSelf) {
+              markFbSuppressed(axNode);
+              return;
+            }
+
+            const inRequestedFrame = requestedFrameId === null || frameId === requestedFrameId;
+            if (!shouldSkipSelf && inRequestedFrame && depth > maxDepth) {
+              fbDepthLimited = true;
+              return;
+            }
+
+            const isModalSelf = !shouldSkipSelf && inRequestedFrame && MODAL_ROLES.has(lowerRole);
+            const isStatusSelf = !shouldSkipSelf && inRequestedFrame && lowerRole === "status";
+            const nextInModal = inModalSubtree || isModalSelf;
+            const nextInStatus = inStatusSubtree || isStatusSelf;
+            const priority = classifyFallbackPriority(
+              axNode,
+              lowerRole,
+              !shouldSkipSelf && inRequestedFrame,
+              inModalSubtree || inStatusSubtree,
+            );
+            let nextDepth = depth;
+            let childSuppress = suppressCoveredStaticText;
+
+            const isSkippedCustomButtonHostFb =
+              !isSensitiveNode &&
+              domMatch !== undefined &&
+              shouldSuppressCustomButtonHost(domMatch.node, block.shadowCache);
+
+            if (
+              !shouldSkipSelf &&
+              inRequestedFrame &&
+              !isSkippedCustomButtonHostFb &&
+              !seenFallbackAxKeys.has(axKey)
+            ) {
+              const rawName = sanitizeOutgoingString(axString(axNode.name)).trim();
+              const inheritedHostName =
+                !isSensitiveNode && lowerRole === "button" && domMatch?.hostLabel
+                  ? resolveInheritedHostButtonLabel(domMatch.hostLabel, rawName)
+                  : null;
+              const effectiveRawName = inheritedHostName ?? rawName;
+              const rawValueText = sanitizeOutgoingString(axString(axNode.value)).trim();
+              const hasExcludedLabelRef =
+                domMatch !== undefined &&
+                referencesExcludedLabelId(domMatch.attributes, domMatch.excludedLabelIds);
+              const shouldRedactName =
+                hasExcludedLabelRef ||
+                (isSensitiveNode &&
+                  effectiveRawName !== "" &&
+                  ((rawValueText !== "" && effectiveRawName.includes(rawValueText)) ||
+                    (domMatch === undefined && (lowerRole === "listbox" || lowerRole === "combobox"))));
+              const redactedNameBase = shouldRedactName ? REDACTED_VALUE : effectiveRawName;
+              const name =
+                this.redactor && !shouldRedactName
+                  ? this.redactor.redactText(redactedNameBase)
+                  : redactedNameBase;
+              const interactive = isInteractiveRole(lowerRole);
+              const isModalHeader = !interactive && MODAL_ROLES.has(lowerRole) && name !== "";
+              const isStatusHeader = !interactive && lowerRole === "status" && name !== "";
+              const isModalText =
+                !interactive &&
+                !isSensitiveNode &&
+                nextInModal &&
+                (lowerRole === "heading" || role === "StaticText") &&
+                name !== "";
+              const isSuppressedStatic =
+                suppressCoveredStaticText && role === "StaticText" && !isSensitiveNode && !interactive;
+
+              if (isSuppressedStatic) {
+                markFbSuppressed(axNode);
                 return;
               }
-              const valueText = isSensitiveNode
-                ? REDACTED_VALUE
-                : this.redactor
-                  ? this.redactor.redactText(rawValueText)
-                  : rawValueText;
-              const disabledTag = isPropertyTruthy(axNode, "disabled") ? " [disabled]" : "";
-              const namePart = name !== "" ? ` ${JSON.stringify(name)}` : "";
-              const valuePart = valueText !== "" ? ` value=${JSON.stringify(valueText)}` : "";
-              const predictedPrefix = interactive ? `[@e${state.nextRefNum}] ` : "";
-              const lineText = `${"  ".repeat(depth)}${predictedPrefix}${role || "node"}${namePart}${valuePart}${disabledTag}`;
-              const plan = planFallbackEmission({
-                currentBytes: fbContentBytes,
-                lineCount: fbLines.length,
-                byteLimit: effectiveContentByteLimit,
-                useJsonEscaping,
-                doubleEscape: doubleEscapeBudget,
-                lastEmittedFrameId: fbLastEmittedFrameId,
-                frameId,
-                frameOrigin: frameEntry.origin,
-                headerDepth: block.baseDepth,
-                nodeLine: lineText,
-              });
-              if (!plan.fits) {
-                // Skip oversized candidate instead of aborting the pass so smaller controls still fit.
-                fbByteBudgetExhausted = true;
-              } else {
-                let allocatedRef: string | null = null;
-                if (interactive) {
-                  allocatedRef = await addRefEntry(
-                    {
-                      role: lowerRole || role,
-                      name,
-                      frameId,
-                      sessionId: block.sessionId,
-                      sessionIncarnation: frameEntry.sessionIncarnation,
-                      origin: frameEntry.origin,
-                      backendNodeId,
-                      nodeId: domMatch?.nodeId ?? null,
-                      premeasuredBox: null,
-                    },
-                    undefined,
-                    fbBundle,
-                  );
-                }
-                if (!interactive || allocatedRef !== null) {
-                  if (plan.headerLine !== null) {
-                    fbLines.push({ frameId, text: plan.headerLine, isNode: false });
+
+              const isModalContext = isModalHeader || isModalText;
+              const includeCandidate = interactive || isModalContext || isStatusHeader;
+              if (includeCandidate) {
+                let displayName = name;
+                let labelTruncated = false;
+                if (isModalContext && displayName !== "") {
+                  const ctxCap =
+                    maxLabelChars !== null
+                      ? Math.min(maxLabelChars, modalContextBudget.maxCharsPerLine)
+                      : modalContextBudget.maxCharsPerLine;
+                  const capped = capTextPreservingMasks(displayName, ctxCap, REDACTED_VALUE);
+                  displayName = capped.text;
+                  if (capped.truncated) {
+                    fbTextCapped = true;
+                    labelTruncated = true;
                   }
-                  fbLines.push(
-                    allocatedRef !== null
-                      ? { frameId, text: lineText, isNode: true, ref: allocatedRef }
-                      : { frameId, text: lineText, isNode: true },
-                  );
-                  fbContentBytes += plan.totalExtraBytes;
-                  fbLastEmittedFrameId = frameId;
-                  emittedAxKeys.add(axKey);
-                  fbNodeCount += 1;
-                  nextDepth = depth + 1;
+                } else if (
+                  maxLabelChars !== null &&
+                  displayName !== "" &&
+                  displayName !== REDACTED_VALUE
+                ) {
+                  const capped = capTextPreservingMasks(displayName, maxLabelChars, REDACTED_VALUE);
+                  displayName = capped.text;
+                  if (capped.truncated) {
+                    fbTextCapped = true;
+                    labelTruncated = true;
+                  }
                 }
+                let valueText = isSensitiveNode
+                  ? REDACTED_VALUE
+                  : this.redactor
+                    ? this.redactor.redactText(rawValueText)
+                    : rawValueText;
+                if (!isSensitiveNode && maxValueChars !== null && valueText !== "") {
+                  const cappedVal = capTextPreservingMasks(valueText, maxValueChars, REDACTED_VALUE);
+                  valueText = cappedVal.text;
+                  if (cappedVal.truncated) fbTextCapped = true;
+                }
+                const disabledTag = isPropertyTruthy(axNode, "disabled") ? " [disabled]" : "";
+                const isFocusedSelf = priority.shouldConsider && !nextInModal && !nextInStatus;
+                const tier: 1 | 2 | 3 | 4 =
+                  nextInModal && interactive
+                    ? isPropertyTruthy(axNode, "focused")
+                      ? 1
+                      : 2
+                    : isModalContext
+                      ? 3
+                      : 4;
+                const group: 1 | 2 = tier <= 3 ? 1 : 2;
+                const curPreorder = preorderSeq++;
+                frameLastPreorder.set(frameId, curPreorder);
+                const suppressedInnerBtn =
+                  interactive && !isSensitiveNode && domMatch !== undefined
+                    ? findIconButtonHostTarget(domMatch.node)
+                    : null;
+                const suppressedInnerButtonBackendId =
+                  typeof suppressedInnerBtn?.backendNodeId === "number"
+                    ? suppressedInnerBtn.backendNodeId
+                    : undefined;
+                const candidate: FallbackCandidate = {
+                  preorder: curPreorder,
+                  subOrder: 0,
+                  tier,
+                  group,
+                  isShadow: false,
+                  sessionId: block.sessionId,
+                  headerDepth: block.baseDepth,
+                  frameId,
+                  frameOrigin: frameEntry.origin,
+                  sessionIncarnation: frameEntry.sessionIncarnation,
+                  backendNodeId,
+                  nodeId: domMatch?.nodeId ?? null,
+                  role,
+                  lowerRole,
+                  name,
+                  displayName,
+                  valueText,
+                  disabledTag,
+                  depth,
+                  assignRef: interactive,
+                  interactive,
+                  isModalContext,
+                  isStatusPriority: isStatusHeader || (nextInStatus && !nextInModal),
+                  isFocusedPriority: isFocusedSelf,
+                  isSensitiveNode,
+                  ...(suppressedInnerButtonBackendId !== undefined
+                    ? { suppressedInnerButtonBackendId }
+                    : {}),
+                };
+                if (group === 1) {
+                  group1Candidates.push(candidate);
+                } else {
+                  group2Candidates.push(candidate);
+                }
+                seenFallbackAxKeys.add(axKey);
+                nextDepth = depth + 1;
+
+                const pruneCtxFb = {
+                  axById,
+                  rootFrameId: frameId,
+                  includeHidden,
+                  structuralContainerRoles: STRUCTURAL_CONTAINER_ROLES,
+                  isSensitiveNode: resolveIsSensitiveFb,
+                  isOverlayNode: resolveIsOverlayFb,
+                  getsRef: (childLower: string, childName: string) =>
+                    isInteractiveRole(childLower) ||
+                    (!interactiveOnly && isSemanticRefRole(childLower, childName)),
+                  resolveText: (raw: string) => {
+                    const sanitized = sanitizeOutgoingString(raw).trim();
+                    return this.redactor ? this.redactor.redactText(sanitized) : sanitized;
+                  },
+                };
+                if (isSensitiveNode) {
+                  markFbSuppressed(axNode);
+                  return;
+                }
+                if (
+                  !labelTruncated &&
+                  shouldPruneRedundantTextSubtree(axNode, role, name, isSensitiveNode, rawValueText, pruneCtxFb)
+                ) {
+                  markFbSuppressed(axNode);
+                  return;
+                }
+                childSuppress =
+                  !labelTruncated &&
+                  shouldSuppressCoveredStaticText(
+                    axNode,
+                    role,
+                    name,
+                    isSensitiveNode,
+                    rawValueText,
+                    pruneCtxFb,
+                  );
+              } else if (isSensitiveNode) {
+                markFbSuppressed(axNode);
+                return;
               }
             }
-          }
-          if (isSensitiveNode) return;
-          if (axNode.childIds) {
-            for (const cid of axNode.childIds) {
-              const child = axById.get(cid);
-              if (!child) continue;
-              await emitFallbackNode(
-                block,
-                axById,
-                child,
-                nextDepth,
-                frameId,
-                priority.propagateToChildren,
-                visited,
-              );
-              if (fbNodeBudgetExhausted) return;
+
+            if (isSensitiveNode) return;
+            if (axNode.childIds) {
+              for (const cid of axNode.childIds) {
+                const child = axById.get(cid);
+                if (!child) continue;
+                collectNode(child, nextDepth, frameId, nextInModal, nextInStatus, childSuppress);
+              }
             }
+          };
+
+          for (const rootAx of roots) {
+            collectNode(rootAx, block.baseDepth, block.defaultFrameId, false, false, false);
           }
+        }
+
+        const compareCandidates = (a: FallbackCandidate, b: FallbackCandidate): number =>
+          a.preorder !== b.preorder ? a.preorder - b.preorder : a.subOrder - b.subOrder;
+
+        const formatCandidateLine = (c: FallbackCandidate, predictedRefNum: number): string => {
+          const namePart = c.displayName !== "" ? ` ${JSON.stringify(c.displayName)}` : "";
+          const valuePart = c.valueText !== "" ? ` value=${JSON.stringify(c.valueText)}` : "";
+          const predictedPrefix = c.assignRef ? `[@e${predictedRefNum}] ` : "";
+          const shadowSuffix = c.isShadow ? " [shadow]" : "";
+          return `${"  ".repeat(c.depth)}${predictedPrefix}${c.role || "node"}${namePart}${valuePart}${c.disabledTag}${shadowSuffix}`;
         };
 
-        const runFallbackPass = async (priorityOnly: boolean): Promise<void> => {
-          for (const block of cachedAxBlocks) {
-            if (fbNodeBudgetExhausted) return;
-            const axById = new Map<string, CdpAxNode>();
-            const hasParent = new Set<string>();
-            for (const n of block.axNodes) {
-              axById.set(n.nodeId, n);
-              if (n.childIds) {
-                for (const cid of n.childIds) hasParent.add(cid);
-              }
+        const computeGroup1EmissionBytes = (
+          items: ReadonlyArray<FallbackCandidate>,
+        ): { fits: boolean; totalBytes: number; lineCount: number } => {
+          const ordered = [...items].sort(compareCandidates);
+          let bytes = 0;
+          let count = 0;
+          let lastFrame: string | null = null;
+          let refOffset = 0;
+          for (const item of ordered) {
+            const lineText = formatCandidateLine(item, state.nextRefNum + refOffset);
+            const plan = planFallbackEmission({
+              currentBytes: bytes,
+              lineCount: count,
+              byteLimit: effectiveContentByteLimit,
+              useJsonEscaping,
+              doubleEscape: doubleEscapeBudget,
+              lastEmittedFrameId: lastFrame,
+              frameId: item.frameId,
+              frameOrigin: item.frameOrigin,
+              headerDepth: item.headerDepth,
+              nodeLine: lineText,
+            });
+            if (!plan.fits) {
+              return { fits: false, totalBytes: bytes + plan.totalExtraBytes, lineCount: count };
             }
-            const roots = block.axNodes.filter(
-              (n) => !hasParent.has(n.nodeId) && (!n.parentId || !axById.has(n.parentId)),
+            bytes += plan.totalExtraBytes;
+            count += plan.headerLine !== null ? 2 : 1;
+            lastFrame = item.frameId;
+            if (item.assignRef) refOffset += 1;
+          }
+          return { fits: true, totalBytes: bytes, lineCount: count };
+        };
+
+        const emitCandidate = async (c: FallbackCandidate): Promise<boolean> => {
+          if (
+            c.suppressedInnerButtonBackendId !== undefined &&
+            getFbSessionSet(fbAttemptActionableBySession, c.sessionId).has(
+              c.suppressedInnerButtonBackendId,
+            )
+          ) {
+            return false;
+          }
+          if (fbNodeCount >= maxNodes) {
+            fbNodeBudgetExhausted = true;
+            return false;
+          }
+          const lineText = formatCandidateLine(c, state.nextRefNum);
+          const plan = planFallbackEmission({
+            currentBytes: fbContentBytes,
+            lineCount: fbLines.length,
+            byteLimit: effectiveContentByteLimit,
+            useJsonEscaping,
+            doubleEscape: doubleEscapeBudget,
+            lastEmittedFrameId: fbLastEmittedFrameId,
+            frameId: c.frameId,
+            frameOrigin: c.frameOrigin,
+            headerDepth: c.headerDepth,
+            nodeLine: lineText,
+          });
+          if (!plan.fits) {
+            fbByteBudgetExhausted = true;
+            return false;
+          }
+          let allocatedRef: string | null = null;
+          if (c.assignRef) {
+            allocatedRef = await addRefEntry(
+              {
+                role: c.lowerRole || c.role,
+                name: c.name,
+                frameId: c.frameId,
+                sessionId: c.sessionId,
+                sessionIncarnation: c.sessionIncarnation,
+                origin: c.frameOrigin,
+                backendNodeId: c.backendNodeId,
+                nodeId: c.nodeId,
+                premeasuredBox: c.premeasuredBox !== undefined ? c.premeasuredBox : null,
+                ...(c.premeasuredAncestorFrameDeps !== undefined
+                  ? { premeasuredAncestorFrameDeps: c.premeasuredAncestorFrameDeps }
+                  : {}),
+              },
+              undefined,
+              fbBundle,
             );
-            const visited = new Set<string>();
-            for (const rootAx of roots) {
-              await emitFallbackNode(
-                block,
-                axById,
-                rootAx,
-                block.baseDepth,
-                block.defaultFrameId,
-                !priorityOnly,
-                visited,
-              );
-              if (fbNodeBudgetExhausted) return;
+            if (allocatedRef === null) return false;
+          }
+          if (c.labelTruncated) fbTextCapped = true;
+          if (plan.headerLine !== null) {
+            fbLines.push({ frameId: c.frameId, text: plan.headerLine, isNode: false });
+          }
+          fbLines.push({
+            frameId: c.frameId,
+            text: lineText,
+            isNode: true,
+            ...(allocatedRef !== null ? { ref: allocatedRef } : {}),
+            priorityTier: c.tier,
+          });
+          fbContentBytes += plan.totalExtraBytes;
+          fbLastEmittedFrameId = c.frameId;
+          if (c.backendNodeId !== null) {
+            getFbSessionSet(fbAttemptEmittedBySession, c.sessionId).add(c.backendNodeId);
+            if (allocatedRef !== null && c.interactive) {
+              getFbSessionSet(fbAttemptActionableBySession, c.sessionId).add(c.backendNodeId);
             }
           }
+          if (c.suppressedInnerButtonBackendId !== undefined) {
+            getFbSessionSet(fbAttemptSuppressedBySession, c.sessionId).add(
+              c.suppressedInnerButtonBackendId,
+            );
+          }
+          fbNodeCount += 1;
+          return true;
         };
 
-        await runFallbackPass(true);
+        // Recover open-shadow candidates from cached session DOM (modal-first),
+        // respecting session-scoped emitted/suppressed backend IDs (e.g. 8003)
+        // and reusing shadowCache boxes/visibility/probe budget.
+        interface PendingShadowFb {
+          shadowSession: CachedShadowSession;
+          shadowNode: IndexedDomNode;
+          prepared: PreparedShadowCandidate;
+          shadowDepth: number;
+          frameEntry: FrameEntry;
+          preorder: number;
+          subOrder: number;
+        }
+        const pendingModalShadow: PendingShadowFb[] = [];
+        const pendingRestShadow: PendingShadowFb[] = [];
+        const shadowSubOrderByFrame = new Map<string, number>();
+        for (const shadowSession of cachedShadowSessions) {
+          if (!shadowSession.isSessionValid()) continue;
+          const allSessionNodes: IndexedDomNode[] = [];
+          for (const frameNodes of shadowSession.shadowCache.openShadowNodesByFrame.values()) {
+            for (const sNode of frameNodes) {
+              allSessionNodes.push(sNode);
+            }
+          }
+          const orderedNodes = orderShadowCandidates(allSessionNodes);
+          const shadowDepth = shadowSession.baseDepth + 1;
+          for (const shadowNode of orderedNodes) {
+            if (requestedFrameId !== null && shadowNode.frameId !== requestedFrameId) continue;
+            if (!isFrameAxComplete(shadowNode.frameId)) {
+              shadowIncomplete = true;
+              continue;
+            }
+            if (
+              !canRecoverShadowBackendId(
+                shadowNode.backendNodeId,
+                shadowSession.shadowCache,
+                getFbSessionSet(fbAttemptEmittedBySession, shadowSession.sessionId),
+                getFbSessionSet(fbAttemptSuppressedBySession, shadowSession.sessionId),
+              )
+            ) {
+              continue;
+            }
+            const frameEntry = state.framesById.get(shadowNode.frameId);
+            if (!frameEntry || !frameEntry.allowed || !this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) {
+              continue;
+            }
+            if (!includeHidden && shadowNode.inHiddenSubtree) continue;
+            if (shadowDepth > maxDepth) {
+              fbDepthLimited = true;
+              continue;
+            }
+            const prepared = prepareShadowCandidate(shadowNode, true);
+            if (!prepared) continue;
+            const nextSub = (shadowSubOrderByFrame.get(shadowNode.frameId) ?? 0) + 1;
+            shadowSubOrderByFrame.set(shadowNode.frameId, nextSub);
+            const anchorPreorder = frameLastPreorder.get(shadowNode.frameId) ?? preorderSeq;
+            const pending: PendingShadowFb = {
+              shadowSession,
+              shadowNode,
+              prepared,
+              shadowDepth,
+              frameEntry,
+              preorder: anchorPreorder,
+              subOrder: nextSub,
+            };
+            if (prepared.shadowTier <= 3) {
+              pendingModalShadow.push(pending);
+            } else {
+              pendingRestShadow.push(pending);
+            }
+          }
+        }
+
+        const resolvePendingShadowCandidate = async (
+          pending: PendingShadowFb,
+        ): Promise<FallbackCandidate | null | "budget_stop"> => {
+          const { shadowSession, shadowNode, prepared, shadowDepth, frameEntry } = pending;
+          if (!shadowSession.isSessionValid()) return null;
+          if (
+            !canRecoverShadowBackendId(
+              shadowNode.backendNodeId,
+              shadowSession.shadowCache,
+              getFbSessionSet(fbAttemptEmittedBySession, shadowSession.sessionId),
+              getFbSessionSet(fbAttemptSuppressedBySession, shadowSession.sessionId),
+            )
+          ) {
+            return null;
+          }
+          if (!this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) return null;
+
+          let boxRes: { box: BoundingBox; contentQuad: number[] } | null = null;
+          let premeasuredAncestorFrameDeps: AncestorFrameDependency[] | undefined;
+          if (!includeHidden) {
+            premeasuredAncestorFrameDeps =
+              shadowNode.frameId !== state.rootFrameId
+                ? this.collectAncestorFrameDeps(
+                    state,
+                    state.framesById.get(shadowNode.frameId)?.parentFrameId ?? null,
+                  )
+                : undefined;
+            const cachedBox =
+              shadowNode.backendNodeId !== null &&
+              shadowSession.shadowCache.boxCache.has(shadowNode.backendNodeId);
+            const cachedVisibility =
+              shadowNode.backendNodeId !== null &&
+              shadowSession.shadowCache.visibilityCache.has(shadowNode.backendNodeId);
+            if (cachedBox) {
+              boxRes = shadowSession.shadowCache.boxCache.get(shadowNode.backendNodeId!) ?? null;
+            } else {
+              if (
+                shadowProbeCount >= MAX_SHADOW_BOX_PROBES ||
+                shadowProbeElapsedMs >= MAX_SHADOW_PROBE_MS
+              ) {
+                shadowIncomplete = true;
+                return "budget_stop";
+              }
+              shadowProbeCount += 1;
+              const boxProbeStart = Date.now();
+              try {
+                boxRes = await this.getNodeBox(
+                  tabId,
+                  shadowSession.sessionId,
+                  shadowNode.backendNodeId,
+                  shadowNode.nodeId,
+                  attachmentGeneration,
+                  signal,
+                  cdp,
+                );
+              } finally {
+                shadowProbeElapsedMs += Math.max(0, Date.now() - boxProbeStart);
+              }
+              if (shadowNode.backendNodeId !== null) {
+                shadowSession.shadowCache.boxCache.set(shadowNode.backendNodeId, boxRes);
+              }
+            }
+            assertSnapshotDispatchValid();
+            if (!shadowSession.isSessionValid() || !this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) {
+              return null;
+            }
+            if (!boxRes || boxRes.box.width <= 0 || boxRes.box.height <= 0) {
+              return null;
+            }
+            let probeResult: ShadowProbeResult;
+            if (cachedVisibility) {
+              probeResult = shadowSession.shadowCache.visibilityCache.get(shadowNode.backendNodeId!)!;
+            } else {
+              if (shadowProbeElapsedMs >= MAX_SHADOW_PROBE_MS) {
+                shadowIncomplete = true;
+                return "budget_stop";
+              }
+              probeResult = await probeShadowVisibility(
+                shadowSession.sessionId,
+                shadowSession.shadowCache,
+                shadowNode.backendNodeId,
+                shadowNode.nodeId,
+              );
+            }
+            if (probeResult.modalSearchIncomplete) {
+              shadowIncomplete = true;
+            }
+            assertSnapshotDispatchValid();
+            if (!shadowSession.isSessionValid() || !this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) {
+              return null;
+            }
+            if (!probeResult.visible) {
+              return null;
+            }
+          }
+
+          return {
+            preorder: pending.preorder,
+            subOrder: pending.subOrder,
+            tier: prepared.shadowTier,
+            group: prepared.shadowTier <= 3 ? 1 : 2,
+            isShadow: true,
+            sessionId: shadowSession.sessionId,
+            headerDepth: shadowSession.baseDepth,
+            frameId: shadowNode.frameId,
+            frameOrigin: frameEntry.origin,
+            sessionIncarnation: frameEntry.sessionIncarnation,
+            backendNodeId: shadowNode.backendNodeId,
+            nodeId: shadowNode.nodeId,
+            role: prepared.role,
+            lowerRole: prepared.role,
+            name: prepared.name,
+            displayName: prepared.displayName,
+            valueText: prepared.sensitive ? REDACTED_VALUE : "",
+            disabledTag: "",
+            depth: shadowDepth,
+            assignRef: prepared.assignShadowRef,
+            interactive: prepared.interactive,
+            isModalContext: prepared.shadowTier === 3,
+            isStatusPriority: false,
+            isFocusedPriority: false,
+            isSensitiveNode: prepared.sensitive,
+            labelTruncated: prepared.labelTruncated,
+            premeasuredBox: boxRes,
+            premeasuredAncestorFrameDeps,
+          };
+        };
+
+        // Group 1 admission: Tier 1 -> Tier 2 (AX + modal shadow) -> Tier 3 (AX + modal shadow context).
+        const tier1 = group1Candidates.filter((c) => c.tier === 1);
+        const tier2 = group1Candidates.filter((c) => c.tier === 2);
+        const tier3 = group1Candidates.filter((c) => c.tier === 3);
+        const admittedGroup1: FallbackCandidate[] = [];
+        let simBytes = 0;
+        let simLines = 0;
+        let simNodes = 0;
+        let admissionNodeExhausted = false;
+        let admissionByteExhausted = false;
+        const MAX_CONSECUTIVE_GROUP1_REJECTS = 16;
+        let consecutiveGroup1Rejects = 0;
+        const tryAdmit = (c: FallbackCandidate): number | null => {
+          if (simNodes >= maxNodes) {
+            admissionNodeExhausted = true;
+            return null;
+          }
+          // Compute exact byte cost in final emission order so interleaved multi-frame
+          // Group 1 candidates never trigger an unexpected extra `# frame` header.
+          const check = computeGroup1EmissionBytes([...admittedGroup1, c]);
+          if (!check.fits) {
+            admissionByteExhausted = true;
+            consecutiveGroup1Rejects += 1;
+            return null;
+          }
+          consecutiveGroup1Rejects = 0;
+          const delta = check.totalBytes - simBytes;
+          simBytes = check.totalBytes;
+          simLines = check.lineCount;
+          simNodes += 1;
+          admittedGroup1.push(c);
+          if (c.suppressedInnerButtonBackendId !== undefined) {
+            getFbSessionSet(fbAttemptSuppressedBySession, c.sessionId).add(
+              c.suppressedInnerButtonBackendId,
+            );
+          }
+          return delta;
+        };
+        for (const c of tier1) {
+          if (consecutiveGroup1Rejects >= MAX_CONSECUTIVE_GROUP1_REJECTS) break;
+          tryAdmit(c);
+          if (admissionNodeExhausted) break;
+        }
+        if (!admissionNodeExhausted && consecutiveGroup1Rejects < MAX_CONSECUTIVE_GROUP1_REJECTS) {
+          for (const c of tier2) {
+            if (consecutiveGroup1Rejects >= MAX_CONSECUTIVE_GROUP1_REJECTS) break;
+            tryAdmit(c);
+            if (admissionNodeExhausted) break;
+          }
+        }
+        const pendingModalShadowTier3: PendingShadowFb[] = [];
+        for (const pending of pendingModalShadow) {
+          if (pending.prepared.shadowTier === 2) {
+            if (simNodes >= maxNodes) {
+              admissionNodeExhausted = true;
+              shadowIncomplete = true;
+              break;
+            }
+            if (consecutiveGroup1Rejects >= MAX_CONSECUTIVE_GROUP1_REJECTS) {
+              shadowIncomplete = true;
+              break;
+            }
+            const resolved = await resolvePendingShadowCandidate(pending);
+            if (resolved === "budget_stop") break;
+            if (resolved) tryAdmit(resolved);
+          } else {
+            pendingModalShadowTier3.push(pending);
+          }
+        }
+        let modalCtxLines = 0;
+        let modalCtxBytes = 0;
+        for (const c of tier3) {
+          if (simNodes >= maxNodes) {
+            admissionNodeExhausted = true;
+            break;
+          }
+          if (modalCtxLines >= modalContextBudget.maxLines) {
+            fbTextCapped = true;
+            break;
+          }
+          if (consecutiveGroup1Rejects >= MAX_CONSECUTIVE_GROUP1_REJECTS) {
+            fbTextCapped = true;
+            break;
+          }
+          const nodeOnlyBytes = computeLineExtraBytes(
+            simLines > 0,
+            formatCandidateLine(c, state.nextRefNum),
+            useJsonEscaping,
+            doubleEscapeBudget,
+          );
+          if (modalCtxBytes + nodeOnlyBytes > modalContextBudget.maxBytes) {
+            fbTextCapped = true;
+            continue;
+          }
+          const used = tryAdmit(c);
+          if (used !== null) {
+            modalCtxLines += 1;
+            modalCtxBytes += nodeOnlyBytes;
+          }
+        }
+        for (const pending of pendingModalShadowTier3) {
+          if (simNodes >= maxNodes) {
+            admissionNodeExhausted = true;
+            shadowIncomplete = true;
+            break;
+          }
+          if (modalCtxLines >= modalContextBudget.maxLines) {
+            fbTextCapped = true;
+            break;
+          }
+          if (consecutiveGroup1Rejects >= MAX_CONSECUTIVE_GROUP1_REJECTS) {
+            fbTextCapped = true;
+            break;
+          }
+          const resolved = await resolvePendingShadowCandidate(pending);
+          if (resolved === "budget_stop") break;
+          if (!resolved) continue;
+          const nodeOnlyBytes = computeLineExtraBytes(
+            simLines > 0,
+            formatCandidateLine(resolved, state.nextRefNum),
+            useJsonEscaping,
+            doubleEscapeBudget,
+          );
+          if (modalCtxBytes + nodeOnlyBytes > modalContextBudget.maxBytes) {
+            fbTextCapped = true;
+            continue;
+          }
+          const used = tryAdmit(resolved);
+          if (used !== null) {
+            modalCtxLines += 1;
+            modalCtxBytes += nodeOnlyBytes;
+          }
+        }
+        // Emit admitted Group 1 items in preorder so modal reads dialog -> heading -> StaticText -> buttons.
+        admittedGroup1.sort(compareCandidates);
+        for (const c of admittedGroup1) {
+          await emitCandidate(c);
+          if (fbNodeCount >= maxNodes) {
+            fbNodeBudgetExhausted = true;
+            break;
+          }
+        }
+        if (admissionNodeExhausted) fbNodeBudgetExhausted = true;
+        if (admissionByteExhausted) fbByteBudgetExhausted = true;
+
+        // Group 2 (Tier 4): priority (status / focused non-modal) first, then remaining AX interactive, then non-modal shadow.
         if (!fbNodeBudgetExhausted) {
-          await runFallbackPass(false);
+          const g2Priority = group2Candidates.filter((c) => c.isStatusPriority || c.isFocusedPriority);
+          const g2Rest = group2Candidates.filter((c) => !c.isStatusPriority && !c.isFocusedPriority);
+          for (const c of g2Priority) {
+            await emitCandidate(c);
+            if (fbNodeBudgetExhausted) break;
+          }
+          if (!fbNodeBudgetExhausted) {
+            for (const c of g2Rest) {
+              await emitCandidate(c);
+              if (fbNodeBudgetExhausted) break;
+            }
+          }
+          if (!fbNodeBudgetExhausted && !fbByteBudgetExhausted) {
+            for (const pending of pendingRestShadow) {
+              if (fbNodeCount >= maxNodes) {
+                fbNodeBudgetExhausted = true;
+                shadowIncomplete = true;
+                break;
+              }
+              const resolved = await resolvePendingShadowCandidate(pending);
+              if (resolved === "budget_stop") break;
+              if (!resolved) continue;
+              const emitted = await emitCandidate(resolved);
+              if (!emitted && (fbNodeBudgetExhausted || fbByteBudgetExhausted)) {
+                shadowIncomplete = true;
+                break;
+              }
+            }
+          } else if (pendingRestShadow.length > 0) {
+            shadowIncomplete = true;
+          }
+        } else if (pendingRestShadow.length > 0) {
+          shadowIncomplete = true;
         }
 
         if (fbNodeCount === 0) {
@@ -6115,26 +7425,11 @@ export class TargetResolver implements ActionTargetResolverPort {
         nodeBudgetExhausted = fbNodeBudgetExhausted;
         byteBudgetExhausted = fbByteBudgetExhausted;
         depthLimited = depthLimited || fbDepthLimited;
-        textCapped = false;
+        textCapped = fbTextCapped;
         return true;
       };
 
-      if (
-        inlineFallbackInteractive &&
-        (byteBudgetExhausted || nodeBudgetExhausted) &&
-        cachedAxBlocks.length > 0
-      ) {
-        await rebuildInteractiveFallback();
-      }
-
-      // Fence before persisting high-water mark, and repeat FULL fence after persist
-      // immediately before atomically publishing the ref maps.
-      assertSnapshotDispatchValid();
-      await raceWithSignal(
-        this.recordRefCounterHighWater(tabId, attachmentGeneration, state.nextRefNum),
-        signal,
-      );
-      assertSnapshotDispatchValid();
+      let finalLines = lines;
 
       const applyChangedFramesFilter = (): void => {
         if (requestedFrameId !== null) return;
@@ -6187,22 +7482,21 @@ export class TargetResolver implements ActionTargetResolverPort {
         }
       };
 
-      let finalLines = lines;
-      applyChangedFramesFilter();
-
-      for (const entry of visibleRefs) {
-        if (
-          (entry.sessionId !== null &&
-            entry.boundingBox !== undefined &&
-            !this.isGeometryChainValid(state, entry.sessionId, geometryBySessionId)) ||
-          (entry.ancestorFrameDeps !== undefined &&
-            !this.areAncestorFramesValid(state, entry.ancestorFrameDeps))
-        ) {
-          delete entry.boundingBox;
-          delete entry.geometryDeps;
-          delete entry.ancestorFrameDeps;
+      const validateCachedGeometry = (): void => {
+        for (const entry of visibleRefs) {
+          if (
+            (entry.sessionId !== null &&
+              entry.boundingBox !== undefined &&
+              !this.isGeometryChainValid(state, entry.sessionId, geometryBySessionId)) ||
+            (entry.ancestorFrameDeps !== undefined &&
+              !this.areAncestorFramesValid(state, entry.ancestorFrameDeps))
+          ) {
+            delete entry.boundingBox;
+            delete entry.geometryDeps;
+            delete entry.ancestorFrameDeps;
+          }
         }
-      }
+      };
 
       const buildFinalContent = (
         lineItems: ReadonlyArray<{ text: string }>,
@@ -6224,7 +7518,126 @@ export class TargetResolver implements ActionTargetResolverPort {
           ? doubleEscapedInnerBytes(text)
           : Math.max(0, utf8ByteLength(JSON.stringify(text)) - 2);
 
-      let finalized = buildFinalContent(finalLines);
+      const reconcileRefsWithFinalLines = (): void => {
+        const keptRefs = new Set<string>();
+        for (const line of finalLines) {
+          if (line.ref !== undefined) keptRefs.add(line.ref);
+        }
+        refsMeta = refsMeta.filter((entry) => keptRefs.has(entry.ref));
+        visibleRefs = visibleRefs.filter((entry) => keptRefs.has(entry.ref));
+        for (const ref of Array.from(refMap.keys())) {
+          if (!keptRefs.has(ref)) {
+            refMap.delete(ref);
+          }
+        }
+        nodeCount = finalLines.filter((entry) => entry.isNode).length;
+      };
+
+      const isFrameHeaderLine = (item: { isNode: boolean; text: string }): boolean =>
+        !item.isNode && item.text.trimStart().startsWith("# frame ");
+
+      const stripOrphanFrameHeaders = (
+        items: ReadonlyArray<{
+          frameId: string;
+          text: string;
+          isNode: boolean;
+          ref?: string;
+          priorityTier?: 1 | 2 | 3 | 4;
+        }>,
+      ): Array<{
+        frameId: string;
+        text: string;
+        isNode: boolean;
+        ref?: string;
+        priorityTier?: 1 | 2 | 3 | 4;
+      }> => {
+        const result: Array<(typeof items)[number]> = [];
+        for (let idx = items.length - 1; idx >= 0; idx -= 1) {
+          const cur = items[idx]!;
+          if (isFrameHeaderLine(cur)) {
+            const nextKept = result.length > 0 ? result[result.length - 1]! : undefined;
+            if (!nextKept || isFrameHeaderLine(nextKept)) {
+              continue;
+            }
+          }
+          result.push(cur);
+        }
+        result.reverse();
+        return result;
+      };
+
+      const persistRefHighWaterIfNeeded = async (): Promise<void> => {
+        if (state.nextRefNum !== lastPersistedRefNum) {
+          assertSnapshotDispatchValid();
+          await raceWithSignal(
+            this.recordRefCounterHighWater(tabId, attachmentGeneration, state.nextRefNum),
+            signal,
+          );
+          lastPersistedRefNum = state.nextRefNum;
+        }
+        assertSnapshotDispatchValid();
+      };
+
+      const preparePostFallbackContent = async (): Promise<{
+        content: SnapshotOutput["content"];
+        truncated: boolean;
+      }> => {
+        await persistRefHighWaterIfNeeded();
+        finalLines = lines;
+        applyChangedFramesFilter();
+        validateCachedGeometry();
+        return buildFinalContent(finalLines);
+      };
+
+      const trimFinalLinesToBudget = (
+        initialOut: { content: SnapshotOutput["content"]; truncated: boolean },
+      ): { content: SnapshotOutput["content"]; truncated: boolean } => {
+        let out = initialOut;
+        if (
+          maxSerializedContentBytes !== null &&
+          finalLines.length > 0 &&
+          escapedInnerBytes(out.content.content) > maxSerializedContentBytes
+        ) {
+          byteBudgetExhausted = true;
+          const baseLines = [...finalLines];
+          const deleted = new Set<number>();
+          let kept = baseLines;
+          const dropOrder = [
+            (item: (typeof baseLines)[number]) =>
+              item.isNode && (item.priorityTier === undefined || item.priorityTier === 4),
+            (item: (typeof baseLines)[number]) => item.isNode && item.priorityTier === 3,
+            (item: (typeof baseLines)[number]) => item.isNode && item.priorityTier === 2,
+            (item: (typeof baseLines)[number]) => item.isNode && item.priorityTier === 1,
+            () => true,
+          ];
+          for (const predicate of dropOrder) {
+            for (let idx = baseLines.length - 1; idx >= 0; idx -= 1) {
+              if (escapedInnerBytes(out.content.content) <= maxSerializedContentBytes) break;
+              if (deleted.has(idx)) continue;
+              const item = baseLines[idx];
+              if (!item || !predicate(item)) continue;
+              deleted.add(idx);
+              kept = stripOrphanFrameHeaders(baseLines.filter((_line, lineIdx) => !deleted.has(lineIdx)));
+              out = buildFinalContent(kept);
+            }
+            if (escapedInnerBytes(out.content.content) <= maxSerializedContentBytes) break;
+          }
+          finalLines = kept;
+          reconcileRefsWithFinalLines();
+          out = buildFinalContent(finalLines);
+        }
+        return out;
+      };
+
+      if (
+        inlineFallbackInteractive &&
+        (byteBudgetExhausted || nodeBudgetExhausted) &&
+        cachedAxBlocks.length > 0
+      ) {
+        await rebuildInteractiveFallback();
+      }
+
+      let finalized = await preparePostFallbackContent();
       if (
         inlineFallbackInteractive &&
         !fallbackTriggered &&
@@ -6233,57 +7646,12 @@ export class TargetResolver implements ActionTargetResolverPort {
         escapedInnerBytes(finalized.content.content) > maxSerializedContentBytes &&
         cachedAxBlocks.length > 0
       ) {
-        const preFallbackNextRef = state.nextRefNum;
         const committedFallback = await rebuildInteractiveFallback();
-        if (state.nextRefNum !== preFallbackNextRef) {
-          assertSnapshotDispatchValid();
-          await raceWithSignal(
-            this.recordRefCounterHighWater(tabId, attachmentGeneration, state.nextRefNum),
-            signal,
-          );
-          assertSnapshotDispatchValid();
-        }
-        if (committedFallback) {
-          finalLines = lines;
-          applyChangedFramesFilter();
-          finalized = buildFinalContent(finalLines);
+        if (committedFallback || state.nextRefNum !== lastPersistedRefNum) {
+          finalized = await preparePostFallbackContent();
         }
       }
-      if (
-        maxSerializedContentBytes !== null &&
-        finalLines.length > 0 &&
-        escapedInnerBytes(finalized.content.content) > maxSerializedContentBytes
-      ) {
-        byteBudgetExhausted = true;
-        let lo = 0;
-        let hi = finalLines.length;
-        while (lo < hi) {
-          const mid = Math.ceil((lo + hi) / 2);
-          const candidate = buildFinalContent(finalLines.slice(0, mid));
-          if (escapedInnerBytes(candidate.content.content) <= maxSerializedContentBytes) {
-            lo = mid;
-          } else {
-            hi = mid - 1;
-          }
-        }
-        const droppedRefs = new Set<string>();
-        for (let i = lo; i < finalLines.length; i += 1) {
-          const ref = finalLines[i]?.ref;
-          if (ref !== undefined) {
-            droppedRefs.add(ref);
-          }
-        }
-        finalLines = finalLines.slice(0, lo);
-        if (droppedRefs.size > 0) {
-          refsMeta = refsMeta.filter((entry) => !droppedRefs.has(entry.ref));
-          visibleRefs = visibleRefs.filter((entry) => !droppedRefs.has(entry.ref));
-          for (const ref of droppedRefs) {
-            refMap.delete(ref);
-          }
-        }
-        nodeCount = finalLines.filter((entry) => entry.isNode).length;
-        finalized = buildFinalContent(finalLines);
-      }
+      finalized = trimFinalLinesToBudget(finalized);
 
       const preparedSnapshotPublishSeq = state.snapshotPublishSeq;
       const preparedFrameIdentityRev = state.frameIdentityRevision;
@@ -6325,6 +7693,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         byteBudgetExhausted ||
         textCapped ||
         fallbackTriggered ||
+        shadowIncomplete ||
         finalized.truncated;
 
       return {
@@ -7064,6 +8433,7 @@ export class TargetResolver implements ActionTargetResolverPort {
               matchOffset?: unknown;
               matchLength?: unknown;
               contextComplete?: unknown;
+              overflow?: unknown;
             }
           | undefined;
         if (
@@ -7072,6 +8442,10 @@ export class TargetResolver implements ActionTargetResolverPort {
           typeof value.matched !== "boolean" ||
           typeof value.snippet !== "string"
         ) {
+          incomplete = true;
+          continue;
+        }
+        if (value.overflow === true && !value.matched) {
           incomplete = true;
           continue;
         }
@@ -7248,6 +8622,23 @@ export class TargetResolver implements ActionTargetResolverPort {
     };
   }
 
+  private parseTextEvalValue(value: unknown): { text: string; overflow: boolean } | null {
+    if (typeof value === "string") {
+      return { text: value, overflow: false };
+    }
+    if (
+      typeof value === "object" &&
+      value !== null &&
+      typeof (value as { text?: unknown }).text === "string"
+    ) {
+      return {
+        text: (value as { text: string }).text,
+        overflow: (value as { overflow?: unknown }).overflow === true,
+      };
+    }
+    return null;
+  }
+
   private async readTextForBackendNode(
     tabId: number,
     sessionId: string | null,
@@ -7257,7 +8648,7 @@ export class TargetResolver implements ActionTargetResolverPort {
     signal?: AbortSignal,
     onAfterResolve?: () => void,
     cdp?: CdpPort,
-  ): Promise<string> {
+  ): Promise<{ text: string; overflow: boolean }> {
     throwIfAborted(signal);
     const port = cdp ?? this.debuggerTransport;
     const resolveParams: Record<string, unknown> = {};
@@ -7317,8 +8708,9 @@ export class TargetResolver implements ActionTargetResolverPort {
       try {
         onAfterResolve();
       } catch (err) {
+        const releaseSignal = signal?.aborted ? AbortSignal.timeout(500) : signal;
         await port
-          .sendCommand(target, "Runtime.releaseObject", { objectId }, attachmentGeneration, signal)
+          .sendCommand(target, "Runtime.releaseObject", { objectId }, attachmentGeneration, releaseSignal)
           .catch(() => undefined);
         throw err;
       }
@@ -7337,7 +8729,10 @@ export class TargetResolver implements ActionTargetResolverPort {
         attachmentGeneration,
         signal,
       );
-      if (callRes?.exceptionDetails || typeof callRes?.result?.value !== "string") {
+      const parsed = !callRes?.exceptionDetails
+        ? this.parseTextEvalValue(callRes?.result?.value)
+        : null;
+      if (!parsed) {
         throw new PolicyError(
           makeProtocolError(
             "CDP_COMMAND_FAILED",
@@ -7347,10 +8742,11 @@ export class TargetResolver implements ActionTargetResolverPort {
           ),
         );
       }
-      return callRes.result.value;
+      return parsed;
     } finally {
+      const releaseSignal = signal?.aborted ? AbortSignal.timeout(500) : signal;
       await port
-        .sendCommand(target, "Runtime.releaseObject", { objectId }, attachmentGeneration, signal)
+        .sendCommand(target, "Runtime.releaseObject", { objectId }, attachmentGeneration, releaseSignal)
         .catch(() => undefined);
     }
   }
@@ -7402,6 +8798,7 @@ export class TargetResolver implements ActionTargetResolverPort {
 
     let origin: string;
     let rawText: string;
+    let textOverflow: boolean;
     let ancestryFence: AncestryFence | undefined;
     let verifiedTarget:
       | { targetFrame: FrameEntry; baselineChildRev: number; ancestryFence: AncestryFence }
@@ -7484,7 +8881,7 @@ export class TargetResolver implements ActionTargetResolverPort {
       ancestryFence = this.captureAncestryFence(state, resolved.frameId);
       const refFence = ancestryFence;
       origin = frame.origin;
-      rawText = await this.readTextForBackendNode(
+      const nodeTextRes = await this.readTextForBackendNode(
         tabId,
         resolved.sessionId,
         resolved.backendNodeId,
@@ -7494,6 +8891,8 @@ export class TargetResolver implements ActionTargetResolverPort {
         () => this.assertAncestryFence(state, refFence),
         cdp,
       );
+      rawText = nodeTextRes.text;
+      textOverflow = nodeTextRes.overflow;
     } else if (options.target?.type === "coords") {
       if (options.target.expectedDocumentGeneration !== documentGeneration) {
         throw new PolicyError(
@@ -7586,7 +8985,7 @@ export class TargetResolver implements ActionTargetResolverPort {
       }
       const coordsFence = ancestryFence;
       origin = hitFrame.origin;
-      rawText = await this.readTextForBackendNode(
+      const nodeTextRes = await this.readTextForBackendNode(
         tabId,
         null,
         typeof loc?.backendNodeId === "number" ? loc.backendNodeId : null,
@@ -7596,6 +8995,8 @@ export class TargetResolver implements ActionTargetResolverPort {
         () => this.assertAncestryFence(state, coordsFence),
         cdp,
       );
+      rawText = nodeTextRes.text;
+      textOverflow = nodeTextRes.overflow;
     } else if (requestedFrameId !== null && verifiedTarget) {
       const targetFrame = verifiedTarget.targetFrame;
       ancestryFence = verifiedTarget.ancestryFence;
@@ -7628,8 +9029,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         this.assertAncestryFence(state, ancestryFence);
       }
       const evalParams: Record<string, unknown> = {
-        expression:
-          "document.body ? (document.body.innerText || document.body.textContent || '') : (document.documentElement?.textContent || '')",
+        expression: buildPageReadTextExpression(),
         returnByValue: true,
       };
       if (contextId !== undefined) {
@@ -7642,7 +9042,10 @@ export class TargetResolver implements ActionTargetResolverPort {
         attachmentGeneration,
         signal,
       );
-      if (evalRes?.exceptionDetails || typeof evalRes?.result?.value !== "string") {
+      const parsed = !evalRes?.exceptionDetails
+        ? this.parseTextEvalValue(evalRes?.result?.value)
+        : null;
+      if (!parsed) {
         throw new PolicyError(
           makeProtocolError(
             "CDP_COMMAND_FAILED",
@@ -7652,21 +9055,24 @@ export class TargetResolver implements ActionTargetResolverPort {
           ),
         );
       }
-      rawText = evalRes.result.value;
+      rawText = parsed.text;
+      textOverflow = parsed.overflow;
     } else {
       origin = rootFrame.origin;
       const evalRes = await port.sendCommand<CdpRuntimeEvalResult>(
         makeTarget(tabId, null),
         "Runtime.evaluate",
         {
-          expression:
-            "document.body ? (document.body.innerText || document.body.textContent || '') : (document.documentElement?.textContent || '')",
+          expression: buildPageReadTextExpression(),
           returnByValue: true,
         },
         attachmentGeneration,
         signal,
       );
-      if (evalRes?.exceptionDetails || typeof evalRes?.result?.value !== "string") {
+      const parsed = !evalRes?.exceptionDetails
+        ? this.parseTextEvalValue(evalRes?.result?.value)
+        : null;
+      if (!parsed) {
         throw new PolicyError(
           makeProtocolError(
             "CDP_COMMAND_FAILED",
@@ -7676,7 +9082,8 @@ export class TargetResolver implements ActionTargetResolverPort {
           ),
         );
       }
-      rawText = evalRes.result.value;
+      rawText = parsed.text;
+      textOverflow = parsed.overflow;
     }
 
     // Fence before returning content so mid-read navigations never leak stale data.
@@ -7702,7 +9109,7 @@ export class TargetResolver implements ActionTargetResolverPort {
       tabId,
       documentGeneration,
       content: wrapped.content,
-      truncated: wrapped.truncated,
+      truncated: wrapped.truncated || textOverflow,
       byteLength: wrapped.byteLength,
     };
   }

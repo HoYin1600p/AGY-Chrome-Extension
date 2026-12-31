@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import type {
   DialogInfo,
@@ -2598,5 +2599,902 @@ describe("OPT-3 safe navigation auto-follow", () => {
       "dialog_active",
     );
     expect(dialogWins.publish).not.toHaveBeenCalled();
+  });
+});
+
+describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
+  interface FakeNode {
+    nodeType: number;
+    tagName?: string;
+    parentNode: FakeNode | null;
+    host?: FakeElement;
+    children: FakeElement[];
+    childNodes: FakeNode[];
+    shadowRoot: FakeShadowRoot | null;
+    getAttribute(name: string): string | null;
+    hasAttribute(name: string): boolean;
+    setAttribute(name: string, value: string): void;
+    matches(selector: string): boolean;
+    appendChild<T extends FakeNode>(child: T): T;
+    attachShadow(): FakeShadowRoot;
+  }
+
+  type FakeElement = FakeNode & { nodeType: 1; tagName: string };
+  type FakeShadowRoot = FakeNode & { nodeType: 11; host: FakeElement };
+
+  function makeFakeElement(tag: string, attrs: Record<string, string> = {}): FakeElement {
+    const attrMap = new Map<string, string>(
+      Object.entries(attrs).map(([k, v]) => [k.toLowerCase(), v]),
+    );
+    const el: FakeElement = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      parentNode: null,
+      children: [],
+      childNodes: [],
+      shadowRoot: null,
+      getAttribute(name: string) {
+        return attrMap.get(name.toLowerCase()) ?? null;
+      },
+      hasAttribute(name: string) {
+        return attrMap.has(name.toLowerCase());
+      },
+      setAttribute(name: string, value: string) {
+        attrMap.set(name.toLowerCase(), value);
+      },
+      matches(_selector: string) {
+        if (el.tagName === "DIALOG" && el.hasAttribute("open")) return true;
+        const role = el.getAttribute("role");
+        if (role === "dialog" || role === "alertdialog") return true;
+        if (el.getAttribute("aria-modal") === "true") return true;
+        return false;
+      },
+      appendChild<T extends FakeNode>(child: T): T {
+        child.parentNode = el;
+        el.childNodes.push(child);
+        if (child.nodeType === 1) {
+          el.children.push(child as FakeElement);
+        }
+        return child;
+      },
+      attachShadow(): FakeShadowRoot {
+        const sr: FakeShadowRoot = {
+          nodeType: 11,
+          parentNode: null,
+          host: el,
+          children: [],
+          childNodes: [],
+          shadowRoot: null,
+          getAttribute: () => null,
+          hasAttribute: () => false,
+          setAttribute: () => {},
+          matches: () => false,
+          appendChild<T extends FakeNode>(child: T): T {
+            child.parentNode = sr;
+            sr.childNodes.push(child);
+            if (child.nodeType === 1) {
+              sr.children.push(child as FakeElement);
+            }
+            return child;
+          },
+          attachShadow() {
+            throw new Error("cannot attachShadow on shadowRoot");
+          },
+        };
+        el.shadowRoot = sr;
+        return sr;
+      },
+    };
+    return el;
+  }
+
+  function createFakeDom() {
+    const documentElement = makeFakeElement("html");
+    const body = makeFakeElement("body");
+    documentElement.appendChild(body);
+    const collectMatches = (root: FakeElement, out: FakeElement[]) => {
+      for (const child of root.children) {
+        if (child.matches("")) out.push(child);
+        collectMatches(child, out);
+      }
+    };
+    const doc = {
+      documentElement,
+      body,
+      querySelectorAll(_selector: string): FakeElement[] {
+        const out: FakeElement[] = [];
+        collectMatches(body, out);
+        return out;
+      },
+    };
+    return { document: doc, documentElement, body };
+  }
+
+  async function extractSettleExpression(quietMs: number, maxSettleMs: number): Promise<string> {
+    const cdp = makeFakeCdpPort(async (_target, method) => {
+      if (method === "Page.createIsolatedWorld") {
+        return { executionContextId: 1 };
+      }
+      return { result: { value: { settled: true } } };
+    });
+    await waitForDomQuiet({
+      tabId: 10,
+      cdp: cdp.port,
+      attachmentGeneration: "1",
+      frameId: "root",
+      signal: new AbortController().signal,
+      remainingMs: maxSettleMs + 100,
+      config: { quietMs, maxSettleMs },
+    });
+    const evalCall = cdp.calls.find((c) => c.method === "Runtime.evaluate");
+    expect(evalCall?.params?.expression).toBeTypeOf("string");
+    return String(evalCall?.params?.expression);
+  }
+
+  function runSettleExpression(
+    expression: string,
+    dom: ReturnType<typeof createFakeDom>,
+    opts: { onObserveShadow?: () => void } = {},
+  ) {
+    let now = 0;
+    let nextTimerId = 1;
+    const timers = new Map<number, { fireAt: number; fn: () => void; delay: number }>();
+    const scheduledLog: Array<{ id: number; delay: number; atShadowObservedCount: number }> = [];
+    const observers: Array<{
+      callback: (records?: Array<Record<string, unknown>>) => void;
+      observedTargets: FakeNode[];
+      disconnected: boolean;
+      disconnectCount: number;
+    }> = [];
+    let shadowObservedCount = 0;
+
+    class FakeMutationObserver {
+      callback: (records?: Array<Record<string, unknown>>) => void;
+      record: {
+        callback: (records?: Array<Record<string, unknown>>) => void;
+        observedTargets: FakeNode[];
+        disconnected: boolean;
+        disconnectCount: number;
+      };
+      constructor(cb: (records?: Array<Record<string, unknown>>) => void) {
+        this.callback = cb;
+        this.record = {
+          callback: cb,
+          observedTargets: [],
+          disconnected: false,
+          disconnectCount: 0,
+        };
+        observers.push(this.record);
+      }
+      observe(target: FakeNode) {
+        this.record.observedTargets.push(target);
+        if (target.nodeType === 11) {
+          shadowObservedCount += 1;
+          opts.onObserveShadow?.();
+        }
+      }
+      disconnect() {
+        this.record.disconnected = true;
+        this.record.disconnectCount += 1;
+      }
+    }
+
+    const context = vm.createContext({
+      document: dom.document,
+      MutationObserver: FakeMutationObserver,
+      WeakSet,
+      setTimeout(fn: () => void, delay: number) {
+        const id = nextTimerId++;
+        const ms = Number.isFinite(delay) ? Math.max(0, delay) : 0;
+        timers.set(id, { fireAt: now + ms, fn, delay: ms });
+        scheduledLog.push({ id, delay: ms, atShadowObservedCount: shadowObservedCount });
+        return id;
+      },
+      clearTimeout(id: number) {
+        timers.delete(id);
+      },
+    });
+
+    const promise = vm.runInContext(expression, context) as Promise<{ settled: boolean }>;
+
+    async function advanceBy(ms: number) {
+      const targetTime = now + ms;
+      while (true) {
+        let earliestId: number | null = null;
+        let earliestFire = Infinity;
+        for (const [id, entry] of timers) {
+          if (entry.fireAt <= targetTime && entry.fireAt < earliestFire) {
+            earliestFire = entry.fireAt;
+            earliestId = id;
+          }
+        }
+        if (earliestId === null) break;
+        const entry = timers.get(earliestId)!;
+        timers.delete(earliestId);
+        now = entry.fireAt;
+        entry.fn();
+        await Promise.resolve();
+      }
+      now = targetTime;
+      await Promise.resolve();
+    }
+
+    function emitOn(target: FakeNode, records: Array<Record<string, unknown>>) {
+      for (const obs of observers) {
+        if (!obs.disconnected && obs.observedTargets.includes(target)) {
+          obs.callback(records);
+        }
+      }
+    }
+
+    function emitAny(records: Array<Record<string, unknown>>) {
+      for (const obs of observers) {
+        if (!obs.disconnected) {
+          obs.callback(records);
+        }
+      }
+    }
+
+    return {
+      promise,
+      observers,
+      scheduledLog,
+      activeTimerCount: () => timers.size,
+      advanceBy,
+      emitOn,
+      emitAny,
+    };
+  }
+
+  it("installs maxTimer before shadow discovery and avoids forbidden bundle patterns", async () => {
+    const expr = await extractSettleExpression(100, 400);
+    expect(expr).not.toMatch(/(?<![A-Za-z0-9_$.])import\s*\(/);
+    expect(expr).not.toMatch(/(?<![A-Za-z0-9_$.])eval\s*\(/);
+    expect(expr).not.toMatch(/\bnew\s+Function\s*\(/);
+    expect(expr).toContain("MAX_SHADOW_ROOTS = 512");
+    expect(expr).toContain("MAX_SCAN_NODES = 50000");
+    expect(expr).toContain("MAX_DISCOVERY_MS = 20");
+    expect(expr).toContain("MAX_BATCH_SCAN_NODES = 256");
+    expect(expr).toContain("MAX_SHADOW_DEPTH = 12");
+    expect(expr).toContain("MAX_MODAL_CANDIDATES = 32");
+
+    const dom = createFakeDom();
+    const host = makeFakeElement("div");
+    host.attachShadow();
+    dom.body.appendChild(host);
+
+    const h = runSettleExpression(expr, dom);
+    expect(h.scheduledLog[0]).toMatchObject({ delay: 400, atShadowObservedCount: 0 });
+    expect(h.observers).toHaveLength(1);
+    expect(h.observers[0]!.observedTargets).toContain(host.shadowRoot);
+
+    await h.advanceBy(100);
+    expect(await h.promise).toEqual({ settled: true });
+    expect(h.observers[0]!.disconnectCount).toBe(1);
+    expect(h.activeTimerCount()).toBe(0);
+  });
+
+  it("resets quiet timer on mutations inside an existing open shadow root and settles when quiet", async () => {
+    const expr = await extractSettleExpression(100, 500);
+    const dom = createFakeDom();
+    const host = makeFakeElement("custom-panel");
+    const sr = host.attachShadow();
+    const inner = makeFakeElement("span");
+    sr.appendChild(inner);
+    dom.body.appendChild(host);
+
+    const h = runSettleExpression(expr, dom);
+    let resolved: { settled: boolean } | undefined;
+    void h.promise.then((v) => {
+      resolved = v;
+    });
+
+    await h.advanceBy(80);
+    expect(resolved).toBeUndefined();
+    h.emitOn(sr, [{ type: "attributes", target: inner }]);
+    await h.advanceBy(80);
+    expect(resolved).toBeUndefined();
+    await h.advanceBy(20);
+    expect(resolved).toEqual({ settled: true });
+    expect(h.observers).toHaveLength(1);
+    expect(h.observers[0]!.disconnectCount).toBe(1);
+    expect(h.activeTimerCount()).toBe(0);
+  });
+
+  it("discovers open modal candidates first and body direct children in reverse order", async () => {
+    const expr = await extractSettleExpression(50, 300);
+    const dom = createFakeDom();
+
+    const firstChild = makeFakeElement("div");
+    const firstSr = firstChild.attachShadow();
+    const modal = makeFakeElement("dialog", { open: "" });
+    const modalSr = modal.attachShadow();
+    const lastChild = makeFakeElement("div");
+    const lastSr = lastChild.attachShadow();
+
+    dom.body.appendChild(firstChild);
+    dom.body.appendChild(modal);
+    dom.body.appendChild(lastChild);
+
+    const h = runSettleExpression(expr, dom);
+    const targets = h.observers[0]!.observedTargets;
+    expect(targets[0]).toBe(dom.documentElement);
+    expect(targets[1]).toBe(modalSr);
+    expect(targets[2]).toBe(lastSr);
+    expect(targets[3]).toBe(firstSr);
+    expect(targets).toHaveLength(4);
+
+    await h.advanceBy(50);
+    expect(await h.promise).toEqual({ settled: true });
+    expect(h.observers[0]!.disconnectCount).toBe(1);
+  });
+
+  it("attaches dynamically mounted open shadow roots from addedNodes", async () => {
+    const expr = await extractSettleExpression(100, 500);
+    const dom = createFakeDom();
+    const h = runSettleExpression(expr, dom);
+    let resolved: { settled: boolean } | undefined;
+    void h.promise.then((v) => {
+      resolved = v;
+    });
+
+    const dynHost = makeFakeElement("dyn-widget");
+    const dynSr = dynHost.attachShadow();
+    const dynLeaf = makeFakeElement("button");
+    dynSr.appendChild(dynLeaf);
+    dom.body.appendChild(dynHost);
+
+    h.emitOn(dom.documentElement, [{ type: "childList", target: dom.body, addedNodes: [dynHost], removedNodes: [] }]);
+    expect(h.observers[0]!.observedTargets).toContain(dynSr);
+
+    await h.advanceBy(80);
+    expect(resolved).toBeUndefined();
+    h.emitOn(dynSr, [{ type: "characterData", target: dynLeaf }]);
+    await h.advanceBy(80);
+    expect(resolved).toBeUndefined();
+    await h.advanceBy(20);
+    expect(resolved).toEqual({ settled: true });
+    expect(h.observers).toHaveLength(1);
+    expect(h.observers[0]!.disconnectCount).toBe(1);
+  });
+
+  it("discovers late attachShadow() on single quiet rescan and re-arms quiet timer once", async () => {
+    const expr = await extractSettleExpression(100, 500);
+    const dom = createFakeDom();
+    const host1 = makeFakeElement("late-one");
+    const host2 = makeFakeElement("late-two");
+    dom.body.appendChild(host1);
+    dom.body.appendChild(host2);
+
+    const h = runSettleExpression(expr, dom);
+    let resolved: { settled: boolean } | undefined;
+    void h.promise.then((v) => {
+      resolved = v;
+    });
+
+    // Attach shadow root without emitting any light-DOM mutation.
+    const lateSr1 = host1.attachShadow();
+    await h.advanceBy(100);
+    // Rescan found lateSr1 -> attached and re-armed quietTimer once.
+    expect(resolved).toBeUndefined();
+    expect(h.observers[0]!.observedTargets).toContain(lateSr1);
+
+    // A second late attachShadow() after the single rescan must NOT re-arm a second time.
+    const lateSr2 = host2.attachShadow();
+    await h.advanceBy(100);
+    expect(resolved).toEqual({ settled: true });
+    expect(h.observers[0]!.observedTargets).not.toContain(lateSr2);
+    expect(h.observers).toHaveLength(1);
+    expect(h.observers[0]!.disconnectCount).toBe(1);
+    expect(h.activeTimerCount()).toBe(0);
+  });
+
+  it("ignores overlay-only mutations (tag, data attribute, shadow ancestor <=8 steps) and resets on mixed batches", async () => {
+    const expr = await extractSettleExpression(100, 500);
+    const dom = createFakeDom();
+    const overlayTag = makeFakeElement("agy-chrome-overlay");
+    const overlaySr = overlayTag.attachShadow();
+    let chain: FakeElement = makeFakeElement("div");
+    overlaySr.appendChild(chain);
+    for (let i = 0; i < 6; i++) {
+      const next = makeFakeElement("span");
+      chain.appendChild(next);
+      chain = next;
+    }
+    const overlayAttr = makeFakeElement("div", { "data-agy-overlay": "1" });
+    const overlayAttrChild = makeFakeElement("span");
+    overlayAttr.appendChild(overlayAttrChild);
+    dom.body.appendChild(overlayTag);
+    dom.body.appendChild(overlayAttr);
+
+    const h = runSettleExpression(expr, dom);
+    let resolved: { settled: boolean } | undefined;
+    void h.promise.then((v) => {
+      resolved = v;
+    });
+
+    await h.advanceBy(60);
+    h.emitAny([
+      { type: "attributes", target: chain },
+      { type: "attributes", target: overlayAttrChild },
+      { type: "childList", target: dom.body, addedNodes: [overlayAttr], removedNodes: [] },
+    ]);
+    await h.advanceBy(40);
+    expect(resolved).toEqual({ settled: true });
+
+    // Mixed batch (overlay + real mutation) MUST reset the quiet timer.
+    const dom2 = createFakeDom();
+    const realEl = makeFakeElement("main");
+    const ovEl = makeFakeElement("agy-chrome-overlay");
+    dom2.body.appendChild(realEl);
+    dom2.body.appendChild(ovEl);
+    const h2 = runSettleExpression(expr, dom2);
+    let resolved2: { settled: boolean } | undefined;
+    void h2.promise.then((v) => {
+      resolved2 = v;
+    });
+    await h2.advanceBy(60);
+    h2.emitAny([
+      { type: "attributes", target: ovEl },
+      { type: "attributes", target: realEl },
+    ]);
+    await h2.advanceBy(50);
+    expect(resolved2).toBeUndefined();
+    await h2.advanceBy(50);
+    expect(resolved2).toEqual({ settled: true });
+  });
+
+  it("reports settled: true for >64 quiet open shadow roots (70) and exact capacity 512", async () => {
+    const expr = await extractSettleExpression(50, 300);
+
+    for (const count of [70, 512]) {
+      const dom = createFakeDom();
+      for (let i = 0; i < count; i++) {
+        const host = makeFakeElement("div");
+        host.attachShadow();
+        dom.body.appendChild(host);
+      }
+      const h = runSettleExpression(expr, dom);
+      const shadowObs = h.observers[0]!.observedTargets.filter((t) => t.nodeType === 11);
+      expect(shadowObs).toHaveLength(count);
+
+      // Re-adding an already observed host at exact 512 must NOT trigger rootOverflow.
+      if (count === 512) {
+        h.emitOn(dom.documentElement, [
+          { type: "childList", target: dom.body, addedNodes: [dom.body.children[0]!], removedNodes: [] },
+        ]);
+      }
+
+      await h.advanceBy(50);
+      expect(await h.promise).toEqual({ settled: true });
+      expect(h.observers).toHaveLength(1);
+      expect(h.observers[0]!.disconnectCount).toBe(1);
+      expect(h.activeTimerCount()).toBe(0);
+    }
+  });
+
+  it("reports settled: false on 513th distinct shadow root, >32 modal candidates, modal node overflow, and depth >12", async () => {
+    const expr = await extractSettleExpression(50, 300);
+
+    // 513 distinct shadow roots -> rootOverflow.
+    const dom513 = createFakeDom();
+    for (let i = 0; i < 513; i++) {
+      const host = makeFakeElement("div");
+      host.attachShadow();
+      dom513.body.appendChild(host);
+    }
+    const h513 = runSettleExpression(expr, dom513);
+    const shadowObs513 = h513.observers[0]!.observedTargets.filter((t) => t.nodeType === 11);
+    expect(shadowObs513).toHaveLength(512);
+    await h513.advanceBy(50);
+    expect(await h513.promise).toEqual({ settled: false });
+    expect(h513.observers[0]!.disconnectCount).toBe(1);
+
+    // 33 modal candidates -> modalTruncated.
+    const domModals = createFakeDom();
+    for (let i = 0; i < 33; i++) {
+      domModals.body.appendChild(makeFakeElement("div", { role: "dialog" }));
+    }
+    const hModals = runSettleExpression(expr, domModals);
+    await hModals.advanceBy(50);
+    expect(await hModals.promise).toEqual({ settled: false });
+    expect(hModals.observers[0]!.disconnectCount).toBe(1);
+
+    // Modal scan exceeding MAX_SCAN_NODES (50000) -> nodeOverflow.
+    const domModalNodes = createFakeDom();
+    const bigModal = makeFakeElement("div", { "aria-modal": "true" });
+    for (let i = 0; i < 50005; i++) {
+      bigModal.appendChild(makeFakeElement("span"));
+    }
+    domModalNodes.body.appendChild(bigModal);
+    const hModalNodes = runSettleExpression(expr, domModalNodes);
+    await hModalNodes.advanceBy(50);
+    expect(await hModalNodes.promise).toEqual({ settled: false });
+    expect(hModalNodes.observers[0]!.disconnectCount).toBe(1);
+
+    // Body exceeding MAX_SCAN_NODES (50000) cannot confirm no shadow-hosted modal lies unscanned -> settled: false.
+    const domBgNodes = createFakeDom();
+    const bgContainer = makeFakeElement("div");
+    for (let i = 0; i < 50005; i++) {
+      bgContainer.appendChild(makeFakeElement("p"));
+    }
+    const smallModal = makeFakeElement("dialog", { open: "" });
+    smallModal.attachShadow();
+    domBgNodes.body.appendChild(bgContainer);
+    domBgNodes.body.appendChild(smallModal);
+    const hBgNodes = runSettleExpression(expr, domBgNodes);
+    await hBgNodes.advanceBy(50);
+    expect(await hBgNodes.promise).toEqual({ settled: false });
+    expect(hBgNodes.observers[0]!.disconnectCount).toBe(1);
+
+    // Shadow-modal host positioned before 50,005 background elements -> discovery stops early -> settled: false.
+    const domHiddenShadowModal = createFakeDom();
+    const shadowModalHost = makeFakeElement("my-modal-host");
+    const shadowModalSr = shadowModalHost.attachShadow();
+    shadowModalSr.appendChild(makeFakeElement("dialog", { open: "" }));
+    const heavyBg = makeFakeElement("div");
+    for (let i = 0; i < 50005; i++) {
+      heavyBg.appendChild(makeFakeElement("p"));
+    }
+    domHiddenShadowModal.body.appendChild(shadowModalHost);
+    domHiddenShadowModal.body.appendChild(heavyBg);
+    const hHiddenShadowModal = runSettleExpression(expr, domHiddenShadowModal);
+    expect(hHiddenShadowModal.observers[0]!.observedTargets).not.toContain(shadowModalSr);
+    await hHiddenShadowModal.advanceBy(50);
+    expect(await hHiddenShadowModal.promise).toEqual({ settled: false });
+    expect(hHiddenShadowModal.observers[0]!.disconnectCount).toBe(1);
+
+    // Body fitting cleanly within MAX_SCAN_NODES (50000) still settles true (including 3,000-element quiet page).
+    for (const count of [200, 3000, 10000]) {
+      const domWithinCap = createFakeDom();
+      const okBg = makeFakeElement("div");
+      for (let i = 0; i < count; i++) {
+        okBg.appendChild(makeFakeElement("p"));
+      }
+      domWithinCap.body.appendChild(okBg);
+      const hWithinCap = runSettleExpression(expr, domWithinCap);
+      await hWithinCap.advanceBy(50);
+      expect(await hWithinCap.promise).toEqual({ settled: true });
+      expect(hWithinCap.observers[0]!.disconnectCount).toBe(1);
+    }
+
+    // Depth 12 succeeds; depth 13 reports settled: false.
+    const makeNested = (depth: number) => {
+      const dom = createFakeDom();
+      let cur = makeFakeElement("div");
+      dom.body.appendChild(cur);
+      for (let i = 0; i < depth; i++) {
+        const sr = cur.attachShadow();
+        const next = makeFakeElement("div");
+        sr.appendChild(next);
+        cur = next;
+      }
+      return dom;
+    };
+    const hDepth12 = runSettleExpression(expr, makeNested(12));
+    await hDepth12.advanceBy(50);
+    expect(await hDepth12.promise).toEqual({ settled: true });
+    const hDepth13 = runSettleExpression(expr, makeNested(13));
+    await hDepth13.advanceBy(50);
+    expect(await hDepth13.promise).toEqual({ settled: false });
+    expect(hDepth13.observers[0]!.disconnectCount).toBe(1);
+  });
+
+  it("does not mistake HTMLAnchorElement.host string for a ShadowRoot in depth, overlay, or modal checks", async () => {
+    const expr = await extractSettleExpression(50, 300);
+    const makeAnchor = (): FakeElement => {
+      const a = makeFakeElement("a", { href: "https://example.com" });
+      Object.defineProperty(a, "host", { value: "example.com", enumerable: true, configurable: true });
+      return a;
+    };
+
+    // (a) Dynamically inserted <a> with truthy string .host inside 12 nested shadow roots carrying its own shadow root (depth 13) -> depthOverflow -> settled: false.
+    const domDyn = createFakeDom();
+    let dynCur = makeFakeElement("div");
+    domDyn.body.appendChild(dynCur);
+    for (let i = 0; i < 12; i++) {
+      const sr = dynCur.attachShadow();
+      const next = makeFakeElement("div");
+      sr.appendChild(next);
+      dynCur = next;
+    }
+    const hDyn = runSettleExpression(expr, domDyn);
+    const dynAnchor = makeAnchor();
+    const dynAnchorSr = dynAnchor.attachShadow();
+    dynCur.appendChild(dynAnchor);
+    hDyn.emitOn(dynCur.parentNode!, [
+      { type: "childList", target: dynCur, addedNodes: [dynAnchor], removedNodes: [] },
+    ]);
+    expect(hDyn.observers[0]!.observedTargets).not.toContain(dynAnchorSr);
+    await hDyn.advanceBy(50);
+    expect(await hDyn.promise).toEqual({ settled: false });
+    expect(hDyn.observers[0]!.disconnectCount).toBe(1);
+
+    // (b) Light-DOM <a> with truthy string .host nested inside an overlay element still ignores overlay mutations and settles cleanly.
+    const domLight = createFakeDom();
+    const overlay = makeFakeElement("agy-chrome-overlay");
+    const lightAnchor = makeAnchor();
+    overlay.appendChild(lightAnchor);
+    domLight.body.appendChild(overlay);
+    const hLight = runSettleExpression(expr, domLight);
+    let lightResolved: { settled: boolean } | undefined;
+    void hLight.promise.then((v) => {
+      lightResolved = v;
+    });
+    await hLight.advanceBy(30);
+    hLight.emitOn(domLight.documentElement, [{ type: "attributes", target: lightAnchor }]);
+    await hLight.advanceBy(20);
+    expect(lightResolved).toEqual({ settled: true });
+    expect(hLight.observers[0]!.disconnectCount).toBe(1);
+
+    // (c) Detached <a> with truthy string .host in addedNodes does not dereference string as ancestor.
+    const domDetached = createFakeDom();
+    const detachedAnchor = makeAnchor();
+    const hDetached = runSettleExpression(expr, domDetached);
+    hDetached.emitOn(domDetached.documentElement, [
+      { type: "childList", target: domDetached.body, addedNodes: [detachedAnchor], removedNodes: [] },
+    ]);
+    await hDetached.advanceBy(50);
+    expect(await hDetached.promise).toEqual({ settled: true });
+    expect(hDetached.observers[0]!.disconnectCount).toBe(1);
+  });
+
+  it("scans document.body.shadowRoot children for nested open shadow roots", async () => {
+    const expr = await extractSettleExpression(100, 500);
+    const dom = createFakeDom();
+    const bodySr = dom.body.attachShadow();
+    const nestedHost = makeFakeElement("nested-panel");
+    const nestedSr = nestedHost.attachShadow();
+    const nestedLeaf = makeFakeElement("span");
+    nestedSr.appendChild(nestedLeaf);
+    bodySr.appendChild(nestedHost);
+
+    const h = runSettleExpression(expr, dom);
+    expect(h.observers[0]!.observedTargets).toContain(bodySr);
+    expect(h.observers[0]!.observedTargets).toContain(nestedSr);
+
+    let resolved: { settled: boolean } | undefined;
+    void h.promise.then((v) => {
+      resolved = v;
+    });
+    await h.advanceBy(70);
+    expect(resolved).toBeUndefined();
+    h.emitOn(nestedSr, [{ type: "attributes", target: nestedLeaf }]);
+    await h.advanceBy(70);
+    expect(resolved).toBeUndefined();
+    await h.advanceBy(30);
+    expect(resolved).toEqual({ settled: true });
+    expect(h.observers[0]!.disconnectCount).toBe(1);
+  });
+
+  it("times out under maxTimer and disconnects single observer with zero leaked timers", async () => {
+    const expr = await extractSettleExpression(100, 250);
+    const dom = createFakeDom();
+    const content = makeFakeElement("div");
+    dom.body.appendChild(content);
+
+    const h = runSettleExpression(expr, dom);
+    let resolved: { settled: boolean } | undefined;
+    void h.promise.then((v) => {
+      resolved = v;
+    });
+
+    await h.advanceBy(80);
+    h.emitOn(dom.documentElement, [{ type: "attributes", target: content }]);
+    await h.advanceBy(80);
+    h.emitOn(dom.documentElement, [{ type: "attributes", target: content }]);
+    await h.advanceBy(80);
+    h.emitOn(dom.documentElement, [{ type: "attributes", target: content }]);
+    expect(resolved).toBeUndefined();
+    await h.advanceBy(10);
+    expect(resolved).toEqual({ settled: false });
+    expect(h.observers).toHaveLength(1);
+    expect(h.observers[0]!.disconnectCount).toBe(1);
+    expect(h.activeTimerCount()).toBe(0);
+  });
+
+  it("clears batchOverflow after a clean full quiet rescan (257 elements with shadow host last, 300 plain elements, and late wave)", async () => {
+    const expr = await extractSettleExpression(50, 300);
+
+    // Exact 256 ordinary elements fit in the batch budget -> settled: true.
+    const dom256 = createFakeDom();
+    const h256 = runSettleExpression(expr, dom256);
+    const batch256: FakeElement[] = [];
+    for (let i = 0; i < 256; i++) {
+      const el = makeFakeElement("div");
+      dom256.body.appendChild(el);
+      batch256.push(el);
+    }
+    h256.emitOn(dom256.documentElement, [
+      { type: "childList", target: dom256.body, addedNodes: batch256, removedNodes: [] },
+    ]);
+    await h256.advanceBy(50);
+    expect(await h256.promise).toEqual({ settled: true });
+    expect(h256.observers[0]!.disconnectCount).toBe(1);
+
+    // 257 ordinary elements with a shadow host at index 256 -> batchOverflow initially skips it,
+    // then the full quiet rescan discovers lastSr, clears batchOverflow, re-arms quietTimer once, and settles true.
+    const dom257 = createFakeDom();
+    const h257 = runSettleExpression(expr, dom257);
+    const batch257: FakeElement[] = [];
+    for (let i = 0; i < 256; i++) {
+      const el = makeFakeElement("div");
+      dom257.body.appendChild(el);
+      batch257.push(el);
+    }
+    const lastHost = makeFakeElement("late-shadow-host");
+    const lastSr = lastHost.attachShadow();
+    dom257.body.appendChild(lastHost);
+    batch257.push(lastHost);
+
+    h257.emitOn(dom257.documentElement, [
+      { type: "childList", target: dom257.body, addedNodes: batch257, removedNodes: [] },
+    ]);
+    expect(h257.observers[0]!.observedTargets).not.toContain(lastSr);
+    let resolved257: { settled: boolean } | undefined;
+    void h257.promise.then((v) => {
+      resolved257 = v;
+    });
+    await h257.advanceBy(50);
+    expect(h257.observers[0]!.observedTargets).toContain(lastSr);
+    expect(resolved257).toBeUndefined();
+    await h257.advanceBy(50);
+    expect(await h257.promise).toEqual({ settled: true });
+    expect(h257.observers[0]!.disconnectCount).toBe(1);
+    expect(h257.activeTimerCount()).toBe(0);
+
+    // 300 plain elements inserted in a single batch -> clean full quiet rescan clears batchOverflow and settles true immediately.
+    const dom300 = createFakeDom();
+    const h300 = runSettleExpression(expr, dom300);
+    const batch300: FakeElement[] = [];
+    for (let i = 0; i < 300; i++) {
+      const el = makeFakeElement("div");
+      dom300.body.appendChild(el);
+      batch300.push(el);
+    }
+    h300.emitOn(dom300.documentElement, [
+      { type: "childList", target: dom300.body, addedNodes: batch300, removedNodes: [] },
+    ]);
+    await h300.advanceBy(50);
+    expect(await h300.promise).toEqual({ settled: true });
+    expect(h300.observers[0]!.disconnectCount).toBe(1);
+    expect(h300.activeTimerCount()).toBe(0);
+
+    // Overflow wave arriving AFTER the initial quiet rescan already ran still triggers one full rescan for that wave.
+    const domLate = createFakeDom();
+    const hLate = runSettleExpression(expr, domLate);
+    const firstHost = makeFakeElement("first-shadow-host");
+    const firstSr = firstHost.attachShadow();
+    domLate.body.appendChild(firstHost);
+    hLate.emitOn(domLate.documentElement, [
+      { type: "childList", target: domLate.body, addedNodes: [firstHost], removedNodes: [] },
+    ]);
+    expect(hLate.observers[0]!.observedTargets).toContain(firstSr);
+    // Add an unobserved shadow host via direct mutation right before initial quiet expiry to force didQuietRescan + re-arm.
+    const secondHost = makeFakeElement("second-shadow-host");
+    const secondSr = secondHost.attachShadow();
+    domLate.body.appendChild(secondHost);
+    await hLate.advanceBy(50);
+    expect(hLate.observers[0]!.observedTargets).toContain(secondSr);
+    // Now initial quiet rescan has already run; emit a 257-element overflow batch with a shadow host last.
+    const lateBatch: FakeElement[] = [];
+    for (let i = 0; i < 256; i++) {
+      const el = makeFakeElement("div");
+      domLate.body.appendChild(el);
+      lateBatch.push(el);
+    }
+    const thirdHost = makeFakeElement("third-shadow-host");
+    const thirdSr = thirdHost.attachShadow();
+    domLate.body.appendChild(thirdHost);
+    lateBatch.push(thirdHost);
+    hLate.emitOn(domLate.documentElement, [
+      { type: "childList", target: domLate.body, addedNodes: lateBatch, removedNodes: [] },
+    ]);
+    expect(hLate.observers[0]!.observedTargets).not.toContain(thirdSr);
+    await hLate.advanceBy(50);
+    expect(hLate.observers[0]!.observedTargets).toContain(thirdSr);
+    await hLate.advanceBy(50);
+    expect(await hLate.promise).toEqual({ settled: true });
+    expect(hLate.observers[0]!.disconnectCount).toBe(1);
+    expect(hLate.activeTimerCount()).toBe(0);
+
+    // 300-element open-dialog modal batch overflow must ALSO clear and settle after full rescan.
+    const domModal = createFakeDom();
+    const dlg = makeFakeElement("dialog", { open: "" });
+    domModal.body.appendChild(dlg);
+    const hModal = runSettleExpression(expr, domModal);
+    const modalBatch: FakeElement[] = [];
+    for (let i = 0; i < 299; i++) {
+      const row = makeFakeElement("div");
+      dlg.appendChild(row);
+      modalBatch.push(row);
+    }
+    const lastModalHost = makeFakeElement("modal-shadow-row");
+    const lastModalSr = lastModalHost.attachShadow();
+    dlg.appendChild(lastModalHost);
+    modalBatch.push(lastModalHost);
+    hModal.emitOn(domModal.documentElement, [
+      { type: "childList", target: dlg, addedNodes: modalBatch, removedNodes: [] },
+    ]);
+    await hModal.advanceBy(50);
+    expect(hModal.observers[0]!.observedTargets).toContain(lastModalSr);
+    await hModal.advanceBy(50);
+    expect(await hModal.promise).toEqual({ settled: true });
+    expect(hModal.observers[0]!.disconnectCount).toBe(1);
+    expect(hModal.activeTimerCount()).toBe(0);
+  });
+
+  it("reports settled: false when initial shadow discovery exceeds MAX_DISCOVERY_MS (20ms)", async () => {
+    const expr = await extractSettleExpression(50, 300);
+    const dom = createFakeDom();
+    const container = makeFakeElement("div");
+    for (let i = 0; i < 200; i++) {
+      container.appendChild(makeFakeElement("span"));
+    }
+    dom.body.appendChild(container);
+
+    const startClock = 1000;
+    let fakeClock = startClock;
+    let calls = 0;
+    let nextTimerId = 1;
+    const timers = new Map<number, { fireAt: number; fn: () => void }>();
+    const observers: Array<{ disconnectCount: number }> = [];
+
+    class FakeMutationObserver {
+      rec = { disconnectCount: 0 };
+      constructor(_cb: unknown) {
+        observers.push(this.rec);
+      }
+      observe() {}
+      disconnect() {
+        this.rec.disconnectCount += 1;
+      }
+    }
+
+    const context = vm.createContext({
+      document: dom.document,
+      MutationObserver: FakeMutationObserver,
+      WeakSet,
+      Date: {
+        now() {
+          calls += 1;
+          // Jump past the 20ms discovery deadline on the second check (after 64 nodes scanned).
+          if (calls >= 2) fakeClock += 25;
+          return fakeClock;
+        },
+      },
+      setTimeout(fn: () => void, delay: number) {
+        const id = nextTimerId++;
+        timers.set(id, { fireAt: fakeClock + delay, fn });
+        return id;
+      },
+      clearTimeout(id: number) {
+        timers.delete(id);
+      },
+    });
+
+    const promise = vm.runInContext(expr, context) as Promise<{ settled: boolean }>;
+    let resolved: { settled: boolean } | undefined;
+    let resolvedAt: number | undefined;
+    void promise.then((value) => {
+      resolved = value;
+      resolvedAt = fakeClock;
+    });
+    while (timers.size > 0) {
+      const sorted = Array.from(timers.entries()).sort((a, b) => a[1].fireAt - b[1].fireAt);
+      const [id, entry] = sorted[0]!;
+      timers.delete(id);
+      if (entry.fireAt > fakeClock) {
+        fakeClock = entry.fireAt;
+      }
+      entry.fn();
+      await Promise.resolve();
+      if (resolved !== undefined) break;
+    }
+    expect(await promise).toEqual({ settled: false });
+    expect(resolvedAt).toBeDefined();
+    expect(resolvedAt!).toBeLessThan(startClock + 300);
+    expect(observers[0]!.disconnectCount).toBe(1);
+    expect(timers.size).toBe(0);
   });
 });

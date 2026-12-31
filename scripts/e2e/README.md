@@ -58,7 +58,7 @@ Optional flags:
   deletes temporary directories, and emits the final JSON pass summary only
   after teardown succeeds.
 
-## Checks (47; Checks 45–47 pending live CfT run)
+## Checks (48; Checks 45–48 pending live CfT run)
 
 1. `agy-chrome doctor --json` returns `ok: true` with `warnings: []`.
 2. Native host connects and publishes a live profile descriptor with `profileId` and `browserSessionId`.
@@ -299,3 +299,40 @@ Optional flags:
       does not leak the blocked origin, and either omits `focusedRef` (if the
       302 redirect is observed) or returns the clicked link's pre-navigation
       ref (since `includeSnapshot: false` does not wait for the redirect).
+48. v0.1.7 Colab shadow-modal settle/piercing, `alertdialog` context under
+    `interactiveOnly`, `80`-code-point (`+ …`) inline `value="..."` cap, and
+    `280 ms` connected-ref visibility retry (`/v017-colab-sim`; Checks 45–48
+    remain pending live CfT execution — a synthetic Check 48 pass demonstrates
+    fixture parity on Chrome for Testing and does **not** by itself confirm the
+    exact live Colab AX tree root cause):
+    - **48a:** Waits after navigating to `/v017-colab-sim` to confirm any
+      delayed redirect from 47c has cleared, then opens an async open-shadow
+      dialog (`<colab-sessions-modal>`) populating table rows (`scratchpad`,
+      `scratchpad-shadow`, `GPU`, `Last execution`) after `160 ms` with both a
+      light-DOM `<x-icon-button aria-label="Terminate scratchpad"><button aria-label="">delete</button></x-icon-button>`
+      and a shadow-nested `<x-icon-button role="button" aria-label="Terminate scratchpad shadow">`
+      variant (verifying exactly one `@eN` ref per action, no duplicate host ref,
+      and clicking both without coordinate fallback). A `?mode=budget` variant
+      places 220 primary AX nodes ahead of the modal and asserts directly on the
+      click's inline `delta.snapshot` (`refs: []`, `truncated: true`,
+      `<= 10,240 B` `.raw`, retaining the `Active sessions` modal / populated
+      `Terminate scratchpad` actions) before `browser_wait`, `browser_read_text`,
+      and clicking both `@eN` terminate refs.
+    - **48b:** Open `"Failed to assign a backend"` `alertdialog` -> verifies
+      `browser_snapshot({ compact: true, interactiveOnly: true })` preserves
+      the non-ref `alertdialog` header, non-ref `heading` line (`"Failed to
+      assign a backend"`), and non-ref `StaticText` (`"No backend with GPU
+      available"`), with `@eN` refs assigned exclusively to the 3 buttons
+      (`More info`, `Cancel`, and `Connect`) inside the `alertdialog` block.
+    - **48c:** Six 350-char `Editor content` textareas above bottom
+      `button "L4 (Python 3)"` status chip -> verifies
+      `browser_click(..., { includeSnapshot: true })` sets `truncated === true`,
+      caps all six `Editor content` `value="..."` previews at `80` Unicode code
+      points plus trailing `…` (`81` code points total), stays `<= 10,240 B`
+      `.raw`, and retains `button "L4 (Python 3)"` in `delta.snapshot`.
+    - **48d:** Triggers a transient `200 ms` `display: none` reflow on
+      `Manage sessions` right before `browser_click` on its existing `@eN` ref
+      -> verifies `browser_click` succeeds without `ELEMENT_NOT_VISIBLE` and
+      opens the modal after the reflow completes (live MCP IPC timing between
+      the trigger click and target click is best-effort and recorded via page
+      wall-clock epochs without flaking on CI scheduling jitter).

@@ -1187,7 +1187,7 @@ describe("HeldInputTracker & dialog witness", () => {
         1,
         "1",
         REF_TARGET,
-        { force: false, allowScroll: false, allowLabelHit: true },
+        { force: false, allowScroll: false, allowVisibilityRetry: false, allowLabelHit: true },
         ctx,
       );
       expect(inspectTargetForApproval).not.toHaveBeenCalled();
@@ -1299,6 +1299,98 @@ describe("HeldInputTracker & dialog witness", () => {
       expect(prepared.deferredOffscreen).toBe(false);
       expect(prepared.preResolvedRecipient).toBeUndefined();
       expect(prepared.approvedBinding).toBe(inspectedBinding);
+    }
+
+    // 5. Hidden approval target with real createActionTarget performs zero scroll and zero visibility retry/probe calls.
+    {
+      const { createActionTarget } = await import("../action-target.js");
+      const calls: string[] = [];
+      const trackRawOperation = vi.fn((_label: string, factory: () => Promise<unknown>) => factory());
+      const { ctx } = makeCtx();
+      (ctx.scopedCdp as unknown as { sendCommand: unknown }).sendCommand = vi.fn(
+        async (_target: unknown, method: string) => {
+          calls.push(method);
+          if (method === "DOM.getBoxModel") {
+            throw new Error("Could not compute box model.");
+          }
+          return {};
+        },
+      );
+      (ctx as unknown as { trackRawOperation: typeof trackRawOperation }).trackRawOperation =
+        trackRawOperation;
+      const rootFrame = {
+        frameId: "root",
+        parentFrameId: null,
+        sessionId: null,
+        sessionIncarnation: null,
+        url: "https://a.example/page",
+        origin: "https://a.example",
+        allowed: true,
+      };
+      const realActionTarget = createActionTarget({
+        ensureTabPrepared: vi.fn(async () => "1"),
+        rotateLogicalGeneration: vi.fn(),
+        refreshFrameTreeForAction: vi.fn(async () => rootFrame),
+        captureSnapshot: vi.fn(),
+        readText: vi.fn(),
+        refreshRefBoxes: vi.fn(async (_t, _d, refs) => refs),
+        verifyScreenshotFramePolicy: vi.fn(async () => ({ attachmentGeneration: "1" })),
+        getLayoutMetrics: vi.fn(async () => ({ devicePixelRatio: 1, viewportWidth: 800, viewportHeight: 600 })),
+        getStrictViewport: vi.fn(async () => ({
+          viewportWidth: 800,
+          viewportHeight: 600,
+          pageX: 0,
+          pageY: 0,
+          devicePixelRatio: 1,
+          zoom: 1,
+        })),
+        evaluateTextPredicate: vi.fn(async () => ({ evaluationComplete: true, matched: false, truncated: false })),
+        pinRefIdentity: vi.fn((_t, docGen, ref, attGen) => ({
+          ref,
+          tabId: 1,
+          attachmentGeneration: attGen,
+          documentGeneration: docGen,
+          frameId: "root",
+          sessionId: null,
+          sessionIncarnation: null,
+          origin: "https://a.example",
+          backendNodeId: 100,
+          childDocRevision: 0,
+          ancestorFrameDeps: [],
+        })),
+        isFrameAndAncestorsAllowedById: vi.fn(() => true),
+        getFrameEntry: vi.fn(() => rootFrame),
+        getSessionIncarnation: vi.fn(() => null),
+        getChildDocRevision: vi.fn(() => 0),
+        captureAncestorFrameDeps: vi.fn(() => []),
+        findActiveRefByBackendNode: vi.fn(() => undefined),
+        projectBoxToRoot: vi.fn(async (_t, _f, box) => box),
+      } as never);
+      const inspectTargetForApproval = vi.fn(async () => inspectedBinding);
+      const overlay = makeOverlay();
+      const prepared = await prepareApprovalTarget(
+        ctx,
+        {
+          policy: { getDocumentGeneration: () => "1" },
+          actionTarget: {
+            resolvePointerTarget: realActionTarget.resolvePointerTarget,
+            inspectTargetForApproval,
+          },
+          overlaySuppressor: overlay.suppressor,
+        } as never,
+        makeLease(),
+        REF_TARGET,
+        {
+          heldInputs: {} as HeldInputTracker,
+          requester: { clientSessionId: "client-1" },
+          cachedMeta: { url: "https://a.example", title: "Demo" },
+        },
+        { force: false, allowLabelHit: true, overlayTag: "overlay:test" },
+      );
+      expect(prepared.deferredOffscreen).toBe(true);
+      expect(inspectTargetForApproval).toHaveBeenCalledTimes(1);
+      expect(calls).toEqual(["DOM.getBoxModel"]);
+      expect(trackRawOperation).not.toHaveBeenCalledWith("visibility_retry", expect.any(Function));
     }
   });
 

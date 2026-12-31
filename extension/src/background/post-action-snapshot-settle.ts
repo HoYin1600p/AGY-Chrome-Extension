@@ -34,46 +34,405 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
   const safeMax = clampFiniteMs(maxSettleMs, 0);
   return `(function() {
   return new Promise(function(resolve) {
+    var MAX_SHADOW_ROOTS = 512;
+    var MAX_SCAN_NODES = 50000;
+    var MAX_DISCOVERY_MS = 20;
+    var MAX_BATCH_SCAN_NODES = 256;
+    var MAX_SHADOW_DEPTH = 12;
+    var MAX_MODAL_CANDIDATES = 32;
+    var MODAL_SELECTOR = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
     var quietMs = ${safeQuiet};
     var maxMs = ${safeMax};
     var done = false;
     var quietTimer = null;
     var maxTimer = null;
     var observer = null;
+    var observedRoots = new WeakSet();
+    var shadowCount = 0;
+    var rootOverflow = false;
+    var depthOverflow = false;
+    var nodeOverflow = false;
+    var batchOverflow = false;
+    var modalTruncated = false;
+    var discoveryIncomplete = false;
+    var modalDiscoveryComplete = true;
+    var didQuietRescan = false;
+    var batchOverflowWave = 0;
+    var rescannedOverflowWave = 0;
+    var obsOpts = {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      characterData: true
+    };
     function finish(settled) {
       if (done) return;
       done = true;
-      if (quietTimer !== null) clearTimeout(quietTimer);
-      if (maxTimer !== null) clearTimeout(maxTimer);
+      if (quietTimer !== null) {
+        clearTimeout(quietTimer);
+        quietTimer = null;
+      }
+      if (maxTimer !== null) {
+        clearTimeout(maxTimer);
+        maxTimer = null;
+      }
       if (observer) {
         try { observer.disconnect(); } catch (_err) {}
         observer = null;
       }
       resolve({ settled: settled });
     }
+    function isOverlaySelf(node) {
+      if (!node || node.nodeType !== 1) return false;
+      var tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+      if (tag === "AGY-CHROME-OVERLAY") return true;
+      try {
+        if (typeof node.getAttribute === "function" && node.getAttribute("data-agy-overlay") === "1") {
+          return true;
+        }
+      } catch (_err) {}
+      return false;
+    }
+    function isOverlayNode(node) {
+      var cur = node;
+      var steps = 0;
+      while (cur && steps <= 8) {
+        if (isOverlaySelf(cur)) return true;
+        cur = cur.parentNode || (cur.nodeType === 11 ? cur.host : null);
+        steps += 1;
+      }
+      return false;
+    }
+    function isOverlayRecord(record) {
+      if (!record || typeof record !== "object") return false;
+      if (record.target && isOverlayNode(record.target)) return true;
+      if (record.type === "childList") {
+        var added = record.addedNodes;
+        var removed = record.removedNodes;
+        var hasNode = false;
+        if (added && typeof added.length === "number") {
+          for (var a = 0; a < added.length; a++) {
+            hasNode = true;
+            if (!isOverlayNode(added[a])) return false;
+          }
+        }
+        if (removed && typeof removed.length === "number") {
+          for (var r = 0; r < removed.length; r++) {
+            hasNode = true;
+            if (!isOverlayNode(removed[r])) return false;
+          }
+        }
+        if (hasNode) return true;
+      }
+      return false;
+    }
+    function isModalElement(el) {
+      if (!el || el.nodeType !== 1) return false;
+      try {
+        if (typeof el.matches === "function") {
+          return Boolean(el.matches(MODAL_SELECTOR));
+        }
+      } catch (_err) {}
+      try {
+        var tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+        if (tag === "DIALOG" && typeof el.hasAttribute === "function" && el.hasAttribute("open")) {
+          return true;
+        }
+        if (typeof el.getAttribute === "function") {
+          var role = el.getAttribute("role");
+          if (role === "dialog" || role === "alertdialog") return true;
+          if (el.getAttribute("aria-modal") === "true") return true;
+        }
+      } catch (_err2) {}
+      return false;
+    }
+    function isInModalContext(node) {
+      var cur = node;
+      var steps = 0;
+      while (cur && steps <= 8) {
+        if (isModalElement(cur)) return true;
+        cur = cur.parentNode || (cur.nodeType === 11 ? cur.host : null);
+        steps += 1;
+      }
+      return false;
+    }
+    function getShadowDepth(node) {
+      var depth = 0;
+      var cur = node;
+      while (cur && depth <= MAX_SHADOW_DEPTH) {
+        if (cur.nodeType === 11 && cur.host) {
+          depth += 1;
+          cur = cur.host;
+        } else {
+          cur = cur.parentNode || null;
+        }
+      }
+      return depth;
+    }
+    function observeShadowRoot(sr) {
+      if (!sr || typeof sr !== "object") return false;
+      if (observedRoots.has(sr)) return false;
+      if (shadowCount >= MAX_SHADOW_ROOTS) {
+        rootOverflow = true;
+        return false;
+      }
+      try {
+        observer.observe(sr, obsOpts);
+        observedRoots.add(sr);
+        shadowCount += 1;
+        return true;
+      } catch (_err) {
+        return false;
+      }
+    }
+    function pushElementChildren(stack, container, depth, inModal) {
+      var list = container && container.children;
+      if (!list || typeof list.length !== "number") {
+        list = container && container.childNodes;
+      }
+      if (!list || typeof list.length !== "number") return;
+      for (var i = list.length - 1; i >= 0; i--) {
+        var child = list[i];
+        if (child && child.nodeType === 1) {
+          stack.push({ node: child, depth: depth, inModal: inModal });
+        }
+      }
+    }
+    function isDiscoveryExpired(state) {
+      if (state.deadlineMs === null) return false;
+      if (state.scannedCount > 0 && (state.scannedCount & 63) !== 0) return false;
+      return Date.now() >= state.deadlineMs;
+    }
+    function scanSubtree(root, startDepth, startInModal, state) {
+      if (done || !root || root.nodeType !== 1 || state.hitNodeCap || state.hitTimeCap) return;
+      var stack = [{ node: root, depth: startDepth, inModal: startInModal }];
+      while (stack.length > 0) {
+        if (done) return;
+        var item = stack.pop();
+        var node = item.node;
+        var depth = item.depth;
+        var inModal = item.inModal;
+        if (!node || typeof node !== "object" || state.scanned.has(node)) continue;
+        if (state.scannedCount >= state.maxNodes) {
+          state.hitNodeCap = true;
+          if (inModal) state.hitModalNodeCap = true;
+          break;
+        }
+        if (isDiscoveryExpired(state)) {
+          state.hitTimeCap = true;
+          if (inModal) state.hitModalNodeCap = true;
+          break;
+        }
+        state.scanned.add(node);
+        state.scannedCount += 1;
+        if (isOverlaySelf(node)) continue;
+        if (!inModal && isModalElement(node)) {
+          inModal = true;
+        }
+        var sr = null;
+        try { sr = node.shadowRoot || null; } catch (_err) {}
+        if (sr) {
+          if (depth >= MAX_SHADOW_DEPTH) {
+            depthOverflow = true;
+          } else {
+            if (observeShadowRoot(sr)) {
+              state.newlyAttached += 1;
+            }
+            pushElementChildren(stack, sr, depth + 1, inModal);
+          }
+        }
+        pushElementChildren(stack, node, depth, inModal);
+      }
+    }
+    function updateModalDiscoveryComplete() {
+      modalDiscoveryComplete =
+        !modalTruncated &&
+        !nodeOverflow &&
+        !rootOverflow &&
+        !depthOverflow &&
+        !batchOverflow &&
+        !discoveryIncomplete;
+    }
+    function discoverRoots() {
+      var discoveryBudgetMs = maxMs < MAX_DISCOVERY_MS ? maxMs : MAX_DISCOVERY_MS;
+      var state = {
+        scanned: new WeakSet(),
+        scannedCount: 0,
+        maxNodes: MAX_SCAN_NODES,
+        deadlineMs: Date.now() + discoveryBudgetMs,
+        hitNodeCap: false,
+        hitTimeCap: false,
+        hitModalNodeCap: false,
+        newlyAttached: 0
+      };
+      if (typeof document.querySelectorAll === "function") {
+        try {
+          var modals = document.querySelectorAll(MODAL_SELECTOR);
+          if (modals && typeof modals.length === "number") {
+            if (modals.length > MAX_MODAL_CANDIDATES) {
+              modalTruncated = true;
+            }
+            var limit = modals.length < MAX_MODAL_CANDIDATES ? modals.length : MAX_MODAL_CANDIDATES;
+            for (var m = 0; m < limit; m++) {
+              if (done) break;
+              if (state.hitNodeCap || state.hitTimeCap) {
+                nodeOverflow = true;
+                break;
+              }
+              var modalEl = modals[m];
+              if (modalEl && modalEl.nodeType === 1) {
+                scanSubtree(modalEl, 0, true, state);
+              }
+            }
+            if (state.hitModalNodeCap) {
+              nodeOverflow = true;
+            }
+          }
+        } catch (_err) {}
+      }
+      var body = document.body;
+      if (body && !done && !state.hitNodeCap && !state.hitTimeCap) {
+        var bodySr = null;
+        try { bodySr = body.shadowRoot || null; } catch (_err2) {}
+        if (bodySr) {
+          if (observeShadowRoot(bodySr)) {
+            state.newlyAttached += 1;
+          }
+          var bodySrChildren = bodySr.children;
+          if (!bodySrChildren || typeof bodySrChildren.length !== "number") {
+            bodySrChildren = bodySr.childNodes;
+          }
+          if (bodySrChildren && typeof bodySrChildren.length === "number") {
+            for (var bs = bodySrChildren.length - 1; bs >= 0; bs--) {
+              if (done || state.hitNodeCap || state.hitTimeCap) break;
+              var bsc = bodySrChildren[bs];
+              if (bsc && bsc.nodeType === 1) {
+                scanSubtree(bsc, 1, isModalElement(bsc), state);
+              }
+            }
+          }
+        }
+        var bodyChildren = body.children;
+        if (!bodyChildren || typeof bodyChildren.length !== "number") {
+          bodyChildren = body.childNodes;
+        }
+        if (bodyChildren && typeof bodyChildren.length === "number") {
+          for (var b = bodyChildren.length - 1; b >= 0; b--) {
+            if (done || state.hitNodeCap || state.hitTimeCap) break;
+            var bc = bodyChildren[b];
+            if (bc && bc.nodeType === 1) {
+              scanSubtree(bc, 0, isModalElement(bc), state);
+            }
+          }
+        }
+      } else if (!body && !done && !state.hitNodeCap && !state.hitTimeCap && document.documentElement && document.documentElement.nodeType === 1) {
+        scanSubtree(document.documentElement, 0, false, state);
+      }
+      if (state.hitNodeCap || state.hitTimeCap) {
+        discoveryIncomplete = true;
+      }
+      updateModalDiscoveryComplete();
+      return state.newlyAttached;
+    }
+    function handleMutations(records) {
+      if (done) return;
+      var hasRecords = records && typeof records.length === "number" && records.length > 0;
+      var anyRelevant = !hasRecords;
+      var batchState = null;
+      if (hasRecords) {
+        for (var i = 0; i < records.length; i++) {
+          var rec = records[i];
+          if (isOverlayRecord(rec)) continue;
+          anyRelevant = true;
+          var added = rec && rec.addedNodes;
+          if (added && typeof added.length === "number" && added.length > 0) {
+            if (!batchState) {
+              batchState = {
+                scanned: new WeakSet(),
+                scannedCount: 0,
+                maxNodes: MAX_BATCH_SCAN_NODES,
+                deadlineMs: null,
+                hitNodeCap: false,
+                hitTimeCap: false,
+                hitModalNodeCap: false,
+                newlyAttached: 0
+              };
+            }
+            for (var j = 0; j < added.length; j++) {
+              if (done || batchState.hitNodeCap) break;
+              var addedNode = added[j];
+              if (addedNode && addedNode.nodeType === 1) {
+                scanSubtree(addedNode, getShadowDepth(addedNode), isInModalContext(addedNode), batchState);
+              }
+            }
+            if (batchState.hitNodeCap || batchState.hitModalNodeCap) {
+              batchOverflow = true;
+              batchOverflowWave += 1;
+            }
+          }
+        }
+        if (batchState) {
+          updateModalDiscoveryComplete();
+        }
+      }
+      if (!anyRelevant) return;
+      scheduleQuiet();
+    }
     function scheduleQuiet() {
+      if (done) return;
       if (quietTimer !== null) clearTimeout(quietTimer);
-      quietTimer = setTimeout(function() { finish(true); }, quietMs);
+      quietTimer = setTimeout(function() {
+        quietTimer = null;
+        if (done) return;
+        if (!didQuietRescan || (batchOverflow && rescannedOverflowWave !== batchOverflowWave)) {
+          var wasBatchOverflow = batchOverflow;
+          var rescanWave = batchOverflowWave;
+          didQuietRescan = true;
+          if (wasBatchOverflow) {
+            rescannedOverflowWave = rescanWave;
+          }
+          var newlyAttached = discoverRoots();
+          if (done) return;
+          if (
+            wasBatchOverflow &&
+            batchOverflowWave === rescanWave &&
+            !nodeOverflow &&
+            !rootOverflow &&
+            !depthOverflow &&
+            !modalTruncated &&
+            !discoveryIncomplete
+          ) {
+            batchOverflow = false;
+            updateModalDiscoveryComplete();
+          }
+          if (newlyAttached > 0) {
+            scheduleQuiet();
+            return;
+          }
+        }
+        updateModalDiscoveryComplete();
+        finish(modalDiscoveryComplete);
+      }, quietMs);
     }
     var target = document.documentElement || document;
     if (!target || typeof MutationObserver !== "function") {
       finish(true);
       return;
     }
+    // Install maxTimer before initial shadow-root discovery so discovery is bounded by maxMs.
+    maxTimer = setTimeout(function() { finish(false); }, maxMs);
     try {
-      observer = new MutationObserver(function() { scheduleQuiet(); });
-      observer.observe(target, {
-        subtree: true,
-        childList: true,
-        attributes: true,
-        characterData: true
-      });
+      observer = new MutationObserver(handleMutations);
+      observer.observe(target, obsOpts);
+      observedRoots.add(target);
     } catch (_err) {
       finish(false);
       return;
     }
-    maxTimer = setTimeout(function() { finish(false); }, maxMs);
-    scheduleQuiet();
+    discoverRoots();
+    if (!done) {
+      scheduleQuiet();
+    }
   });
 })()`;
 }
@@ -206,6 +565,8 @@ export async function waitForDomQuiet(options: SettleDomOptions): Promise<Settle
       );
     }
 
+    // When host abort/timeout wins the race, the in-page script still cleans up
+    // its timers and disconnects its single MutationObserver under maxTimer.
     const outcome = await Promise.race(racePromises);
     if (isCancelled() || outcome === null) {
       return { settled: false };

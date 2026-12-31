@@ -4,6 +4,8 @@
  * Shadow DOM depth limits, and label-redirection semantics.
  */
 
+export const JS_IS_NODE_CONNECTED = "function() { return Boolean(this && this.isConnected); }";
+
 export const JS_READ_APPROVAL_LABEL = `function() {
                 const el = this;
                 if (!el) return "";

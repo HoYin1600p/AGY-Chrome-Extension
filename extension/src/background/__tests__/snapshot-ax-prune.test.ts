@@ -3,8 +3,14 @@ import { shouldSuppressCoveredStaticText } from "../snapshot-ax-covered.js";
 import {
   type AxPruneNodeLike,
   MAX_PRUNE_SUBTREE_NODES,
+  MODAL_CONTEXT_MAX_BYTES,
+  MODAL_CONTEXT_MAX_CHARS_PER_LINE,
+  MODAL_CONTEXT_MAX_LINES,
+  MODAL_ROLES,
+  PRIORITY_FALLBACK_ROLES,
   type PruneSubtreeContext,
   capTextPreservingMasks,
+  createModalContextBudget,
   isDecorativeBulletMarker,
   isDecorativeBulletSubtree,
   isFocusedFallbackNode,
@@ -270,6 +276,39 @@ describe("snapshot-ax-prune", () => {
     expect(
       isFocusedFallbackNode({ nodeId: "10", properties: [{ name: "focused", value: { value: true } }] }, "textbox"),
     ).toBe(true);
+  });
+
+  it("keeps status out of MODAL_ROLES while remaining in PRIORITY_FALLBACK_ROLES and enforces modal context budgets", () => {
+    expect(MODAL_ROLES.has("dialog")).toBe(true);
+    expect(MODAL_ROLES.has("alertdialog")).toBe(true);
+    expect(MODAL_ROLES.has("alert")).toBe(true);
+    expect(MODAL_ROLES.has("status")).toBe(false);
+    expect(PRIORITY_FALLBACK_ROLES.has("status")).toBe(true);
+
+    expect(MODAL_CONTEXT_MAX_CHARS_PER_LINE).toBe(200);
+    expect(MODAL_CONTEXT_MAX_LINES).toBe(12);
+    expect(MODAL_CONTEXT_MAX_BYTES).toBe(1_200);
+
+    expect(createModalContextBudget(10_000, 160)).toEqual({
+      maxLines: 12,
+      maxCharsPerLine: 160,
+      maxBytes: 1_200,
+    });
+    expect(createModalContextBudget(10_000, 500)).toEqual({
+      maxLines: 12,
+      maxCharsPerLine: 200,
+      maxBytes: 1_200,
+    });
+    expect(createModalContextBudget(100)).toEqual({
+      maxLines: 12,
+      maxCharsPerLine: 200,
+      maxBytes: 64,
+    });
+    expect(createModalContextBudget(1_000)).toEqual({
+      maxLines: 12,
+      maxCharsPerLine: 200,
+      maxBytes: 350,
+    });
   });
 
   it("handles empty redactedToken in capTextPreservingMasks without looping", () => {

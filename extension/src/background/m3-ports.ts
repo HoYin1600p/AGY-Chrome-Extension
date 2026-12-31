@@ -361,6 +361,7 @@ export interface VerifySelectionOptions {
 export interface ResolvePointerOptions {
   readonly force?: boolean;
   readonly allowScroll?: boolean;
+  readonly allowVisibilityRetry?: boolean;
   readonly allowLabelHit?: boolean;
   readonly labelForBackendNodeId?: number;
   readonly allowDifferentNode?: boolean;

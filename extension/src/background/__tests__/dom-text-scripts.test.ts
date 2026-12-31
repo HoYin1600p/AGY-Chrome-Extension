@@ -1,0 +1,773 @@
+import { describe, expect, it } from "vitest";
+import {
+  FLAT_DOM_TEXT_MAX_CHARS,
+  FLAT_DOM_TEXT_MAX_DEPTH,
+  FLAT_DOM_TEXT_MAX_MS,
+  FLAT_DOM_TEXT_MAX_NODES,
+  buildPageReadTextExpression,
+  buildReadNodeTextFunction,
+  buildTextWaitExpression,
+} from "../dom-text-scripts.js";
+
+interface MockStyle {
+  display?: string;
+  visibility?: string;
+  whiteSpace?: string;
+  textTransform?: string;
+}
+
+interface MockNode {
+  nodeType: number;
+  tagName?: string;
+  nodeName?: string;
+  nodeValue?: string;
+  attributes?: Record<string, string>;
+  childNodes?: MockNode[];
+  shadowRoot?: { mode?: string; childNodes?: MockNode[] } | null;
+  assignedNodes?: () => MockNode[];
+  innerText?: string;
+  textContent?: string;
+  value?: string;
+  hidden?: boolean;
+  open?: boolean;
+  style?: MockStyle;
+  getAttribute?: (name: string) => string | null;
+  hasAttribute?: (name: string) => boolean;
+  querySelector?: (selector: string) => MockNode | null;
+  querySelectorAll?: (selector: string) => MockNode[];
+}
+
+function el(
+  tagName: string,
+  opts: Partial<Omit<MockNode, "nodeType" | "tagName">> = {},
+): MockNode {
+  const attrs = opts.attributes ?? {};
+  return {
+    nodeType: 1,
+    tagName,
+    nodeName: tagName,
+    attributes: attrs,
+    getAttribute: (name: string) => (name in attrs ? attrs[name]! : null),
+    hasAttribute: (name: string) => name in attrs,
+    ...opts,
+  };
+}
+
+function text(nodeValue: string): MockNode {
+  return { nodeType: 3, nodeValue };
+}
+
+function runScript(expr: string, body: MockNode | null, styles?: Map<MockNode, MockStyle>) {
+  const fn = globalThis.Function(
+    "document",
+    "getComputedStyle",
+    `return (${expr});`,
+  ) as (doc: unknown, gcs: unknown) => unknown;
+  const gcs = (node: MockNode) => styles?.get(node) ?? node.style ?? {};
+  return fn({ body, documentElement: body }, gcs);
+}
+
+function runNodeFn(fnDecl: string, node: MockNode, styles?: Map<MockNode, MockStyle>) {
+  const fn = globalThis.Function(
+    "getComputedStyle",
+    `return (${fnDecl}).call(this);`,
+  ) as (this: MockNode, gcs: unknown) => unknown;
+  const gcs = (n: MockNode) => styles?.get(n) ?? n.style ?? {};
+  return fn.call(node, gcs);
+}
+
+describe("dom-text-scripts", () => {
+  it("exports locked caps and contains zero forbidden dynamic code patterns", () => {
+    expect(FLAT_DOM_TEXT_MAX_NODES).toBe(100_000);
+    expect(FLAT_DOM_TEXT_MAX_DEPTH).toBe(128);
+    expect(FLAT_DOM_TEXT_MAX_CHARS).toBe(2_097_152);
+    expect(FLAT_DOM_TEXT_MAX_MS).toBe(150);
+
+    const forbidden = [
+      /(?<![A-Za-z0-9_$.])import\s*\(/,
+      /(?<![A-Za-z0-9_$.])eval\s*\(/,
+      /\bnew\s+Function\s*\(/,
+    ];
+    for (const script of [
+      buildPageReadTextExpression(),
+      buildReadNodeTextFunction("[REDACTED]"),
+      buildTextWaitExpression("hello"),
+    ]) {
+      for (const re of forbidden) {
+        expect(re.test(script)).toBe(false);
+      }
+    }
+  });
+
+  it("handles targeted overlay, sensitive controls, non-sensitive controls, and synthetic mock fallback", () => {
+    const fnDecl = buildReadNodeTextFunction("[REDACTED]");
+
+    expect(
+      runNodeFn(fnDecl, el("AGY-CHROME-OVERLAY", { innerText: "overlay secret" })),
+    ).toEqual({ text: "", overflow: false });
+    expect(
+      runNodeFn(fnDecl, el("DIV", { attributes: { "data-agy-overlay": "1" }, innerText: "x" })),
+    ).toEqual({ text: "", overflow: false });
+
+    expect(
+      runNodeFn(fnDecl, el("INPUT", { attributes: { type: "password" }, value: "pw123" })),
+    ).toEqual({ text: "[REDACTED]", overflow: false });
+    expect(
+      runNodeFn(
+        fnDecl,
+        el("INPUT", { attributes: { type: "text", autocomplete: "one-time-code" }, value: "123456" }),
+      ),
+    ).toEqual({ text: "[REDACTED]", overflow: false });
+    expect(
+      runNodeFn(
+        fnDecl,
+        el("TEXTAREA", { attributes: { autocomplete: "cc-number" }, value: "4111" }),
+      ),
+    ).toEqual({ text: "[REDACTED]", overflow: false });
+    expect(
+      runNodeFn(
+        fnDecl,
+        el("SELECT", { attributes: { autocomplete: "current-password" }, value: "secret" }),
+      ),
+    ).toEqual({ text: "[REDACTED]", overflow: false });
+
+    expect(
+      runNodeFn(fnDecl, el("INPUT", { attributes: { type: "text" }, value: "public-val" })),
+    ).toEqual({ text: "public-val", overflow: false });
+    expect(
+      runNodeFn(fnDecl, el("DIV", { innerText: "synthetic inner", textContent: "fallback" })),
+    ).toEqual({ text: "synthetic inner", overflow: false });
+    expect(runNodeFn(fnDecl, el("DIV", { textContent: "synthetic textContent" }))).toEqual({
+      text: "synthetic textContent",
+      overflow: false,
+    });
+  });
+
+  it("walks open shadow roots, slots (assigned + fallback), preserves aria-hidden, skips overlay/non-rendered/input values", () => {
+    const slotted = el("SPAN", { attributes: { slot: "title" }, childNodes: [text("Slotted Title")] });
+    const unassigned = el("SPAN", { childNodes: [text("Unassigned Light")] });
+    const namedSlot = el("SLOT", {
+      attributes: { name: "title" },
+      assignedNodes: () => [slotted],
+      childNodes: [text("Fallback Title")],
+    });
+    const emptySlot = el("SLOT", {
+      attributes: { name: "subtitle" },
+      assignedNodes: () => [],
+      childNodes: [text("Fallback Subtitle")],
+    });
+    const host = el("MY-CARD", {
+      childNodes: [slotted, unassigned],
+      shadowRoot: {
+        mode: "open",
+        childNodes: [
+          el("DIV", { childNodes: [namedSlot] }),
+          el("DIV", { childNodes: [emptySlot] }),
+          el("SPAN", {
+            attributes: { "aria-hidden": "true" },
+            childNodes: [text("Visible Aria Hidden")],
+          }),
+          el("DIV", { style: { display: "none" }, childNodes: [text("Display None")] }),
+          el("DIV", { attributes: { hidden: "" }, childNodes: [text("Hidden Attr")] }),
+          el("DIALOG", { childNodes: [text("Closed Dialog")] }),
+          el("AGY-CHROME-OVERLAY", { childNodes: [text("Overlay Hidden")] }),
+          el("SCRIPT", { childNodes: [text("alert(1)")] }),
+          el("INPUT", { attributes: { type: "text" }, value: "ignored-value" }),
+          el("INPUT", { attributes: { type: "password" }, value: "secret" }),
+        ],
+      },
+    });
+    const body = el("BODY", {
+      innerText: "should-bypass-native-because-shadow-desc",
+      childNodes: [host],
+    });
+
+    const result = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(result.overflow).toBe(false);
+    expect(result.text).toContain("Slotted Title");
+    expect(result.text).toContain("Fallback Subtitle");
+    expect(result.text).toContain("Visible Aria Hidden");
+    expect(result.text).not.toContain("[REDACTED]");
+    expect(result.text).not.toContain("secret");
+    expect(result.text).not.toContain("Fallback Title");
+    expect(result.text).not.toContain("Unassigned Light");
+    expect(result.text).not.toContain("Display None");
+    expect(result.text).not.toContain("Hidden Attr");
+    expect(result.text).not.toContain("Closed Dialog");
+    expect(result.text).not.toContain("Overlay Hidden");
+    expect(result.text).not.toContain("alert(1)");
+    expect(result.text).not.toContain("ignored-value");
+    expect(result.text).not.toContain("should-bypass-native");
+  });
+
+  it("applies layout separators, whitespace collapse/pre preservation, text-transform, and visibility override", () => {
+    const body = el("BODY", {
+      childNodes: [
+        el("DIV", {
+          childNodes: [text("  Hello   "), text("world  ")],
+        }),
+        el("BR"),
+        el("TABLE", {
+          childNodes: [
+            el("TR", {
+              childNodes: [
+                el("TD", { childNodes: [text("A")] }),
+                el("TD", { childNodes: [text("B")] }),
+              ],
+            }),
+          ],
+        }),
+        el("PRE", { childNodes: [text("x   y\n  z")] }),
+        el("SPAN", {
+          style: { textTransform: "uppercase" },
+          childNodes: [text("upper")],
+        }),
+        el("DIV", {
+          style: { visibility: "hidden" },
+          childNodes: [
+            text("vis-hidden"),
+            el("SPAN", { style: { visibility: "visible" }, childNodes: [text("vis-shown")] }),
+          ],
+        }),
+        // Shadow host with no text ensures flat-tree walk runs
+        el("X-EMPTY", { shadowRoot: { mode: "open", childNodes: [] } }),
+      ],
+    });
+    const res = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(false);
+    expect(res.text).toContain("Hello world");
+    expect(res.text).toContain("A\tB");
+    expect(res.text).toContain("x   y\n  z");
+    expect(res.text).toContain("UPPER");
+    expect(res.text).not.toContain("vis-hidden");
+    expect(res.text).toContain("vis-shown");
+  });
+
+  it("uses native fast path in buildTextWaitExpression and falls back to flat-tree walk with overflow handling", () => {
+    // Native fast path matches immediately even with shadow root present.
+    const nativeHitBody = el("BODY", {
+      innerText: "line1\nTarget Token\nline3",
+      childNodes: [el("X-HOST", { shadowRoot: { mode: "open", childNodes: [text("Other")] } })],
+    });
+    expect(runScript(buildTextWaitExpression("Target Token"), nativeHitBody)).toEqual({
+      matched: true,
+      snippet: "Target Token",
+      matchOffset: 0,
+      matchLength: 12,
+      contextComplete: true,
+      overflow: false,
+    });
+
+    // Native misses -> flat-tree walk finds text in open shadow DOM.
+    const shadowHitBody = el("BODY", {
+      innerText: "outer only",
+      childNodes: [
+        el("X-HOST", { shadowRoot: { mode: "open", childNodes: [text("Shadow Ready")] } }),
+      ],
+    });
+    expect(runScript(buildTextWaitExpression("Shadow Ready"), shadowHitBody)).toEqual({
+      matched: true,
+      snippet: "Shadow Ready",
+      matchOffset: 0,
+      matchLength: 12,
+      contextComplete: true,
+      overflow: false,
+    });
+
+    // Depth overflow in flat-tree walk (with open shadow root) aborts globally and reports overflow: true.
+    let deepShadow: MockNode = el("X-DEEP", {
+      shadowRoot: { mode: "open", childNodes: [text("too deep needle")] },
+    });
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_DEPTH + 10; i += 1) {
+      deepShadow = el("DIV", { childNodes: [deepShadow] });
+    }
+    const overflowBody = el("BODY", {
+      innerText: "",
+      childNodes: [deepShadow, text("should never concatenate after overflow")],
+    });
+    const pageOverflow = runScript(buildPageReadTextExpression(), overflowBody) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(pageOverflow.overflow).toBe(true);
+    expect(pageOverflow.text).not.toContain("should never concatenate");
+
+    const waitOverflow = runScript(buildTextWaitExpression("too deep needle"), overflowBody) as {
+      matched: boolean;
+      overflow: boolean;
+    };
+    expect(waitOverflow.matched).toBe(false);
+    expect(waitOverflow.overflow).toBe(true);
+  });
+
+  it("preserves native innerText on deep (>135 levels) and large (>100k nodes) light-DOM pages without shadow roots", () => {
+    let deepLight: MockNode = text("deep leaf");
+    for (let i = 0; i < 140; i += 1) {
+      deepLight = el("DIV", { childNodes: [deepLight] });
+    }
+    const deepLightBody = el("BODY", {
+      innerText: "Visible deep light-DOM page text",
+      childNodes: [deepLight],
+    });
+    expect(runScript(buildPageReadTextExpression(), deepLightBody)).toEqual({
+      text: "Visible deep light-DOM page text",
+      overflow: false,
+    });
+
+    const manyChildren: MockNode[] = new Array(FLAT_DOM_TEXT_MAX_NODES + 5);
+    for (let i = 0; i < manyChildren.length; i += 1) {
+      manyChildren[i] = el("SPAN", {});
+    }
+    const largeLightBody = el("BODY", {
+      innerText: "Visible large light-DOM page text",
+      childNodes: manyChildren,
+    });
+    expect(runScript(buildPageReadTextExpression(), largeLightBody)).toEqual({
+      text: "Visible large light-DOM page text",
+      overflow: true,
+    });
+  });
+
+  it("does not fall through to textContent on shadow-only pages in buildTextWaitExpression", () => {
+    const body = el("BODY", {
+      innerText: "",
+      textContent: "script-needle style-needle hidden-needle",
+      childNodes: [
+        el("SCRIPT", { childNodes: [text("script-needle")] }),
+        el("STYLE", { childNodes: [text("style-needle")] }),
+        el("DIV", { style: { display: "none" }, childNodes: [text("hidden-needle")] }),
+        el("X-HOST", { shadowRoot: { mode: "open", childNodes: [text("real shadow text")] } }),
+      ],
+    });
+    expect(runScript(buildTextWaitExpression("script-needle"), body)).toEqual({
+      matched: false,
+      snippet: "",
+      overflow: false,
+    });
+    expect(runScript(buildTextWaitExpression("style-needle"), body)).toEqual({
+      matched: false,
+      snippet: "",
+      overflow: false,
+    });
+    expect(runScript(buildTextWaitExpression("hidden-needle"), body)).toEqual({
+      matched: false,
+      snippet: "",
+      overflow: false,
+    });
+    expect(runScript(buildTextWaitExpression("real shadow text"), body)).toEqual({
+      matched: true,
+      snippet: "real shadow text",
+      matchOffset: 0,
+      matchLength: 16,
+      contextComplete: true,
+      overflow: false,
+    });
+  });
+
+  it("never bypasses slot assignedNodes when a slot-containing wrapper has native innerText", () => {
+    const slotted = el("SPAN", { childNodes: [text("Projected Slot Content")] });
+    const slot = el("SLOT", {
+      assignedNodes: () => [slotted],
+      childNodes: [text("Fallback Content")],
+    });
+    const innerWrapper = el("DIV", {
+      innerText: "Fallback Content",
+      childNodes: [slot],
+    });
+    const host = el("X-SLOT-HOST", {
+      innerText: "Host Native Inner",
+      childNodes: [slotted],
+      shadowRoot: { mode: "open", childNodes: [innerWrapper] },
+    });
+    const res = runScript(buildPageReadTextExpression(), host) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(false);
+    expect(res.text).toContain("Projected Slot Content");
+    expect(res.text).not.toContain("Fallback Content");
+    expect(res.text).not.toContain("Host Native Inner");
+
+    // Light-DOM wrapper around a <slot> with no shadow root also reaches assignedNodes().
+    const lightWrapper = el("DIV", {
+      innerText: "Wrong Light Wrapper",
+      childNodes: [
+        el("SLOT", {
+          assignedNodes: () => [el("SPAN", { childNodes: [text("Light Assigned")] })],
+          childNodes: [text("Wrong Light Fallback")],
+        }),
+      ],
+    });
+    const lightRes = runScript(buildPageReadTextExpression(), lightWrapper) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(lightRes.overflow).toBe(false);
+    expect(lightRes.text).toContain("Light Assigned");
+    expect(lightRes.text).not.toContain("Wrong Light Wrapper");
+    expect(lightRes.text).not.toContain("Wrong Light Fallback");
+  });
+
+  it("skips sensitive input descendants silently during page/container walks while redacting direct targets", () => {
+    const container = el("FORM", {
+      childNodes: [
+        el("LABEL", { childNodes: [text("Password")] }),
+        el("INPUT", { attributes: { type: "password" }, value: "super-secret" }),
+        el("X-EMPTY", { shadowRoot: { mode: "open", childNodes: [] } }),
+      ],
+    });
+    const pageRes = runScript(buildPageReadTextExpression(), container) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(pageRes.overflow).toBe(false);
+    expect(pageRes.text).toContain("Password");
+    expect(pageRes.text).not.toContain("[REDACTED]");
+    expect(pageRes.text).not.toContain("super-secret");
+
+    const fnDecl = buildReadNodeTextFunction("[REDACTED]");
+    expect(runNodeFn(fnDecl, container)).toEqual({
+      text: "Password",
+      overflow: false,
+    });
+    expect(
+      runNodeFn(fnDecl, el("INPUT", { attributes: { type: "password" }, value: "super-secret" })),
+    ).toEqual({
+      text: "[REDACTED]",
+      overflow: false,
+    });
+  });
+
+  it("collapses whitespace when white-space is reset to normal or nowrap inside <pre>", () => {
+    const body = el("BODY", {
+      childNodes: [
+        el("PRE", {
+          childNodes: [
+            el("SPAN", {
+              style: { whiteSpace: "normal" },
+              childNodes: [text("  a   b  ")],
+            }),
+          ],
+        }),
+        el("PRE", {
+          childNodes: [
+            el("SPAN", {
+              style: { whiteSpace: "nowrap" },
+              childNodes: [text("  c   d  ")],
+            }),
+          ],
+        }),
+        el("PRE", {
+          style: { whiteSpace: "normal" },
+          childNodes: [text("  e   f  ")],
+        }),
+        el("X-EMPTY", { shadowRoot: { mode: "open", childNodes: [] } }),
+      ],
+    });
+    const res = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(false);
+    expect(res.text).toContain("a b");
+    expect(res.text).not.toContain("a   b");
+    expect(res.text).toContain("c d");
+    expect(res.text).not.toContain("c   d");
+    expect(res.text).toContain("e f");
+    expect(res.text).not.toContain("e   f");
+  });
+
+  it("never leaks sensitive <select> option text via native innerText in page reads or text waits", () => {
+    const selectOnlyBody = el("BODY", {
+      innerText: "SECRET123",
+      childNodes: [
+        el("SELECT", {
+          attributes: { autocomplete: "cc-exp" },
+          childNodes: [el("OPTION", { childNodes: [text("SECRET123")] })],
+        }),
+      ],
+    });
+    expect(runScript(buildPageReadTextExpression(), selectOnlyBody)).toEqual({
+      text: "",
+      overflow: false,
+    });
+    expect(runScript(buildTextWaitExpression("SECRET123"), selectOnlyBody)).toEqual({
+      matched: false,
+      snippet: "",
+      overflow: false,
+    });
+
+    const mixedBody = el("BODY", {
+      innerText: "Card Expiry\nSECRET123",
+      childNodes: [
+        el("LABEL", { childNodes: [text("Card Expiry")] }),
+        el("SELECT", {
+          attributes: { autocomplete: "current-password" },
+          childNodes: [el("OPTION", { childNodes: [text("SECRET123")] })],
+        }),
+      ],
+    });
+    const mixedRead = runScript(buildPageReadTextExpression(), mixedBody) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(mixedRead.overflow).toBe(false);
+    expect(mixedRead.text).toContain("Card Expiry");
+    expect(mixedRead.text).not.toContain("SECRET123");
+    expect(runScript(buildTextWaitExpression("SECRET123"), mixedBody)).toEqual({
+      matched: false,
+      snippet: "",
+      overflow: false,
+    });
+    expect(runScript(buildTextWaitExpression("Card Expiry"), mixedBody)).toMatchObject({
+      matched: true,
+      snippet: "Card Expiry",
+      overflow: false,
+    });
+  });
+
+  it("makes zero getComputedStyle calls during the mark pass on a 15,000-element light-DOM page", () => {
+    const children: MockNode[] = new Array(15_000);
+    for (let i = 0; i < children.length; i += 1) {
+      children[i] = el("DIV", { childNodes: [el("SPAN", {})] });
+    }
+    const largeLightBody = el("BODY", {
+      innerText: "Plain 15k light-DOM page",
+      childNodes: children,
+    });
+
+    let gcsCalls = 0;
+    const throwingGcs = () => {
+      gcsCalls += 1;
+      throw new Error("getComputedStyle must not be called in mark pass");
+    };
+
+    const runWithGcs = (expr: string) => {
+      const fn = globalThis.Function(
+        "document",
+        "getComputedStyle",
+        `return (${expr});`,
+      ) as (doc: unknown, gcs: unknown) => unknown;
+      return fn({ body: largeLightBody, documentElement: largeLightBody }, throwingGcs);
+    };
+
+    expect(runWithGcs(buildPageReadTextExpression())).toEqual({
+      text: "Plain 15k light-DOM page",
+      overflow: false,
+    });
+    expect(gcsCalls).toBe(0);
+
+    expect(runWithGcs(buildTextWaitExpression("Plain 15k"))).toMatchObject({
+      matched: true,
+      snippet: "Plain 15k light-DOM page",
+      overflow: false,
+    });
+    expect(gcsCalls).toBe(0);
+  });
+
+  it("does not leak overlay text when markOverflow triggers", () => {
+    const spanCount = FLAT_DOM_TEXT_MAX_NODES + 5;
+    const startChildren: MockNode[] = [
+      el("DIV", { innerText: "Clean Start", childNodes: [text("Clean Start")] }),
+      el("AGY-CHROME-OVERLAY", {
+        innerText: "OVERLAY_SECRET_START",
+        childNodes: [text("OVERLAY_SECRET_START")],
+      }),
+    ];
+    for (let i = 0; i < spanCount; i += 1) {
+      startChildren.push(el("SPAN", {}));
+    }
+    const startOverlayBody = el("BODY", {
+      innerText: "Clean Start\nOVERLAY_SECRET_START",
+      childNodes: startChildren,
+    });
+    const startRes = runScript(buildPageReadTextExpression(), startOverlayBody) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(startRes.overflow).toBe(true);
+    expect(startRes.text).toContain("Clean Start");
+    expect(startRes.text).not.toContain("OVERLAY_SECRET_START");
+
+    const endChildren: MockNode[] = [
+      el("DIV", { innerText: "Clean End", childNodes: [text("Clean End")] }),
+    ];
+    for (let i = 0; i < spanCount; i += 1) {
+      endChildren.push(el("SPAN", {}));
+    }
+    endChildren.push(
+      el("DIV", {
+        attributes: { "data-agy-overlay": "1" },
+        innerText: "OVERLAY_SECRET_END",
+        childNodes: [text("OVERLAY_SECRET_END")],
+      }),
+    );
+    const endOverlayBody = el("BODY", {
+      innerText: "Clean End\nOVERLAY_SECRET_END",
+      childNodes: endChildren,
+    });
+    const endRes = runScript(buildPageReadTextExpression(), endOverlayBody) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(endRes.overflow).toBe(true);
+    expect(endRes.text).toContain("Clean End");
+    expect(endRes.text).not.toContain("OVERLAY_SECRET_END");
+  });
+
+  it("does not leak sensitive <select> text when markOverflow triggers", () => {
+    const children: MockNode[] = [
+      el("DIV", { innerText: "Clean Content", childNodes: [text("Clean Content")] }),
+      el("SELECT", {
+        attributes: { autocomplete: "cc-exp" },
+        childNodes: [el("OPTION", { childNodes: [text("CC_EXP_SECRET")] })],
+      }),
+    ];
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_NODES + 5; i += 1) {
+      children.push(el("SPAN", {}));
+    }
+    const body = el("BODY", {
+      innerText: "Clean Content\nCC_EXP_SECRET",
+      childNodes: children,
+    });
+    const res = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(true);
+    expect(res.text).toContain("Clean Content");
+    expect(res.text).not.toContain("CC_EXP_SECRET");
+  });
+
+  it("does not leak late sensitive <select> placed after MAX_NODES + 5 spans when markOverflow triggers", () => {
+    const lateSelect = el("SELECT", {
+      attributes: { autocomplete: "cc-exp" },
+      childNodes: [el("OPTION", { childNodes: [text("CC_SECRET_END")] })],
+    });
+    const children: MockNode[] = [
+      el("DIV", { innerText: "Clean Prefix", childNodes: [text("Clean Prefix")] }),
+    ];
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_NODES + 5; i += 1) {
+      children.push(el("SPAN", {}));
+    }
+    children.push(lateSelect);
+    const body = el("BODY", {
+      innerText: "Clean Prefix\nCC_SECRET_END",
+      childNodes: children,
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel === "select[autocomplete]" ? [lateSelect] : []),
+    });
+    const res = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(true);
+    expect(res.text).toContain("Clean Prefix");
+    expect(res.text).not.toContain("CC_SECRET_END");
+  });
+
+  it("does not leak nested [data-agy-overlay='1'] placed after MAX_NODES + 5 spans when markOverflow triggers", () => {
+    const nestedOverlay = el("DIV", {
+      attributes: { "data-agy-overlay": "1" },
+      innerText: "NESTED_OVERLAY_SECRET",
+      childNodes: [text("NESTED_OVERLAY_SECRET")],
+    });
+    const children: MockNode[] = [
+      el("DIV", { innerText: "Clean Prefix", childNodes: [text("Clean Prefix")] }),
+    ];
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_NODES + 5; i += 1) {
+      children.push(el("SPAN", {}));
+    }
+    children.push(el("DIV", { childNodes: [nestedOverlay] }));
+    const body = el("BODY", {
+      innerText: "Clean Prefix\nNESTED_OVERLAY_SECRET",
+      childNodes: children,
+      querySelector: (sel: string) =>
+        sel.includes("data-agy-overlay") ? nestedOverlay : null,
+      querySelectorAll: () => [],
+    });
+    const res = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(true);
+    expect(res.text).toContain("Clean Prefix");
+    expect(res.text).not.toContain("NESTED_OVERLAY_SECRET");
+  });
+
+  it("never matches AGY-CHROME-OVERLAY text in buildTextWaitExpression native fast path", () => {
+    const overlay = el("AGY-CHROME-OVERLAY", {
+      innerText: "OVERLAY_TEXT",
+      childNodes: [text("OVERLAY_TEXT")],
+    });
+    const bodyNoQs = el("BODY", {
+      innerText: "Page Body\nOVERLAY_TEXT",
+      childNodes: [
+        el("DIV", { innerText: "Page Body", childNodes: [text("Page Body")] }),
+        overlay,
+      ],
+    });
+    expect(runScript(buildTextWaitExpression("OVERLAY_TEXT"), bodyNoQs)).toMatchObject({
+      matched: false,
+    });
+
+    const bodyWithQs = el("BODY", {
+      innerText: "Page Body\nOVERLAY_TEXT",
+      childNodes: [
+        el("DIV", { innerText: "Page Body", childNodes: [text("Page Body")] }),
+        overlay,
+      ],
+      querySelector: (sel: string) =>
+        sel.includes("agy-chrome-overlay") ? overlay : null,
+      querySelectorAll: () => [],
+    });
+    expect(runScript(buildTextWaitExpression("OVERLAY_TEXT"), bodyWithQs)).toMatchObject({
+      matched: false,
+    });
+  });
+
+  it("grants walkNode a fresh time budget after markOverflow times out on overlay", () => {
+    const origNow = performance.now.bind(performance);
+    let calls = 0;
+    performance.now = () => {
+      calls += 1;
+      // Call 1: startMs = 0; Call 2: 10; Call 3: 200 -> markOverflow (>= 150ms)
+      // Call 4: walkStartMs = 200; Calls 5+: 210, 220, ... (< 200 + 150ms)
+      if (calls <= 1) return 0;
+      if (calls === 2) return 10;
+      if (calls === 3) return 200;
+      return 200 + (calls - 3) * 10;
+    };
+    try {
+      const body = el("BODY", {
+        innerText: "Clean After Timeout\nOVERLAY_TIMEOUT_SECRET",
+        childNodes: [
+          el("DIV", {
+            innerText: "Clean After Timeout",
+            childNodes: [text("Clean After Timeout")],
+          }),
+          el("DIV", { childNodes: [el("SPAN", {})] }),
+          el("AGY-CHROME-OVERLAY", {
+            innerText: "OVERLAY_TIMEOUT_SECRET",
+            childNodes: [text("OVERLAY_TIMEOUT_SECRET")],
+          }),
+        ],
+      });
+      const res = runScript(buildPageReadTextExpression(), body) as {
+        text: string;
+        overflow: boolean;
+      };
+      expect(res.overflow).toBe(true);
+      expect(res.text).toContain("Clean After Timeout");
+      expect(res.text).not.toContain("OVERLAY_TIMEOUT_SECRET");
+    } finally {
+      performance.now = origNow;
+    }
+  });
+});
