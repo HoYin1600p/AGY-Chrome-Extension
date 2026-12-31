@@ -11,6 +11,33 @@ export interface ActionDelta {
   documentGeneration: DocumentGeneration;
   focusedRef?: ElementRef | null;
   runtimeState: TabRuntimeState;
+  /**
+   * Optional inline post-action snapshot captured when `includeSnapshot: true` succeeded.
+   *
+   * Three-state producer contract (enforced producer-side; explicit JSON `null` deserializes to
+   * `None` and is omitted on re-serialization):
+   * - Unrequested (`includeSnapshot` omitted/`false`/`null`, approval waits, or unsatisfied
+   *   non-dialog `browser_wait` timeouts without dialog interruption): `snapshot`,
+   *   `snapshot_settled`, and `snapshot_skipped_reason` are all `None`.
+   * - Captured: `snapshot` is `Some`, `snapshot_settled` is `Some(true | false)`, and
+   *   `snapshot_skipped_reason` is `None`.
+   * - Skipped: `snapshot` and `snapshot_settled` are `None`, and `snapshot_skipped_reason` is
+   *   `Some(...)`.
+   *
+   * `snapshot` and `snapshot_skipped_reason` are mutually exclusive.
+   */
+  snapshot?: SnapshotOutput | null;
+  /**
+   * Whether the DOM settled before `snapshot` was captured (`false` = DOM did not quiet within
+   * the bounded settle window, or settle was skipped for `scroll`, `wait`, or `navigate` with
+   * `waitUntil != "commit"`). Present (`Some`) only when `snapshot` is `Some`.
+   */
+  snapshotSettled?: boolean | null;
+  /**
+   * Reason an optional post-action inline snapshot (`includeSnapshot: true`) was skipped.
+   * Mutually exclusive with `snapshot` and `snapshot_settled`.
+   */
+  snapshotSkippedReason?: SnapshotSkipReason | null;
   summary: string;
   title: string;
   titleTruncated: boolean;
@@ -145,6 +172,7 @@ export interface ClickInput {
   button?: MouseButton | null;
   clickCount?: number | null;
   force?: boolean | null;
+  includeSnapshot?: boolean | null;
   modifiers?: KeyModifier[] | null;
   tabId: number;
   target: RefTarget;
@@ -439,6 +467,7 @@ export interface DialogInfo {
 export interface DialogInput {
   action: DialogAction;
   dialogGeneration: DialogGeneration;
+  includeSnapshot?: boolean | null;
   promptText?: string | null;
   tabId: number;
 }
@@ -621,6 +650,7 @@ export type Envelope =
       deadlineMs: SafeU64;
       dispatchEvents?: boolean | null;
       id: string;
+      includeSnapshot?: boolean | null;
       kind: "upload_dispatch";
       profileId?: ProfileId | null;
       /**
@@ -745,6 +775,7 @@ export type ExecutionState = "idle" | "executing" | "draining";
 
 export interface FillFormInput {
   fields: FormFieldEntry[];
+  includeSnapshot?: boolean | null;
   submitTarget?: RefTarget | null;
   tabId: number;
 }
@@ -795,6 +826,7 @@ export type NavigateAction = "goto" | "back" | "forward" | "reload";
 
 export interface NavigateInput {
   action: NavigateAction;
+  includeSnapshot?: boolean | null;
   tabId: number;
   url?: string | null;
   waitUntil?: LoadState | null;
@@ -852,6 +884,7 @@ export type PointerAction = "hover" | "drag" | "move";
 export interface PointerInput {
   action: PointerAction;
   endTarget?: RefTarget | null;
+  includeSnapshot?: boolean | null;
   modifiers?: KeyModifier[] | null;
   steps?: number | null;
   tabId: number;
@@ -866,6 +899,7 @@ export interface PointerOutput {
 }
 
 export interface PressKeyInput {
+  includeSnapshot?: boolean | null;
   key: string;
   modifiers?: KeyModifier[] | null;
   tabId: number;
@@ -1025,6 +1059,7 @@ export interface ScrollInput {
   behavior?: ScrollBehavior | null;
   deltaX: number;
   deltaY: number;
+  includeSnapshot?: boolean | null;
   tabId: number;
   target?: RefTarget | null;
 }
@@ -1077,6 +1112,7 @@ export interface Settings {
 }
 
 export interface SnapshotInput {
+  compact?: boolean | null;
   frameId?: string | null;
   includeHidden?: boolean | null;
   interactiveOnly?: boolean | null;
@@ -1107,6 +1143,19 @@ export interface SnapshotRefMeta {
   ref: ElementRef;
   role: string;
 }
+
+/**
+ * Reason an optional post-action inline snapshot (`includeSnapshot: true`) was skipped.
+ */
+export type SnapshotSkipReason =
+  | "dialog_active"
+  | "navigation_pending"
+  | "deadline_insufficient"
+  | "blocked_origin"
+  | "authority_changed"
+  | "tab_busy"
+  | "output_budget_exceeded"
+  | "capture_failed";
 
 /**
  * Discriminated body for `stage_files_response`.
@@ -1248,6 +1297,7 @@ export interface TabSummary {
 export interface TypeInput {
   clearFirst?: boolean | null;
   delayMs?: number | null;
+  includeSnapshot?: boolean | null;
   submit?: boolean | null;
   tabId: number;
   target?: RefTarget | null;
@@ -1278,6 +1328,7 @@ export interface UntrustedPageContent {
  */
 export interface UploadFilesInput {
   dispatchEvents?: boolean | null;
+  includeSnapshot?: boolean | null;
   /**
    * @minItems 1
    * @maxItems 64
@@ -1341,6 +1392,13 @@ export type WaitCondition =
 
 export interface WaitInput {
   condition: WaitCondition;
+  /**
+   * Request an optional post-wait inline snapshot on `delta`.
+   * Ignored when `condition.kind == "approval"` (no normal lease / `delta` is `None`).
+   * Unsatisfied non-dialog `browser_wait` timeouts (without dialog interruption) omit all
+   * three snapshot fields (`snapshot`, `snapshotSettled`, `snapshotSkippedReason`).
+   */
+  includeSnapshot?: boolean | null;
   tabId: number;
   timeoutMs?: SafeU64 | null;
 }

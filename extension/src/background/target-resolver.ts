@@ -242,6 +242,9 @@ export interface SnapshotCaptureOptions {
   frameId?: string | null;
   interactiveOnly?: boolean | null;
   reuseCachedIfPresent?: boolean | null;
+  compact?: boolean | null;
+  maxSerializedContentBytes?: number | null;
+  deferPublish?: boolean;
 }
 
 export interface ReadTextOptions {
@@ -505,6 +508,7 @@ interface TabTargetState {
   sessionsById: Map<string, SessionRecord>;
   sessionIdByFrameId: Map<string, string>;
   rootFrameId: string | null;
+  snapshotPublishSeq: number;
   refsByDocKey: Map<string, Map<string, ElementRefEntry>>;
   visibleRefListByDocKey: Map<string, ElementRefEntry[]>;
 }
@@ -619,6 +623,7 @@ function emptyTabState(): TabTargetState {
     sessionsById: new Map(),
     sessionIdByFrameId: new Map(),
     rootFrameId: null,
+    snapshotPublishSeq: 0,
     refsByDocKey: new Map(),
     visibleRefListByDocKey: new Map(),
   };
@@ -2159,36 +2164,48 @@ export class TargetResolver implements ActionTargetResolverPort {
   }
 
   private purgeRefsForSession(state: TabTargetState, sessionId: string): void {
+    let changed = false;
     for (const [key, map] of state.refsByDocKey.entries()) {
       for (const [ref, entry] of map.entries()) {
         if (entry.sessionId === sessionId) {
           map.delete(ref);
+          changed = true;
         }
       }
       const list = state.visibleRefListByDocKey.get(key);
       if (list) {
-        state.visibleRefListByDocKey.set(
-          key,
-          list.filter((entry) => entry.sessionId !== sessionId),
-        );
+        const filtered = list.filter((entry) => entry.sessionId !== sessionId);
+        if (filtered.length !== list.length) {
+          state.visibleRefListByDocKey.set(key, filtered);
+          changed = true;
+        }
       }
+    }
+    if (changed) {
+      state.snapshotPublishSeq += 1;
     }
   }
 
   private purgeRefsForFrame(state: TabTargetState, frameId: string): void {
+    let changed = false;
     for (const [key, map] of state.refsByDocKey.entries()) {
       for (const [ref, entry] of map.entries()) {
         if (entry.frameId === frameId) {
           map.delete(ref);
+          changed = true;
         }
       }
       const list = state.visibleRefListByDocKey.get(key);
       if (list) {
-        state.visibleRefListByDocKey.set(
-          key,
-          list.filter((entry) => entry.frameId !== frameId),
-        );
+        const filtered = list.filter((entry) => entry.frameId !== frameId);
+        if (filtered.length !== list.length) {
+          state.visibleRefListByDocKey.set(key, filtered);
+          changed = true;
+        }
       }
+    }
+    if (changed) {
+      state.snapshotPublishSeq += 1;
     }
   }
 
@@ -2277,6 +2294,7 @@ export class TargetResolver implements ActionTargetResolverPort {
 
     state.refsByDocKey.clear();
     state.visibleRefListByDocKey.clear();
+    state.snapshotPublishSeq += 1;
     state.framesById.clear();
     state.rootFrameId = null;
 
@@ -4671,10 +4689,18 @@ export class TargetResolver implements ActionTargetResolverPort {
     options: SnapshotCaptureOptions = {},
     signal?: AbortSignal,
     cdp?: CdpPort,
-  ): Promise<{ snapshot: SnapshotOutput; visibleRefs: ElementRefEntry[] }> {
+  ): Promise<{ snapshot: SnapshotOutput; visibleRefs: ElementRefEntry[]; publish?: () => boolean }> {
     const port = cdp ?? this.debuggerTransport;
     return this.withSnapshotLock(tabId, signal, async () => {
       throwIfAborted(signal);
+      const compact = options.compact === true;
+      const deferPublish = options.deferPublish === true;
+      const maxSerializedContentBytes =
+        typeof options.maxSerializedContentBytes === "number" &&
+        Number.isFinite(options.maxSerializedContentBytes) &&
+        options.maxSerializedContentBytes > 0
+          ? Math.floor(options.maxSerializedContentBytes)
+          : null;
       const includeHidden = options.includeHidden === true;
       const interactiveOnly = options.interactiveOnly === true;
       const maxNodes = clampMaxNodes(options.maxNodes);
@@ -4707,17 +4733,19 @@ export class TargetResolver implements ActionTargetResolverPort {
                 ? (state.framesById.get(state.rootFrameId)?.url ?? "")
                 : "";
           const cachedBoundary = createUntrustedBoundary(this.randomHex);
-          const cachedRefsMeta: SnapshotRefMeta[] = existingList.map((entry) => ({
-            ref: entry.ref,
-            role: entry.role,
-            origin: entry.origin,
-            frameId: entry.frameId,
-            documentGeneration,
-            name:
-              entry.name !== ""
-                ? wrapUntrustedContent(entry.origin, entry.name, { boundary: cachedBoundary }).content
-                : null,
-          }));
+          const cachedRefsMeta: SnapshotRefMeta[] = compact
+            ? []
+            : existingList.map((entry) => ({
+                ref: entry.ref,
+                role: entry.role,
+                origin: entry.origin,
+                frameId: entry.frameId,
+                documentGeneration,
+                name:
+                  entry.name !== ""
+                    ? wrapUntrustedContent(entry.origin, entry.name, { boundary: cachedBoundary }).content
+                    : null,
+              }));
           const urlMeta = truncateMetadata(sanitizeOutgoingString(cachedUrl));
           const wrapped = wrapUntrustedContent(cachedOrigin, "", { boundary: cachedBoundary });
           return {
@@ -4803,7 +4831,7 @@ export class TargetResolver implements ActionTargetResolverPort {
       const effectiveOrigin = snapshotTargetFrame.origin;
 
       const boundary = createUntrustedBoundary(this.randomHex);
-      const lines: Array<{ frameId: string; text: string; isNode: boolean }> = [];
+      const lines: Array<{ frameId: string; text: string; isNode: boolean; ref?: string }> = [];
       let refsMeta: SnapshotRefMeta[] = [];
       let visibleRefs: ElementRefEntry[] = [];
       const refMap = new Map<string, ElementRefEntry>();
@@ -4838,18 +4866,27 @@ export class TargetResolver implements ActionTargetResolverPort {
       let nodeBudgetExhausted = false;
       let byteBudgetExhausted = false;
 
-      const canPushLine = (text: string): boolean => {
-        const extra = (lines.length > 0 ? 1 : 0) + utf8ByteLength(text);
-        return contentBytes + extra <= MAX_SNAPSHOT_CONTENT_BYTES;
+      const effectiveContentByteLimit = maxSerializedContentBytes ?? MAX_SNAPSHOT_CONTENT_BYTES;
+      const lineExtraBytes = (text: string): number => {
+        if (maxSerializedContentBytes === null) {
+          return (lines.length > 0 ? 1 : 0) + utf8ByteLength(text);
+        }
+        // Account for JSON escaping inside `"content": "..."` and escaped `\\n` line joins.
+        const escapedLineBytes = Math.max(0, utf8ByteLength(JSON.stringify(text)) - 2);
+        return (lines.length > 0 ? 2 : 0) + escapedLineBytes;
       };
 
-      const pushLine = (frameId: string, text: string, isNode = false): boolean => {
-        const extra = (lines.length > 0 ? 1 : 0) + utf8ByteLength(text);
-        if (contentBytes + extra > MAX_SNAPSHOT_CONTENT_BYTES) {
+      const canPushLine = (text: string): boolean => {
+        return contentBytes + lineExtraBytes(text) <= effectiveContentByteLimit;
+      };
+
+      const pushLine = (frameId: string, text: string, isNode = false, ref?: string): boolean => {
+        const extra = lineExtraBytes(text);
+        if (contentBytes + extra > effectiveContentByteLimit) {
           byteBudgetExhausted = true;
           return false;
         }
-        lines.push({ frameId, text, isNode });
+        lines.push(ref !== undefined ? { frameId, text, isNode, ref } : { frameId, text, isNode });
         contentBytes += extra;
         return true;
       };
@@ -4897,16 +4934,23 @@ export class TargetResolver implements ActionTargetResolverPort {
         const boxRes =
           params.premeasuredBox !== undefined
             ? params.premeasuredBox
-            : await this.getNodeBox(
-                tabId,
-                params.sessionId,
-                params.backendNodeId,
-                params.nodeId,
-                attachmentGeneration,
-                signal,
-                cdp,
-              );
-        if (params.premeasuredBox === undefined && isDispatchValid && !isDispatchValid(params.frameId)) {
+            : compact
+              ? null
+              : await this.getNodeBox(
+                  tabId,
+                  params.sessionId,
+                  params.backendNodeId,
+                  params.nodeId,
+                  attachmentGeneration,
+                  signal,
+                  cdp,
+                );
+        if (
+          params.premeasuredBox === undefined &&
+          !compact &&
+          isDispatchValid &&
+          !isDispatchValid(params.frameId)
+        ) {
           return null;
         }
 
@@ -4947,27 +4991,29 @@ export class TargetResolver implements ActionTargetResolverPort {
         refMap.set(ref, entry);
         visibleRefs.push(entry);
 
-        const rawRefName =
-          params.name !== ""
-            ? this.redactor
-              ? this.redactor.redactText(params.name)
-              : params.name
-            : "";
-        const wrappedRefName =
-          rawRefName !== ""
-            ? wrapUntrustedContent(params.origin, rawRefName, { boundary }).content
-            : null;
-        refsMeta.push({
-          ref,
-          role: params.role,
-          origin: params.origin,
-          frameId: params.frameId,
-          documentGeneration,
-          name:
-            wrappedRefName && this.redactor
-              ? this.redactor.redactUntrusted(wrappedRefName)
-              : wrappedRefName,
-        });
+        if (!compact) {
+          const rawRefName =
+            params.name !== ""
+              ? this.redactor
+                ? this.redactor.redactText(params.name)
+                : params.name
+              : "";
+          const wrappedRefName =
+            rawRefName !== ""
+              ? wrapUntrustedContent(params.origin, rawRefName, { boundary }).content
+              : null;
+          refsMeta.push({
+            ref,
+            role: params.role,
+            origin: params.origin,
+            frameId: params.frameId,
+            documentGeneration,
+            name:
+              wrappedRefName && this.redactor
+                ? this.redactor.redactUntrusted(wrappedRefName)
+                : wrappedRefName,
+          });
+        }
         return ref;
       };
 
@@ -5132,8 +5178,9 @@ export class TargetResolver implements ActionTargetResolverPort {
                 return;
               }
 
+              let allocatedRef: string | null = null;
               if (assignRef) {
-                const allocatedRef = await addRefEntry(
+                allocatedRef = await addRefEntry(
                   {
                     role: lowerRole || role,
                     name,
@@ -5150,7 +5197,7 @@ export class TargetResolver implements ActionTargetResolverPort {
                   return;
                 }
               }
-              pushLine(frameId, lineText, true);
+              pushLine(frameId, lineText, true, allocatedRef ?? undefined);
               nodeCount += 1;
               if (isSensitiveNode) {
                 markSubtreeBackendIds(axNode);
@@ -5523,7 +5570,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           if (allocatedRef === null) {
             continue;
           }
-          pushLine(shadowNode.frameId, lineText, true);
+          pushLine(shadowNode.frameId, lineText, true, allocatedRef);
           nodeCount += 1;
         }
       };
@@ -5686,29 +5733,96 @@ export class TargetResolver implements ActionTargetResolverPort {
         }
       }
 
-      state.refsByDocKey.set(key, refMap);
-      state.visibleRefListByDocKey.set(key, visibleRefs);
+      const buildFinalContent = (
+        lineItems: ReadonlyArray<{ text: string }>,
+      ): { content: SnapshotOutput["content"]; truncated: boolean } => {
+        const rawText = lineItems.map((entry) => entry.text).join("\n");
+        const redactedText = this.redactor ? this.redactor.redactText(rawText) : rawText;
+        const wrapped = wrapUntrustedContent(effectiveOrigin, redactedText, {
+          boundary,
+          maxBytes: MAX_SNAPSHOT_CONTENT_BYTES,
+        });
+        const content = this.redactor
+          ? this.redactor.redactUntrusted(wrapped.content)
+          : wrapped.content;
+        return { content, truncated: wrapped.truncated };
+      };
+
+      const escapedInnerBytes = (text: string): number =>
+        Math.max(0, utf8ByteLength(JSON.stringify(text)) - 2);
+
+      let finalized = buildFinalContent(finalLines);
+      if (
+        maxSerializedContentBytes !== null &&
+        finalLines.length > 0 &&
+        escapedInnerBytes(finalized.content.content) > maxSerializedContentBytes
+      ) {
+        byteBudgetExhausted = true;
+        let lo = 0;
+        let hi = finalLines.length;
+        while (lo < hi) {
+          const mid = Math.ceil((lo + hi) / 2);
+          const candidate = buildFinalContent(finalLines.slice(0, mid));
+          if (escapedInnerBytes(candidate.content.content) <= maxSerializedContentBytes) {
+            lo = mid;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        const droppedRefs = new Set<string>();
+        for (let i = lo; i < finalLines.length; i += 1) {
+          const ref = finalLines[i]?.ref;
+          if (ref !== undefined) {
+            droppedRefs.add(ref);
+          }
+        }
+        finalLines = finalLines.slice(0, lo);
+        if (droppedRefs.size > 0) {
+          refsMeta = refsMeta.filter((entry) => !droppedRefs.has(entry.ref));
+          visibleRefs = visibleRefs.filter((entry) => !droppedRefs.has(entry.ref));
+          for (const ref of droppedRefs) {
+            refMap.delete(ref);
+          }
+        }
+        nodeCount = finalLines.filter((entry) => entry.isNode).length;
+        finalized = buildFinalContent(finalLines);
+      }
+
+      const preparedSnapshotPublishSeq = state.snapshotPublishSeq;
+      const preparedFrameIdentityRev = state.frameIdentityRevision;
+      let publish: (() => boolean) | undefined;
+      if (deferPublish) {
+        let published = false;
+        publish = (): boolean => {
+          if (published) return false;
+          if (this.tabs.get(tabId) !== state) return false;
+          if (this.debuggerTransport.getAttachmentGeneration(tabId) !== attachmentGeneration) {
+            return false;
+          }
+          if (this.policy.getDocumentGeneration(tabId) !== documentGeneration) {
+            return false;
+          }
+          if (this.getTabNavRevision(tabId) !== startNavRev) return false;
+          if (state.frameIdentityRevision !== preparedFrameIdentityRev) return false;
+          if (state.snapshotPublishSeq !== preparedSnapshotPublishSeq) return false;
+          published = true;
+          state.refsByDocKey.set(key, refMap);
+          state.visibleRefListByDocKey.set(key, visibleRefs);
+          state.snapshotPublishSeq += 1;
+          return true;
+        };
+      } else {
+        state.refsByDocKey.set(key, refMap);
+        state.visibleRefListByDocKey.set(key, visibleRefs);
+        state.snapshotPublishSeq += 1;
+      }
 
       const rawUrlOut = this.redactor ? this.redactor.redactUrl(effectiveUrl) : effectiveUrl;
       const rawTitleOut = this.redactor ? this.redactor.redactText(rootMeta.title) : rootMeta.title;
       const urlMeta = truncateMetadata(sanitizeOutgoingString(rawUrlOut));
       const titleMeta = truncateMetadata(sanitizeOutgoingString(rawTitleOut));
-      const rawContentText = finalLines.map((entry) => entry.text).join("\n");
-      const redactedContentText = this.redactor
-        ? this.redactor.redactText(rawContentText)
-        : rawContentText;
-      const wrapped = wrapUntrustedContent(
-        effectiveOrigin,
-        redactedContentText,
-        {
-          boundary,
-          maxBytes: MAX_SNAPSHOT_CONTENT_BYTES,
-        },
-      );
-      const finalContent = this.redactor
-        ? this.redactor.redactUntrusted(wrapped.content)
-        : wrapped.content;
-      const truncated = depthLimited || nodeBudgetExhausted || byteBudgetExhausted || wrapped.truncated;
+      const finalContent = finalized.content;
+      const truncated = depthLimited || nodeBudgetExhausted || byteBudgetExhausted || finalized.truncated;
 
       return {
         snapshot: {
@@ -5725,6 +5839,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           refs: refsMeta,
         },
         visibleRefs: [...visibleRefs],
+        ...(publish ? { publish } : {}),
       };
     });
   }
@@ -5931,6 +6046,7 @@ export class TargetResolver implements ActionTargetResolverPort {
     state.frameIdentityRevision += 1;
     state.refsByDocKey.clear();
     state.visibleRefListByDocKey.clear();
+    state.snapshotPublishSeq += 1;
     state.refCounterAttachmentGen = newGeneration;
     state.nextRefNum = 1;
     state.preparedGeneration =

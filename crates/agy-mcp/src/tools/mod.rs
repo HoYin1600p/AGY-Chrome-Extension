@@ -262,6 +262,9 @@ pub struct BrowserSnapshotParams {
     /// When `true`, include only interactive semantic elements.
     #[serde(default)]
     pub interactive_only: Option<bool>,
+    /// When `true`, return a compact snapshot that omits redundant `refs` entries (emitting `refs: []`) and skips unused box measurements. Defaults to `false`.
+    #[serde(default)]
+    pub compact: Option<bool>,
     /// Optional target Chrome profile ID.
     #[serde(default)]
     pub profile_id: Option<String>,
@@ -309,6 +312,9 @@ pub struct BrowserNavigateParams {
     /// Optional navigation completion state (`commit` or `load`).
     #[serde(default)]
     pub wait_until: Option<LoadStateParam>,
+    /// When `true`, return a compact inline post-action snapshot in `delta.snapshot` + `delta.snapshotSettled`, or `delta.snapshotSkippedReason`.
+    #[serde(default)]
+    pub include_snapshot: Option<bool>,
     /// Optional continuation token resuming a previously approved navigation.
     #[serde(default)]
     pub approval_continuation: Option<ApprovalContinuationParam>,
@@ -348,6 +354,10 @@ pub struct BrowserScreenshotParams {
     /// Optional target Chrome profile ID.
     #[serde(default)]
     pub profile_id: Option<String>,
+}
+
+pub(crate) fn normalize_true_flag(flag: Option<bool>) -> Option<bool> {
+    flag.filter(|&v| v)
 }
 
 pub(crate) fn map_invalid_field<T, E: std::fmt::Display>(
@@ -571,6 +581,7 @@ pub fn build_snapshot_input(
         max_nodes: params.max_nodes,
         frame_id: params.frame_id.clone(),
         interactive_only: params.interactive_only,
+        compact: normalize_true_flag(params.compact),
     })
 }
 
@@ -610,6 +621,7 @@ pub fn build_navigate_input(
         action: params.action.into(),
         url: params.url.clone(),
         wait_until: params.wait_until.map(Into::into),
+        include_snapshot: normalize_true_flag(params.include_snapshot),
     })
 }
 

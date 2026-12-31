@@ -166,6 +166,20 @@ export async function prepareScreenshotAnnotations(
             phaseSignal,
           );
     visibleRefs = captured.visibleRefs;
+    const missingBoxRefs = visibleRefs.filter((entry) => entry.boundingBox === undefined);
+    if (deps.targetResolver.refreshRefBoxes && missingBoxRefs.length > 0) {
+      const refreshed = await refreshRefBoxesWithPending(
+        deps.targetResolver.refreshRefBoxes.bind(deps.targetResolver),
+        lifecycle,
+        tabId,
+        startDocGen,
+        missingBoxRefs,
+        phaseSignal,
+        cdp,
+      );
+      const refreshedByRef = new Map(refreshed.map((entry) => [entry.ref, entry]));
+      visibleRefs = visibleRefs.map((entry) => refreshedByRef.get(entry.ref) ?? entry);
+    }
   } else if (deps.targetResolver.refreshRefBoxes) {
     visibleRefs = await refreshRefBoxesWithPending(
       deps.targetResolver.refreshRefBoxes.bind(deps.targetResolver),

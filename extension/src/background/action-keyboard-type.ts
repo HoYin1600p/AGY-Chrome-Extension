@@ -601,7 +601,10 @@ export async function executeType(
     helpers.requester,
     helpers.cachedMeta,
     summarizeType(charsTyped, { clearFirst, submit, dialogOpened }),
-    { dialogOverride: dialogOpened ? dialog : undefined },
+    {
+      dialogOverride: dialogOpened ? dialog : undefined,
+      includeSnapshot: params.includeSnapshot,
+    },
   );
 
   return { value: { charsTyped }, delta };

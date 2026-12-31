@@ -673,6 +673,7 @@ mod tests {
                 byte_size: SafeU64::new(5).unwrap(),
             }],
             dispatch_events: None,
+            include_snapshot: None,
             deadline_ms: SafeU64::new(10_000).unwrap(),
             approval_continuation: None,
         });

@@ -37,6 +37,7 @@ import {
   PolicyError,
   makeProtocolError,
 } from "./min-policy.js";
+import type { PostActionSnapshotSettleConfig } from "./post-action-snapshot-settle.js";
 import type { WebNavigationCommittedEventLike } from "./navigation-wait-types.js";
 import type { TabsApiLike } from "./tab-handlers.js";
 
@@ -73,6 +74,8 @@ export interface WaitHandlersDeps {
   readonly perfNow?: () => number;
   readonly pollIntervalMs?: number;
   readonly redactor?: WaitRedactor;
+  readonly getTabAuthorityRevision?: (tabId: number) => number;
+  readonly snapshotSettleConfig?: PostActionSnapshotSettleConfig;
 }
 
 export type WaitCondition = WaitInput["condition"];
@@ -233,15 +236,28 @@ export async function buildWaitDelta(
   lease: LeaseRecord,
   requester: RequesterContext,
   summary: string,
+  extra?: {
+    readonly snapshot?: import("../shared/generated/protocol.js").SnapshotOutput | null;
+    readonly snapshotSettled?: boolean | null;
+    readonly snapshotSkippedReason?: import("../shared/generated/protocol.js").SnapshotSkipReason | null;
+  },
+  metadataOverride?: {
+    readonly url: string;
+    readonly title: string;
+    readonly docGen?: import("../shared/generated/protocol.js").DocumentGeneration;
+  },
 ): Promise<ActionDelta> {
-  const meta = await readTabMetadataSafe(deps.tabsApi, tabId, { url: "", title: "" });
+  const meta = metadataOverride
+    ? { url: metadataOverride.url, title: metadataOverride.title }
+    : await readTabMetadataSafe(deps.tabsApi, tabId, { url: "", title: "" });
   const dialog = deps.dialogCoordinator.getDialogInfoForRequester(tabId, requester);
   const runtimeState = deps.scheduler.getRuntimeStateSnapshot(tabId).state;
   const attachmentGeneration = deps.attachmentCoordinator.getAttachmentGeneration(tabId) ?? null;
 
   return buildActionDelta({
     attachmentGeneration,
-    documentGeneration: resolveLiveDocGen(deps.policy, tabId, lease.documentGeneration),
+    documentGeneration:
+      metadataOverride?.docGen ?? resolveLiveDocGen(deps.policy, tabId, lease.documentGeneration),
     url: meta.url,
     title: meta.title,
     focusedRef: null,
@@ -249,6 +265,9 @@ export async function buildWaitDelta(
     dialog,
     summary,
     redactor: deps.redactor,
+    snapshot: extra?.snapshot,
+    snapshotSettled: extra?.snapshotSettled,
+    snapshotSkippedReason: extra?.snapshotSkippedReason,
   });
 }
 

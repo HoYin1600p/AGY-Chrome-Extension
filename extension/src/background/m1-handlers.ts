@@ -164,6 +164,7 @@ export class M1Handlers {
   private readonly screenshotTimeoutMs: number;
   private readonly screenshotOrphanCeilingMs: number;
   private readonly navigationTimeoutMs: number;
+  private readonly snapshotSettleConfig?: M1HandlersOptions["snapshotSettleConfig"];
   private readonly now: () => number;
   private readonly randomHex: (byteLength?: number) => string;
 
@@ -227,6 +228,7 @@ export class M1Handlers {
     this.screenshotTimeoutMs = defaults.screenshotTimeoutMs;
     this.screenshotOrphanCeilingMs = defaults.screenshotOrphanCeilingMs;
     this.navigationTimeoutMs = defaults.navigationTimeoutMs;
+    this.snapshotSettleConfig = options.snapshotSettleConfig;
     this.now = defaults.now;
     this.randomHex = defaults.randomHex;
   }
@@ -272,6 +274,7 @@ export class M1Handlers {
       getActiveDialogs: this.getActiveDialogs,
       getPendingApprovals: this.getPendingApprovals,
       navigationTimeoutMs: this.navigationTimeoutMs,
+      snapshotSettleConfig: this.snapshotSettleConfig,
       now: this.now,
       inFlight: this.inFlight,
       navigatingTabs: this.navigatingTabs,

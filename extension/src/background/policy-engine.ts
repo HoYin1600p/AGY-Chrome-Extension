@@ -178,6 +178,9 @@ function canonicalizeValue(value: unknown, isTopLevel: boolean): unknown {
       if (field === undefined) {
         continue;
       }
+      if (isTopLevel && key === "includeSnapshot" && (field === false || field === null)) {
+        continue;
+      }
       sorted[key] = canonicalizeValue(field, false);
     }
     return sorted;

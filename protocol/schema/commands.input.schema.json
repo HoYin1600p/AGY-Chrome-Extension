@@ -49,6 +49,12 @@
             "null"
           ]
         },
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "modifiers": {
           "items": {
             "$ref": "#/$defs/KeyModifier"
@@ -151,6 +157,12 @@
         },
         "dialogGeneration": {
           "$ref": "#/$defs/DialogGeneration"
+        },
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "promptText": {
           "type": [
@@ -286,6 +298,12 @@
           },
           "type": "array"
         },
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "submitTarget": {
           "anyOf": [
             {
@@ -377,6 +395,12 @@
       "properties": {
         "action": {
           "$ref": "#/$defs/NavigateAction"
+        },
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "tabId": {
           "maximum": 4294967295,
@@ -496,6 +520,12 @@
             }
           ]
         },
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "modifiers": {
           "items": {
             "$ref": "#/$defs/KeyModifier"
@@ -532,6 +562,12 @@
     "PressKeyInput": {
       "additionalProperties": false,
       "properties": {
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "key": {
           "type": "string"
         },
@@ -812,6 +848,12 @@
         "deltaY": {
           "type": "number"
         },
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "tabId": {
           "maximum": 4294967295,
           "minimum": 0,
@@ -843,6 +885,12 @@
     "SnapshotInput": {
       "additionalProperties": false,
       "properties": {
+        "compact": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "frameId": {
           "type": [
             "string",
@@ -1005,6 +1053,12 @@
             "null"
           ]
         },
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "submit": {
           "type": [
             "boolean",
@@ -1041,6 +1095,12 @@
       "description": "Caller-facing file upload command accepting opaque `stagingIds` only.\n\nThe native host resolves staged files strictly inside its private\n`stagingRoot` and forwards them exclusively via `Envelope::UploadDispatch`\n(`kind: \"upload_dispatch\"`, host→extension only).",
       "properties": {
         "dispatchEvents": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "includeSnapshot": {
           "type": [
             "boolean",
             "null"
@@ -1258,6 +1318,13 @@
       "properties": {
         "condition": {
           "$ref": "#/$defs/WaitCondition"
+        },
+        "includeSnapshot": {
+          "description": "Request an optional post-wait inline snapshot on `delta`.\nIgnored when `condition.kind == \"approval\"` (no normal lease / `delta` is `None`).\nUnsatisfied non-dialog `browser_wait` timeouts (without dialog interruption) omit all\nthree snapshot fields (`snapshot`, `snapshotSettled`, `snapshotSkippedReason`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "tabId": {
           "maximum": 4294967295,

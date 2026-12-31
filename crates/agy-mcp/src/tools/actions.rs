@@ -3,8 +3,8 @@
 use crate::error::invalid_params_error;
 use crate::tools::{
     ApprovalContinuationParam, RefTargetParam, check_finite_pair, define_wire_enum,
-    map_invalid_field, parse_optional_ref_target, parse_ref_target, validate_max_bytes,
-    validate_optional_range, validate_range, validate_slice_len,
+    map_invalid_field, normalize_true_flag, parse_optional_ref_target, parse_ref_target,
+    validate_max_bytes, validate_optional_range, validate_range, validate_slice_len,
 };
 use agy_protocol::{
     ApprovalId, ApprovalStatus, AttachmentGeneration, ClickInput, DEFAULT_COMMAND_DEADLINE_MS,
@@ -262,6 +262,9 @@ pub struct BrowserClickParams {
     /// When `true`, bypass actionability checks such as hit-test occlusion.
     #[serde(default)]
     pub force: Option<bool>,
+    /// When `true`, return a compact inline post-action snapshot in `delta.snapshot` + `delta.snapshotSettled`, or `delta.snapshotSkippedReason`.
+    #[serde(default)]
+    pub include_snapshot: Option<bool>,
     /// Optional continuation token resuming a previously approved click.
     #[serde(default)]
     pub approval_continuation: Option<ApprovalContinuationParam>,
@@ -294,6 +297,9 @@ pub struct BrowserTypeParams {
     /// Per-character typing delay in milliseconds (`0..=2000`).
     #[serde(default)]
     pub delay_ms: Option<u32>,
+    /// When `true`, return a compact inline post-action snapshot in `delta.snapshot` + `delta.snapshotSettled`, or `delta.snapshotSkippedReason`.
+    #[serde(default)]
+    pub include_snapshot: Option<bool>,
     /// Optional continuation token resuming a previously approved type action.
     #[serde(default)]
     pub approval_continuation: Option<ApprovalContinuationParam>,
@@ -320,6 +326,9 @@ pub struct BrowserPressKeyParams {
     /// Optional element ref or viewport coordinate target to focus before pressing the key.
     #[serde(default)]
     pub target: Option<RefTargetParam>,
+    /// When `true`, return a compact inline post-action snapshot in `delta.snapshot` + `delta.snapshotSettled`, or `delta.snapshotSkippedReason`.
+    #[serde(default)]
+    pub include_snapshot: Option<bool>,
     /// Optional continuation token resuming a previously approved key press.
     #[serde(default)]
     pub approval_continuation: Option<ApprovalContinuationParam>,
@@ -343,6 +352,9 @@ pub struct BrowserFillFormParams {
     /// Optional submit control target to click after filling all fields.
     #[serde(default)]
     pub submit_target: Option<RefTargetParam>,
+    /// When `true`, return a compact inline post-action snapshot in `delta.snapshot` + `delta.snapshotSettled`, or `delta.snapshotSkippedReason`.
+    #[serde(default)]
+    pub include_snapshot: Option<bool>,
     /// Optional continuation token resuming a previously approved form fill.
     #[serde(default)]
     pub approval_continuation: Option<ApprovalContinuationParam>,
@@ -374,6 +386,9 @@ pub struct BrowserPointerParams {
     /// Optional keyboard modifiers held during the pointer action.
     #[serde(default)]
     pub modifiers: Option<Vec<KeyModifierParam>>,
+    /// When `true`, return a compact inline post-action snapshot in `delta.snapshot` + `delta.snapshotSettled`, or `delta.snapshotSkippedReason`.
+    #[serde(default)]
+    pub include_snapshot: Option<bool>,
     /// Optional continuation token resuming a previously approved pointer action.
     #[serde(default)]
     pub approval_continuation: Option<ApprovalContinuationParam>,
@@ -402,6 +417,9 @@ pub struct BrowserScrollParams {
     /// Scroll animation behavior (`auto`, `smooth`, or `instant`).
     #[serde(default)]
     pub behavior: Option<ScrollBehaviorParam>,
+    /// When `true`, return a compact inline post-action snapshot in `delta.snapshot` + `delta.snapshotSettled`, or `delta.snapshotSkippedReason`.
+    #[serde(default)]
+    pub include_snapshot: Option<bool>,
     /// Optional continuation token resuming a previously approved scroll action.
     #[serde(default)]
     pub approval_continuation: Option<ApprovalContinuationParam>,
@@ -427,6 +445,9 @@ pub struct BrowserDialogParams {
     /// Optional response text for `prompt` dialogs.
     #[serde(default)]
     pub prompt_text: Option<String>,
+    /// When `true`, return a compact inline post-action snapshot in `delta.snapshot` + `delta.snapshotSettled`, or `delta.snapshotSkippedReason`.
+    #[serde(default)]
+    pub include_snapshot: Option<bool>,
     /// Optional continuation token resuming a previously approved dialog resolution.
     #[serde(default)]
     pub approval_continuation: Option<ApprovalContinuationParam>,
@@ -450,6 +471,9 @@ pub struct BrowserWaitParams {
     /// Maximum wait duration in milliseconds (`1..=300000`, defaults to `30000`).
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// When `true`, return a compact inline post-wait snapshot in `delta.snapshot` + `delta.snapshotSettled`, or `delta.snapshotSkippedReason`. Ignored when `condition.kind` is `"approval"`.
+    #[serde(default)]
+    pub include_snapshot: Option<bool>,
     /// Optional target Chrome profile ID.
     #[serde(default)]
     pub profile_id: Option<String>,
@@ -494,6 +518,7 @@ pub fn build_click_input(params: &BrowserClickParams) -> Result<ClickInput, Prot
         click_count: params.click_count,
         modifiers: map_modifiers(params.modifiers.as_deref()),
         force: params.force,
+        include_snapshot: normalize_true_flag(params.include_snapshot),
     })
 }
 
@@ -509,6 +534,7 @@ pub fn build_type_input(params: &BrowserTypeParams) -> Result<TypeInput, Protoco
         clear_first: params.clear_first,
         submit: params.submit,
         delay_ms: params.delay_ms,
+        include_snapshot: normalize_true_flag(params.include_snapshot),
     })
 }
 
@@ -528,6 +554,7 @@ pub fn build_press_key_input(
         key: params.key.clone(),
         modifiers: map_modifiers(params.modifiers.as_deref()),
         target,
+        include_snapshot: normalize_true_flag(params.include_snapshot),
     })
 }
 
@@ -582,6 +609,7 @@ pub fn build_fill_form_input(
         tab_id: params.tab_id,
         fields,
         submit_target,
+        include_snapshot: normalize_true_flag(params.include_snapshot),
     })
 }
 
@@ -613,6 +641,7 @@ pub fn build_pointer_input(params: &BrowserPointerParams) -> Result<PointerInput
         end_target,
         steps: params.steps,
         modifiers: map_modifiers(params.modifiers.as_deref()),
+        include_snapshot: normalize_true_flag(params.include_snapshot),
     })
 }
 
@@ -630,6 +659,7 @@ pub fn build_scroll_input(params: &BrowserScrollParams) -> Result<ScrollInput, P
         delta_x: params.delta_x,
         delta_y: params.delta_y,
         behavior: params.behavior.map(Into::into),
+        include_snapshot: normalize_true_flag(params.include_snapshot),
     })
 }
 
@@ -647,6 +677,7 @@ pub fn build_dialog_input(params: &BrowserDialogParams) -> Result<DialogInput, P
         dialog_generation,
         action: params.action.into(),
         prompt_text: params.prompt_text.clone(),
+        include_snapshot: normalize_true_flag(params.include_snapshot),
     })
 }
 
@@ -739,5 +770,6 @@ pub fn build_wait_input(params: &BrowserWaitParams) -> Result<WaitInput, Protoco
         tab_id: params.tab_id,
         condition,
         timeout_ms: Some(safe_timeout),
+        include_snapshot: normalize_true_flag(params.include_snapshot),
     })
 }

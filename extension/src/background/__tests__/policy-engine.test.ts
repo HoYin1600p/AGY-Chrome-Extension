@@ -76,6 +76,32 @@ async function makeEngine(ownExtensionId = "abcdefghijklmnopabcdefghijklmnop") {
 }
 
 describe("PolicyEngine", () => {
+  it("normalizes top-level includeSnapshot omitted/false/null to the same hash while binding true", async () => {
+    const base = {
+      tabId: 7,
+      target: { type: "ref", ref: "@e1", expectedAttachmentGeneration: "1" },
+      stagingIds: ["stg-1"],
+      dispatchEvents: false,
+    };
+    const hOmitted = await computeNormalizedParamsHash("browser_upload_files", base);
+    const hFalse = await computeNormalizedParamsHash("browser_upload_files", {
+      ...base,
+      includeSnapshot: false,
+    });
+    const hNull = await computeNormalizedParamsHash("browser_upload_files", {
+      ...base,
+      includeSnapshot: null,
+    });
+    const hTrue = await computeNormalizedParamsHash("browser_upload_files", {
+      ...base,
+      includeSnapshot: true,
+    });
+
+    expect(hFalse).toBe(hOmitted);
+    expect(hNull).toBe(hOmitted);
+    expect(hTrue).not.toBe(hOmitted);
+  });
+
   it("classifies all 23 tools exhaustively and fails closed on unknown commands", async () => {
     const { engine } = await makeEngine();
     expect(Object.keys(COMMAND_POLICY_CLASS)).toHaveLength(23);

@@ -329,6 +329,7 @@ export async function executeFillForm(
     {
       dialogOverride: dialogOpened ? dialog : undefined,
       scriptedSelectFallback,
+      includeSnapshot: params.includeSnapshot,
     },
   );
 

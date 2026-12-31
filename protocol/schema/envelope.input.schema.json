@@ -40,6 +40,35 @@
         "runtimeState": {
           "$ref": "#/$defs/TabRuntimeState"
         },
+        "snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SnapshotOutput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional inline post-action snapshot captured when `includeSnapshot: true` succeeded.\n\nThree-state producer contract (enforced producer-side; explicit JSON `null` deserializes to\n`None` and is omitted on re-serialization):\n- Unrequested (`includeSnapshot` omitted/`false`/`null`, approval waits, or unsatisfied\n  non-dialog `browser_wait` timeouts without dialog interruption): `snapshot`,\n  `snapshot_settled`, and `snapshot_skipped_reason` are all `None`.\n- Captured: `snapshot` is `Some`, `snapshot_settled` is `Some(true | false)`, and\n  `snapshot_skipped_reason` is `None`.\n- Skipped: `snapshot` and `snapshot_settled` are `None`, and `snapshot_skipped_reason` is\n  `Some(...)`.\n\n`snapshot` and `snapshot_skipped_reason` are mutually exclusive."
+        },
+        "snapshotSettled": {
+          "description": "Whether the DOM settled before `snapshot` was captured (`false` = DOM did not quiet within\nthe bounded settle window, or settle was skipped for `scroll`, `wait`, or `navigate` with\n`waitUntil != \"commit\"`). Present (`Some`) only when `snapshot` is `Some`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "snapshotSkippedReason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SnapshotSkipReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Reason an optional post-action inline snapshot (`includeSnapshot: true`) was skipped.\nMutually exclusive with `snapshot` and `snapshot_settled`."
+        },
         "summary": {
           "type": "string"
         },
@@ -451,6 +480,12 @@
           ]
         },
         "force": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "includeSnapshot": {
           "type": [
             "boolean",
             "null"
@@ -1530,6 +1565,12 @@
         "dialogGeneration": {
           "$ref": "#/$defs/DialogGeneration"
         },
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "promptText": {
           "type": [
             "string",
@@ -1915,6 +1956,12 @@
           },
           "type": "array"
         },
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "submitTarget": {
           "anyOf": [
             {
@@ -2064,6 +2111,12 @@
       "properties": {
         "action": {
           "$ref": "#/$defs/NavigateAction"
+        },
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "tabId": {
           "maximum": 4294967295,
@@ -2327,6 +2380,12 @@
             }
           ]
         },
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "modifiers": {
           "items": {
             "$ref": "#/$defs/KeyModifier"
@@ -2395,6 +2454,12 @@
     "PressKeyInput": {
       "additionalProperties": false,
       "properties": {
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "key": {
           "type": "string"
         },
@@ -2998,6 +3063,12 @@
         "deltaY": {
           "type": "number"
         },
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "tabId": {
           "maximum": 4294967295,
           "minimum": 0,
@@ -3174,6 +3245,12 @@
     "SnapshotInput": {
       "additionalProperties": false,
       "properties": {
+        "compact": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "frameId": {
           "type": [
             "string",
@@ -3319,6 +3396,20 @@
         "origin"
       ],
       "type": "object"
+    },
+    "SnapshotSkipReason": {
+      "description": "Reason an optional post-action inline snapshot (`includeSnapshot: true`) was skipped.",
+      "enum": [
+        "dialog_active",
+        "navigation_pending",
+        "deadline_insufficient",
+        "blocked_origin",
+        "authority_changed",
+        "tab_busy",
+        "output_budget_exceeded",
+        "capture_failed"
+      ],
+      "type": "string"
     },
     "StageFilesBody": {
       "description": "Discriminated body for `stage_files_response`.",
@@ -3818,6 +3909,12 @@
             "null"
           ]
         },
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "submit": {
           "type": [
             "boolean",
@@ -3899,6 +3996,12 @@
       "description": "Caller-facing file upload command accepting opaque `stagingIds` only.\n\nThe native host resolves staged files strictly inside its private\n`stagingRoot` and forwards them exclusively via `Envelope::UploadDispatch`\n(`kind: \"upload_dispatch\"`, host→extension only).",
       "properties": {
         "dispatchEvents": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "includeSnapshot": {
           "type": [
             "boolean",
             "null"
@@ -4140,6 +4243,13 @@
       "properties": {
         "condition": {
           "$ref": "#/$defs/WaitCondition"
+        },
+        "includeSnapshot": {
+          "description": "Request an optional post-wait inline snapshot on `delta`.\nIgnored when `condition.kind == \"approval\"` (no normal lease / `delta` is `None`).\nUnsatisfied non-dialog `browser_wait` timeouts (without dialog interruption) omit all\nthree snapshot fields (`snapshot`, `snapshotSettled`, `snapshotSkippedReason`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "tabId": {
           "maximum": 4294967295,
@@ -4767,6 +4877,12 @@
         },
         "id": {
           "type": "string"
+        },
+        "includeSnapshot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "kind": {
           "const": "upload_dispatch",

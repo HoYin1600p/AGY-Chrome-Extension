@@ -293,7 +293,10 @@ export async function executeClick(
     helpers.requester,
     helpers.cachedMeta,
     summarizeClick(button, clickCount, result.dialogOpened),
-    { dialogOverride: result.dialogOpened ? result.dialog : undefined },
+    {
+      dialogOverride: result.dialogOpened ? result.dialog : undefined,
+      includeSnapshot: params.includeSnapshot,
+    },
   );
 
   return { value: { hitPoint: result.hitPoint }, delta };
@@ -436,7 +439,10 @@ async function executeHoverOrMove(
     helpers.requester,
     helpers.cachedMeta,
     summarizePointer(params.action, { dialogOpened: witness.dialogOpened }),
-    { dialogOverride: witness.dialogOpened ? witness.dialog : undefined },
+    {
+      dialogOverride: witness.dialogOpened ? witness.dialog : undefined,
+      includeSnapshot: params.includeSnapshot,
+    },
   );
   return { result: { value: { startPoint: recipient.point!, endPoint: null }, delta }, dialogOpened: witness.dialogOpened };
 }

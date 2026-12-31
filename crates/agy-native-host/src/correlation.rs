@@ -574,6 +574,7 @@ mod tests {
             action: NavigateAction::Reload,
             url: None,
             wait_until: None,
+            include_snapshot: None,
         });
         let reg = table
             .register_request(

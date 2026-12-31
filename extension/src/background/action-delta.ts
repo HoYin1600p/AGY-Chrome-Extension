@@ -6,6 +6,8 @@ import type {
   ElementRef,
   KeyModifier,
   PointerAction,
+  SnapshotOutput,
+  SnapshotSkipReason,
   TabRuntimeState,
   UntrustedPageContent,
 } from "../shared/generated/protocol.js";
@@ -28,6 +30,9 @@ export interface BuildActionDeltaInput {
   readonly zeroDeltaScroll?: boolean;
   readonly maxMetadataLen?: number;
   readonly redactor?: ActionDeltaRedactor;
+  readonly snapshot?: SnapshotOutput | null;
+  readonly snapshotSettled?: boolean | null;
+  readonly snapshotSkippedReason?: SnapshotSkipReason | null;
 }
 
 /**
@@ -133,6 +138,16 @@ export function buildActionDelta(input: BuildActionDeltaInput): ActionDelta {
   }
   if (input.dialog !== undefined && input.dialog !== null) {
     delta.dialog = sanitizeDialogInfo(input.dialog, maxLen, redactor);
+  }
+  // Exact 3-state producer contract:
+  // - Captured: `snapshot` + `snapshotSettled` (boolean), omit `snapshotSkippedReason`.
+  // - Skipped: `snapshotSkippedReason` only, omit `snapshot` and `snapshotSettled`.
+  // - Unrequested: omit all 3 fields.
+  if (input.snapshot !== undefined && input.snapshot !== null) {
+    delta.snapshot = input.snapshot;
+    delta.snapshotSettled = input.snapshotSettled ?? false;
+  } else if (input.snapshotSkippedReason !== undefined && input.snapshotSkippedReason !== null) {
+    delta.snapshotSkippedReason = input.snapshotSkippedReason;
   }
 
   return delta;

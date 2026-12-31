@@ -729,6 +729,8 @@ pub struct UploadDispatchEnvelope {
     pub resolved_files: Vec<StagedFileEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_events: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snapshot: Option<bool>,
     pub deadline_ms: SafeU64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_continuation: Option<ApprovalContinuation>,

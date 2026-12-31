@@ -27,6 +27,7 @@ import {
   invalidParams,
 } from "./action-dispatch-types.js";
 import { normalizeModifiers, resolveKeyDefinition } from "./key-definitions.js";
+import { validateOptionalBoolean } from "./post-action-snapshot-validate.js";
 
 const VALID_BUTTONS = new Set<MouseButton>(["left", "middle", "right"]);
 const VALID_FORM_KINDS = new Set(["text", "select", "checkbox", "radio"]);
@@ -91,6 +92,7 @@ export function validateRefTarget(
 }
 
 export function validateClickInput(params: ClickInput): void {
+  validateOptionalBoolean(params.includeSnapshot, "includeSnapshot");
   validateRefTarget(params.target, "target");
   if (params.button !== undefined && params.button !== null) {
     if (!VALID_BUTTONS.has(params.button)) {
@@ -130,6 +132,7 @@ export function validateTypeDelayBudget(
 }
 
 export function validateTypeInput(params: TypeInput, remainingBudgetMs?: number): void {
+  validateOptionalBoolean(params.includeSnapshot, "includeSnapshot");
   if (params.target !== undefined && params.target !== null) {
     validateRefTarget(params.target, "target");
   }
@@ -149,6 +152,7 @@ export function validateTypeInput(params: TypeInput, remainingBudgetMs?: number)
 }
 
 export function validatePressKeyInput(params: PressKeyInput): void {
+  validateOptionalBoolean(params.includeSnapshot, "includeSnapshot");
   if (params.target !== undefined && params.target !== null) {
     validateRefTarget(params.target, "target");
   }
@@ -164,6 +168,7 @@ export function validatePressKeyInput(params: PressKeyInput): void {
 }
 
 export function validateFillFormInput(params: FillFormInput): void {
+  validateOptionalBoolean(params.includeSnapshot, "includeSnapshot");
   if (!Array.isArray(params.fields)) {
     throw invalidParams("fields must be an array.");
   }
@@ -204,6 +209,7 @@ export function validateFillFormInput(params: FillFormInput): void {
 }
 
 export function validatePointerInput(params: PointerInput): void {
+  validateOptionalBoolean(params.includeSnapshot, "includeSnapshot");
   if (!VALID_POINTER_ACTIONS.has(params.action)) {
     throw invalidParams(`Invalid pointer action "${String(params.action)}".`);
   }
@@ -231,6 +237,7 @@ export function validatePointerInput(params: PointerInput): void {
 }
 
 export function validateScrollInput(params: ScrollInput): void {
+  validateOptionalBoolean(params.includeSnapshot, "includeSnapshot");
   if (typeof params.deltaX !== "number" || !Number.isFinite(params.deltaX)) {
     throw invalidParams("deltaX must be a finite number.");
   }

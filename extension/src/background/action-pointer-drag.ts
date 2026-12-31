@@ -477,7 +477,10 @@ export async function executeDragSequence(
     helpers.requester,
     helpers.cachedMeta,
     summarizePointer("drag", { steps, dialogOpened }),
-    { dialogOverride: dialogOpened ? dialog : undefined },
+    {
+      dialogOverride: dialogOpened ? dialog : undefined,
+      includeSnapshot: params.includeSnapshot,
+    },
   );
 
   return {

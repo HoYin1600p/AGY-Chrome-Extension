@@ -2,9 +2,9 @@
 
 use crate::error::invalid_params_error;
 use crate::tools::{
-    DownloadStateParam, RefTargetParam, define_wire_enum, map_invalid_field, parse_optional_field,
-    parse_ref_target, validate_max_bytes, validate_optional_range, validate_range,
-    validate_slice_len,
+    DownloadStateParam, RefTargetParam, define_wire_enum, map_invalid_field, normalize_true_flag,
+    parse_optional_field, parse_ref_target, validate_max_bytes, validate_optional_range,
+    validate_range, validate_slice_len,
 };
 use agy_protocol::{
     ApprovalContinuation, ApprovalId, ConsoleInput, ConsoleLevel, DownloadsInput, EvalInput,
@@ -272,6 +272,9 @@ pub struct BrowserUploadFilesParams {
     /// When `true`, dispatch synthetic `input`/`change` events after setting files.
     #[serde(default)]
     pub dispatch_events: Option<bool>,
+    /// When `true`, return a compact inline post-action snapshot in `delta.snapshot` + `delta.snapshotSettled`, or `delta.snapshotSkippedReason`.
+    #[serde(default)]
+    pub include_snapshot: Option<bool>,
     /// Optional continuation token resuming a previously approved upload (reuses exact cached staging IDs).
     #[serde(default)]
     pub approval_continuation: Option<ApprovalContinuationParam>,
@@ -440,6 +443,7 @@ pub fn build_upload_files_input(
         target,
         staging_ids,
         dispatch_events: params.dispatch_events,
+        include_snapshot: normalize_true_flag(params.include_snapshot),
     })
 }
 

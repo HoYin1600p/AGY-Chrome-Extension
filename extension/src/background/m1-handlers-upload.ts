@@ -161,6 +161,7 @@ async function executeUploadDispatch(
         target: env.target,
         stagingIds: env.stagingIds,
         dispatchEvents: env.dispatchEvents,
+        includeSnapshot: env.includeSnapshot,
       },
     },
   };
@@ -172,6 +173,7 @@ async function executeUploadDispatch(
       stagingIds: env.stagingIds,
       resolvedFiles: env.resolvedFiles,
       dispatchEvents: env.dispatchEvents,
+      includeSnapshot: env.includeSnapshot,
       approvalContinuation: env.approvalContinuation,
     },
     check.lease,

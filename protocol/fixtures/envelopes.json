@@ -101,6 +101,7 @@
       "params": {
         "button": "left",
         "clickCount": 1,
+        "includeSnapshot": true,
         "tabId": 42,
         "target": {
           "expectedAttachmentGeneration": "2",
@@ -172,10 +173,42 @@
     "v": 1
   },
   {
+    "approvalContinuation": {
+      "approvalId": "appr_02",
+      "operationId": "op_02"
+    },
+    "clientSessionId": "client_01",
+    "connectionId": "conn_01",
+    "deadlineMs": 30000,
+    "dispatchEvents": false,
+    "id": "req_upload_02",
+    "includeSnapshot": true,
+    "kind": "upload_dispatch",
+    "profileId": "default",
+    "resolvedFiles": [
+      {
+        "byteSize": 1024,
+        "fileName": "report.pdf",
+        "stagedPath": "/var/lib/agy-chrome/staging/conn_01/stg_01",
+        "stagingId": "stg_01"
+      }
+    ],
+    "session": "sess_01",
+    "stagingIds": ["stg_01"],
+    "tabId": 42,
+    "target": {
+      "expectedAttachmentGeneration": "2",
+      "ref": "@e6",
+      "type": "ref"
+    },
+    "v": 1
+  },
+  {
     "body": {
       "result": {
         "data": {
           "delta": {
+            "attachmentGeneration": "2",
             "documentGeneration": "7",
             "focusedRef": "@e12",
             "runtimeState": {
@@ -183,6 +216,24 @@
               "execution": "idle",
               "humanAuthority": "active"
             },
+            "snapshot": {
+              "attachmentGeneration": "2",
+              "content": {
+                "boundary": "untrusted_env_snap_01",
+                "content": "[@e12] button \"Submit\"",
+                "origin": "https://example.com"
+              },
+              "documentGeneration": "7",
+              "nodeCount": 1,
+              "refs": [],
+              "tabId": 42,
+              "title": "Dashboard",
+              "titleTruncated": false,
+              "truncated": false,
+              "url": "https://example.com/dashboard",
+              "urlTruncated": false
+            },
+            "snapshotSettled": true,
             "summary": "Clicked submit button",
             "title": "Dashboard",
             "titleTruncated": false,

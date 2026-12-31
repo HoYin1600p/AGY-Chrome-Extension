@@ -260,7 +260,10 @@ export async function executePressKey(
     helpers.requester,
     helpers.cachedMeta,
     summarizePressKey(params.key, params.modifiers ?? undefined, dialogOpened),
-    { dialogOverride: dialogOpened ? dialog : undefined },
+    {
+      dialogOverride: dialogOpened ? dialog : undefined,
+      includeSnapshot: params.includeSnapshot,
+    },
   );
 
   return { value: {}, delta };

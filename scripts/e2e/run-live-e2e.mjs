@@ -815,6 +815,59 @@ function startColorServer() {
     `<iframe id="srcdoc-dlg-frame" title="Srcdoc Dialog Frame" srcdoc="<button id='srcdoc-alert-btn' onclick='alert(&quot;srcdoc-dlg-ok&quot;); document.body.dataset.done=1; document.body.append(&quot; SRCDOC_DONE&quot;)'>Trigger Srcdoc Alert</button>"></iframe>` +
     `</body></html>`;
 
+  const v013InlineCompactHtml =
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>v0.1.3 Inline Compact Fixture</title></head>` +
+    `<body><h1>v0.1.3 Inline Compact Fixture</h1>` +
+    `<form id="inline-form">` +
+    `<label for="inline-name">Inline Name</label>` +
+    `<input id="inline-name" type="text" aria-label="Inline Name" />` +
+    `<button id="inline-submit" type="button">Inline Submit</button>` +
+    `</form>` +
+    `<div id="inline-status">form=pending</div>` +
+    `<button id="settle-100-btn" type="button">Trigger Settle 100ms</button>` +
+    `<div id="settle-100-status">s100=idle</div>` +
+    `<button id="settle-300-btn" type="button">Trigger Settle 300ms</button>` +
+    `<div id="settle-300-status">s300=idle</div>` +
+    `<button id="confirm-btn" type="button">Open Confirm Dialog</button>` +
+    `<div id="confirm-status">confirmed=pending</div>` +
+    `<div id="compact-padding">` +
+    Array.from(
+      { length: 40 },
+      (_, i) =>
+        `<button id="pad-btn-${i}" type="button" aria-label="Compact Padding Action Item Number ${i + 1}">Compact Padding Action Item Number ${i + 1}</button>`,
+    ).join('') +
+    `</div>` +
+    `<script>` +
+    `document.getElementById('inline-submit').addEventListener('click', () => {` +
+    `  const val = document.getElementById('inline-name').value;` +
+    `  document.getElementById('inline-status').textContent = 'form=submitted:' + val;` +
+    `});` +
+    `document.getElementById('settle-100-btn').addEventListener('click', () => {` +
+    `  const el = document.getElementById('settle-100-status');` +
+    `  el.textContent = 's100=mutating';` +
+    `  setTimeout(() => { el.textContent = 's100=mid'; }, 40);` +
+    `  setTimeout(() => { el.textContent = 'SETTLE_100_READY'; }, 100);` +
+    `});` +
+    `let settle300Timer = null;` +
+    `const clearSettle300 = () => { if (settle300Timer !== null) { clearInterval(settle300Timer); settle300Timer = null; } };` +
+    `window.addEventListener('pagehide', clearSettle300);` +
+    `document.getElementById('settle-300-btn').addEventListener('click', () => {` +
+    `  const el = document.getElementById('settle-300-status');` +
+    `  clearSettle300();` +
+    `  let tick = 0;` +
+    `  el.textContent = 's300=start';` +
+    `  settle300Timer = setInterval(() => {` +
+    `    tick += 1;` +
+    `    el.textContent = tick >= 6 ? 'SETTLE_300_READY_' + tick : 's300=tick_' + tick;` +
+    `    if (tick >= 40) clearSettle300();` +
+    `  }, 50);` +
+    `});` +
+    `document.getElementById('confirm-btn').addEventListener('click', () => {` +
+    `  const ok = confirm('v013-inline-confirm');` +
+    `  document.getElementById('confirm-status').textContent = ok ? 'confirmed=true' : 'confirmed=false';` +
+    `});` +
+    `</script></body></html>`;
+
   const m4R14Html =
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>M4 R14 Fixture</title>` +
     `<style>` +
@@ -947,6 +1000,8 @@ function startColorServer() {
       body = Buffer.from(m4R14Html, 'utf8');
     } else if (reqPath === '/m5-srcdoc-dialog') {
       body = Buffer.from(m5SrcdocDialogHtml, 'utf8');
+    } else if (reqPath === '/v013-inline-compact') {
+      body = Buffer.from(v013InlineCompactHtml, 'utf8');
     } else if (reqPath === '/health') {
       contentType = 'application/json; charset=utf-8';
       body = Buffer.from(JSON.stringify({ ok: true }), 'utf8');
@@ -1520,6 +1575,36 @@ function findRefByName(snap, needle, { origin, role } = {}) {
     if (role && (r?.role || '').toLowerCase() !== role.toLowerCase()) return false;
     return true;
   });
+}
+
+function findCompactRefByName(snap, needle, { role } = {}) {
+  const lower = needle.toLowerCase();
+  const text = typeof snap?.content?.content === 'string' ? snap.content.content : '';
+  const lineRe = /^\s*\[(@e\d+)\]\s+([A-Za-z0-9_-]+)(?:\s+"((?:\\.|[^"\\])*)")?/;
+  for (const line of text.split(/\r?\n/)) {
+    const match = lineRe.exec(line);
+    if (!match) continue;
+    const ref = match[1];
+    const entryRole = match[2];
+    let name = '';
+    if (match[3] !== undefined) {
+      try {
+        name = JSON.parse(`"${match[3]}"`);
+      } catch {
+        name = match[3];
+      }
+    }
+    if (role && entryRole.toLowerCase() !== role.toLowerCase()) continue;
+    if (!name.toLowerCase().includes(lower)) continue;
+    return {
+      ref,
+      role: entryRole,
+      name,
+      expectedAttachmentGeneration: snap?.attachmentGeneration,
+      expectedDocumentGeneration: snap?.documentGeneration,
+    };
+  }
+  return undefined;
 }
 
 async function readPageText(mcp, tabId, session, frameId) {
@@ -6173,6 +6258,181 @@ async function main() {
       }
     }
     step('Check 44: M5 browser_eval("alert(...)") + browser_dialog recovery and about:srcdoc iframe dialog fail-closed PROTECTED_ORIGIN + recovery');
+
+    // Check 45: v0.1.3 compact snapshots, inline includeSnapshot flows,
+    // bounded quiet-DOM settle, and dialog_active / post-dialog inline recovery.
+    const v013Nav = (await mcp.callToolOk('browser_navigate', {
+      tabId: redTabId,
+      session: activeRedSession,
+      action: 'goto',
+      url: `${colorServer.origin}/v013-inline-compact`,
+      waitUntil: 'load',
+      includeSnapshot: true,
+    })).json;
+    assert(
+      v013Nav?.delta?.snapshot && v013Nav?.delta?.snapshotSkippedReason === undefined,
+      `Check 45a: expected inline snapshot on navigate, got: ${JSON.stringify(v013Nav?.delta)}`,
+    );
+    assert(
+      Array.isArray(v013Nav.delta.snapshot.refs) && v013Nav.delta.snapshot.refs.length === 0,
+      `Check 45a: expected empty refs array on inline snapshot`,
+    );
+
+    // (b) Multi-step fill_form + click using only inline delta.snapshot + compact matcher.
+    const inlineNameRef = findCompactRefByName(v013Nav.delta.snapshot, 'Inline Name', { role: 'textbox' });
+    assert(inlineNameRef, `Check 45b: missing Inline Name textbox ref in inline navigate snapshot`);
+    const v013Fill = (await mcp.callToolOk('browser_fill_form', {
+      tabId: redTabId,
+      session: activeRedSession,
+      fields: [
+        {
+          target: targetFromRef(v013Nav.delta.snapshot, inlineNameRef),
+          kind: 'text',
+          value: 'compact-ok',
+        },
+      ],
+      includeSnapshot: true,
+    })).json;
+    assert(
+      v013Fill?.delta?.snapshot && Array.isArray(v013Fill.delta.snapshot.refs) && v013Fill.delta.snapshot.refs.length === 0,
+      `Check 45b: expected inline compact snapshot from browser_fill_form`,
+    );
+    assert(
+      typeof v013Fill.delta.snapshotSettled === 'boolean' && v013Fill.delta.snapshotSkippedReason === undefined,
+      `Check 45b: invalid three-state fields on browser_fill_form delta: ${JSON.stringify(v013Fill.delta)}`,
+    );
+
+    const inlineSubmitRef = findCompactRefByName(v013Fill.delta.snapshot, 'Inline Submit', { role: 'button' });
+    assert(inlineSubmitRef, `Check 45b: missing Inline Submit ref in fill_form inline snapshot`);
+    const v013Submit = (await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v013Fill.delta.snapshot, inlineSubmitRef),
+      includeSnapshot: true,
+    })).json;
+    assert(
+      v013Submit?.delta?.snapshot &&
+        String(v013Submit.delta.snapshot.content?.content || '').includes('form=submitted:compact-ok'),
+      `Check 45b: expected form=submitted:compact-ok in inline click snapshot`,
+    );
+
+    // (c) Delayed 100 ms / continuous 2000 ms DOM mutation settle fixture checking delta.snapshotSettled.
+    const settle100Ref = findCompactRefByName(v013Submit.delta.snapshot, 'Trigger Settle 100ms', { role: 'button' });
+    assert(settle100Ref, `Check 45c: missing Trigger Settle 100ms ref`);
+    const settle100Res = (await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v013Submit.delta.snapshot, settle100Ref),
+      includeSnapshot: true,
+    })).json;
+    assert(
+      settle100Res?.delta?.snapshot && settle100Res.delta.snapshotSettled === true,
+      `Check 45c: expected snapshotSettled===true for 100ms quiet fixture, got: ${JSON.stringify(settle100Res?.delta)}`,
+    );
+    assert(
+      String(settle100Res.delta.snapshot.content?.content || '').includes('SETTLE_100_READY'),
+      `Check 45c: expected SETTLE_100_READY on 100ms quiet fixture`,
+    );
+
+    const settle300Ref = findCompactRefByName(settle100Res.delta.snapshot, 'Trigger Settle 300ms', { role: 'button' });
+    assert(settle300Ref, `Check 45c: missing Trigger Settle 300ms ref`);
+    const settle300Res = (await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(settle100Res.delta.snapshot, settle300Ref),
+      includeSnapshot: true,
+    })).json;
+    assert(
+      settle300Res?.delta?.snapshot && typeof settle300Res.delta.snapshotSettled === 'boolean',
+      `Check 45c: expected inline snapshot + snapshotSettled boolean for continuous mutation fixture`,
+    );
+    assert(
+      settle300Res.delta.snapshotSettled === false,
+      `Check 45c: expected snapshotSettled===false for continuous 2000ms mutation fixture, got: ${settle300Res.delta.snapshotSettled}`,
+    );
+
+    // (d) Click opening a JS confirm dialog with includeSnapshot: true -> dialog_active,
+    // followed by browser_dialog accept with includeSnapshot: true (allowing tab_busy gracefully).
+    const confirmBtnRef = findCompactRefByName(settle300Res.delta.snapshot, 'Open Confirm Dialog', { role: 'button' });
+    assert(confirmBtnRef, `Check 45d: missing Open Confirm Dialog ref`);
+    const confirmClickRes = (await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(settle300Res.delta.snapshot, confirmBtnRef),
+      includeSnapshot: true,
+    })).json;
+    const confirmDlgGen = confirmClickRes?.delta?.dialog?.dialogGeneration;
+    assert(
+      confirmDlgGen,
+      `Check 45d: expected delta.dialog.dialogGeneration from confirm click, got: ${JSON.stringify(confirmClickRes?.delta)}`,
+    );
+    assert(
+      confirmClickRes.delta.snapshotSkippedReason === 'dialog_active' &&
+        confirmClickRes.delta.snapshot === undefined &&
+        confirmClickRes.delta.snapshotSettled === undefined,
+      `Check 45d: expected snapshotSkippedReason='dialog_active' with snapshot fields omitted, got: ${JSON.stringify(confirmClickRes.delta)}`,
+    );
+
+    const dlgAcceptRes = (await mcp.callToolOk('browser_dialog', {
+      tabId: redTabId,
+      session: activeRedSession,
+      dialogGeneration: confirmDlgGen,
+      action: 'accept',
+      includeSnapshot: true,
+    })).json;
+    if (dlgAcceptRes?.delta?.snapshot) {
+      assert(
+        Array.isArray(dlgAcceptRes.delta.snapshot.refs) &&
+          dlgAcceptRes.delta.snapshot.refs.length === 0 &&
+          typeof dlgAcceptRes.delta.snapshotSettled === 'boolean' &&
+          dlgAcceptRes.delta.snapshotSkippedReason === undefined,
+        `Check 45d: invalid inline snapshot fields on browser_dialog delta: ${JSON.stringify(dlgAcceptRes.delta)}`,
+      );
+    } else {
+      assert(
+        dlgAcceptRes?.delta?.snapshotSkippedReason === 'tab_busy',
+        `Check 45d: expected inline snapshot or snapshotSkippedReason='tab_busy' after accepting confirm dialog, got: ${JSON.stringify(dlgAcceptRes?.delta)}`,
+      );
+    }
+    const postConfirmText = await pollForText(mcp, redTabId, activeRedSession, 'confirmed=true', 8_000);
+    assert(
+      postConfirmText.includes('confirmed=true'),
+      `Check 45d: expected confirmed=true after accepting confirm dialog`,
+    );
+
+    // Run standalone full vs compact size comparison AFTER the inline ref chain
+    // so standalone snapshots never retire inline delta.snapshot refs.
+    const fullSnap = (await mcp.callToolOk('browser_snapshot', {
+      tabId: redTabId,
+      session: activeRedSession,
+      interactiveOnly: true,
+    })).json;
+    const compactSnap = (await mcp.callToolOk('browser_snapshot', {
+      tabId: redTabId,
+      session: activeRedSession,
+      interactiveOnly: true,
+      compact: true,
+    })).json;
+    assert(
+      Array.isArray(fullSnap?.refs) && fullSnap.refs.length >= 40,
+      `Check 45a: expected non-compact snapshot to populate refs, got count=${fullSnap?.refs?.length}`,
+    );
+    assert(
+      Array.isArray(compactSnap?.refs) && compactSnap.refs.length === 0,
+      `Check 45a: expected compact snapshot refs=[], got length=${compactSnap?.refs?.length}`,
+    );
+    assert(
+      compactSnap.nodeCount === fullSnap.nodeCount,
+      `Check 45a: expected compact nodeCount (${compactSnap.nodeCount}) === full nodeCount (${fullSnap.nodeCount})`,
+    );
+    const fullSnapBytes = Buffer.byteLength(JSON.stringify(fullSnap), 'utf8');
+    const compactSnapBytes = Buffer.byteLength(JSON.stringify(compactSnap), 'utf8');
+    const shrinkRatio = 1 - compactSnapBytes / fullSnapBytes;
+    assert(
+      shrinkRatio > 0.55,
+      `Check 45a: expected compact snapshot to shrink payload >55% (full=${fullSnapBytes}B, compact=${compactSnapBytes}B, shrink=${(shrinkRatio * 100).toFixed(1)}%)`,
+    );
+    step(`Check 45: v0.1.3 compact snapshot (${(shrinkRatio * 100).toFixed(1)}% smaller), inline navigate/fill_form/click, quiet-DOM settle, and confirm dialog_active/accept`);
 
     // Release primary tab cleanly.
     const redRelease = await mcp.callToolOk('browser_tab_release', {

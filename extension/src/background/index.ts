@@ -317,6 +317,7 @@ const uploadHandler = createUploadHandler({
   actionTarget,
   attachmentCoordinator,
   dialogCoordinator,
+  lifecycleTracker,
   scheduler: tabScheduler,
   getStagingRoot: () => refs.bridge?.getStagingRoot() ?? null,
   getAuthorityRevision: (tabId) => humanHandoff.getTabAuthorityRevision(tabId),
@@ -384,6 +385,7 @@ const waitHandlers = createWaitHandlers({
   },
   isPaused: isEffectivelyPaused,
   redactor,
+  getTabAuthorityRevision: (tabId) => humanHandoff.getTabAuthorityRevision(tabId),
 });
 
 const autonomyMenu = createAutonomyContextMenu({

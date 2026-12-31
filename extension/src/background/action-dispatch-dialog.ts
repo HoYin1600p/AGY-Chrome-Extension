@@ -2,7 +2,6 @@ import type {
   ActionDelta,
   DialogInfo,
   ElementRef,
-  TabRuntimeState,
 } from "../shared/generated/protocol.js";
 import { buildActionDelta } from "./action-delta.js";
 import { extractDialogActiveInfo } from "./action-dispatch-guards.js";
@@ -19,6 +18,11 @@ import type {
   RequesterContext,
 } from "./m3-ports.js";
 import type { LeaseRecord } from "./min-policy.js";
+import {
+  captureOptionalPostActionSnapshotFields,
+  resolvePostActionRuntimeState,
+} from "./post-action-snapshot.js";
+import { normalizeIncludeSnapshot } from "./post-action-snapshot-validate.js";
 
 /**
  * Executes a decisive mutating command with the dialog completion witness:
@@ -158,6 +162,8 @@ export async function buildPostActionDelta(
     dialogOverride?: DialogInfo | null;
     scriptedSelectFallback?: boolean;
     zeroDeltaScroll?: boolean;
+    includeSnapshot?: boolean | null;
+    skipSnapshotSettle?: boolean;
   } = {},
 ): Promise<ActionDelta> {
   const meta = await readTabMetadataSafe(deps.tabsApi, ctx.tabId, cachedMeta, ctx.trackRawOperation);
@@ -194,12 +200,60 @@ export async function buildPostActionDelta(
     }
     return authorized;
   };
-  const dialog =
-    options.dialogOverride !== undefined
-      ? options.dialogOverride
-        ? resolveAuthorizedMatchingDialog(options.dialogOverride.dialogGeneration)
-        : null
-      : resolveAuthorizedMatchingDialog();
+
+  const resolveDialog = (): DialogInfo | null => {
+    if (options.dialogOverride === undefined) {
+      return resolveAuthorizedMatchingDialog();
+    }
+    return options.dialogOverride
+      ? resolveAuthorizedMatchingDialog(options.dialogOverride.dialogGeneration)
+      : null;
+  };
+  const computeRuntimeState = (hasDialog: boolean) =>
+    resolvePostActionRuntimeState(
+      deps.scheduler.getRuntimeStateSnapshot(ctx.tabId).state,
+      ctx.progress.phase,
+      hasDialog,
+    );
+
+  const preDialog = resolveDialog();
+  const snapshotFields = await captureOptionalPostActionSnapshotFields(
+    normalizeIncludeSnapshot(options.includeSnapshot),
+    {
+      deps: {
+        policy: deps.policy,
+        tabsApi: deps.tabsApi,
+        targetResolver: deps.targetResolver,
+        attachmentCoordinator: deps.attachmentCoordinator,
+        dialogCoordinator: deps.dialogCoordinator,
+        lifecycleTracker: deps.lifecycleTracker,
+        scheduler: deps.scheduler,
+        isPaused: deps.isPaused,
+        getTabAuthorityRevision: deps.getTabAuthorityRevision,
+        now: deps.now,
+        redactor: deps.redactor,
+        snapshotSettleConfig: deps.snapshotSettleConfig,
+      },
+      tabId: ctx.tabId,
+      lease,
+      deadlineAtMs: ctx.deadlineAtMs,
+      signal: ctx.signal,
+      summary,
+      url: meta.url,
+      title: meta.title,
+      runtimeState: computeRuntimeState(
+        preDialog !== null || deps.dialogCoordinator.hasActiveDialog(ctx.tabId),
+      ),
+      skipSnapshotSettle: options.skipSnapshotSettle,
+      ctx,
+      scriptedSelectFallback: options.scriptedSelectFallback,
+      zeroDeltaScroll: options.zeroDeltaScroll,
+    },
+  );
+
+  // Re-read dialog, docGen, and attachmentGeneration after optional snapshot capture
+  // so `focusedRef` resolves against freshly published refs and metadata stays live.
+  const dialog = resolveDialog();
   const hasDialog = dialog !== null || deps.dialogCoordinator.hasActiveDialog(ctx.tabId);
   const liveDocGen = resolveLiveDocGen(deps.policy, ctx.tabId, lease.documentGeneration);
 
@@ -219,13 +273,7 @@ export async function buildPostActionDelta(
     }
   }
 
-  const rawRuntimeState: TabRuntimeState = deps.scheduler.getRuntimeStateSnapshot(ctx.tabId).state;
-  const runtimeState: TabRuntimeState =
-    (ctx.progress.phase === "confirmed" || ctx.progress.phase === "completed") &&
-    !hasDialog &&
-    rawRuntimeState.execution === "executing"
-      ? { ...rawRuntimeState, execution: "idle" }
-      : rawRuntimeState;
+  const runtimeState = computeRuntimeState(hasDialog);
   const attachmentGeneration =
     ctx.getAttachmentGeneration() ?? deps.attachmentCoordinator.getAttachmentGeneration(ctx.tabId) ?? null;
 
@@ -241,5 +289,6 @@ export async function buildPostActionDelta(
     scriptedSelectFallback: options.scriptedSelectFallback,
     zeroDeltaScroll: options.zeroDeltaScroll,
     redactor: deps.redactor,
+    ...snapshotFields,
   });
 }

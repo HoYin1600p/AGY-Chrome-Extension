@@ -220,6 +220,21 @@ pub struct ApprovalSummary {
     pub expires_at_ms: SafeU64,
 }
 
+/// Reason an optional post-action inline snapshot (`includeSnapshot: true`) was skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-gen", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotSkipReason {
+    DialogActive,
+    NavigationPending,
+    DeadlineInsufficient,
+    BlockedOrigin,
+    AuthorityChanged,
+    TabBusy,
+    OutputBudgetExceeded,
+    CaptureFailed,
+}
+
 /// Compact post-action state delta returned by mutating commands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema-gen", derive(schemars::JsonSchema))]
@@ -240,6 +255,30 @@ pub struct ActionDelta {
     pub dialog: Option<DialogInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_ref: Option<ElementRef>,
+    /// Optional inline post-action snapshot captured when `includeSnapshot: true` succeeded.
+    ///
+    /// Three-state producer contract (enforced producer-side; explicit JSON `null` deserializes to
+    /// `None` and is omitted on re-serialization):
+    /// - Unrequested (`includeSnapshot` omitted/`false`/`null`, approval waits, or unsatisfied
+    ///   non-dialog `browser_wait` timeouts without dialog interruption): `snapshot`,
+    ///   `snapshot_settled`, and `snapshot_skipped_reason` are all `None`.
+    /// - Captured: `snapshot` is `Some`, `snapshot_settled` is `Some(true | false)`, and
+    ///   `snapshot_skipped_reason` is `None`.
+    /// - Skipped: `snapshot` and `snapshot_settled` are `None`, and `snapshot_skipped_reason` is
+    ///   `Some(...)`.
+    ///
+    /// `snapshot` and `snapshot_skipped_reason` are mutually exclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Box<SnapshotOutput>>,
+    /// Whether the DOM settled before `snapshot` was captured (`false` = DOM did not quiet within
+    /// the bounded settle window, or settle was skipped for `scroll`, `wait`, or `navigate` with
+    /// `waitUntil != "commit"`). Present (`Some`) only when `snapshot` is `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_settled: Option<bool>,
+    /// Reason an optional post-action inline snapshot (`includeSnapshot: true`) was skipped.
+    /// Mutually exclusive with `snapshot` and `snapshot_settled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_skipped_reason: Option<SnapshotSkipReason>,
     pub runtime_state: TabRuntimeState,
     pub summary: String,
 }
@@ -578,6 +617,8 @@ pub struct SnapshotInput {
     pub frame_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interactive_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -838,6 +879,8 @@ pub struct NavigateInput {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_until: Option<LoadState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snapshot: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -886,6 +929,8 @@ pub struct ClickInput {
     pub modifiers: Option<Vec<KeyModifier>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snapshot: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -915,6 +960,8 @@ pub struct TypeInput {
     pub submit: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snapshot: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -940,6 +987,8 @@ pub struct PressKeyInput {
     pub modifiers: Option<Vec<KeyModifier>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<RefTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snapshot: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -981,6 +1030,8 @@ pub struct FillFormInput {
     pub fields: Vec<FormFieldEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submit_target: Option<RefTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snapshot: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1018,6 +1069,8 @@ pub struct PointerInput {
     pub steps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modifiers: Option<Vec<KeyModifier>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snapshot: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1056,6 +1109,8 @@ pub struct ScrollInput {
     pub delta_y: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behavior: Option<ScrollBehavior>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snapshot: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1089,6 +1144,8 @@ pub struct DialogInput {
     pub action: DialogAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snapshot: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1150,6 +1207,8 @@ pub struct UploadFilesInput {
     pub staging_ids: Vec<StagingId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_events: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snapshot: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1318,6 +1377,12 @@ pub struct WaitInput {
     pub condition: WaitCondition,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<SafeU64>,
+    /// Request an optional post-wait inline snapshot on `delta`.
+    /// Ignored when `condition.kind == "approval"` (no normal lease / `delta` is `None`).
+    /// Unsatisfied non-dialog `browser_wait` timeouts (without dialog interruption) omit all
+    /// three snapshot fields (`snapshot`, `snapshotSettled`, `snapshotSkippedReason`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snapshot: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

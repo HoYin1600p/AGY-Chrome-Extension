@@ -1,11 +1,25 @@
 import type {
+  DocumentGeneration,
+  SnapshotOutput,
+  SnapshotSkipReason,
   UntrustedPageContent,
   WaitInput,
   WaitOutput,
 } from "../shared/generated/protocol.js";
-import { buildRequesterContext, validateWaitInput } from "./action-dispatch.js";
+import {
+  buildRequesterContext,
+  readTabMetadataSafe,
+  resolveLiveDocGen,
+  validateWaitInput,
+} from "./action-dispatch.js";
 import type { RequestEnvelope, WaitHandlersPort } from "./m3-ports.js";
 import { type LeaseRecord, PolicyError } from "./min-policy.js";
+import {
+  INLINE_SNAPSHOT_PLACEHOLDER_ID,
+  WAIT_LANE_WAIT_MS,
+  capturePostActionSnapshot,
+} from "./post-action-snapshot.js";
+import { normalizeIncludeSnapshot } from "./post-action-snapshot-validate.js";
 import { executeApprovalWait } from "./wait-handlers-approval.js";
 import {
   waitForDialogCondition,
@@ -166,18 +180,106 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
             })
           : undefined;
 
+      const wantsSnapshot = normalizeIncludeSnapshot(params.includeSnapshot);
       const makeResult = async (
         satisfied: boolean,
         summary: string,
         matchedValue: UntrustedPageContent | null = null,
       ): Promise<WaitOutput> => {
         assertLeaseCurrent();
-        const delta = await buildWaitDelta(deps, tabId, lease, requester, summary);
+        // Record elapsed wait time BEFORE any optional post-wait snapshot capture.
+        const elapsedMs = budget.elapsedMs();
+        let snapshot: SnapshotOutput | undefined;
+        let snapshotSettled: boolean | undefined;
+        let snapshotSkippedReason: SnapshotSkipReason | undefined;
+        let sampledMeta:
+          | { readonly url: string; readonly title: string; readonly docGen: DocumentGeneration }
+          | undefined;
+
+        if (wantsSnapshot) {
+          const dialogActiveOutcome =
+            interruptedByDialog ||
+            (satisfied && condition.kind === "dialog" && condition.active === true);
+          if (dialogActiveOutcome) {
+            snapshotSkippedReason = "dialog_active";
+          } else if (satisfied) {
+            const meta = await readTabMetadataSafe(deps.tabsApi, tabId, { url: "", title: "" });
+            const docGen = resolveLiveDocGen(deps.policy, tabId, lease.documentGeneration);
+            sampledMeta = { url: meta.url, title: meta.title, docGen };
+            const outcome = await capturePostActionSnapshot({
+              deps: {
+                policy: deps.policy,
+                tabsApi: deps.tabsApi,
+                targetResolver: deps.targetResolver,
+                attachmentCoordinator: deps.attachmentCoordinator,
+                dialogCoordinator: deps.dialogCoordinator,
+                lifecycleTracker: deps.lifecycleTracker,
+                scheduler: deps.scheduler,
+                isPaused: deps.isPaused,
+                getTabAuthorityRevision: deps.getTabAuthorityRevision,
+                now: wallNow,
+                redactor: deps.redactor,
+                cdp: deps.cdp,
+                snapshotSettleConfig: deps.snapshotSettleConfig,
+              },
+              tabId,
+              lease,
+              deadlineAtMs,
+              signal,
+              summary,
+              url: meta.url,
+              title: meta.title,
+              runtimeState: deps.scheduler.getRuntimeStateSnapshot(tabId).state,
+              skipSnapshotSettle: true,
+              acquireNormalLane: true,
+              laneWaitMs: WAIT_LANE_WAIT_MS,
+              estimateCandidateResponse: (candidateDelta) => ({
+                v: 1,
+                kind: "response",
+                id: INLINE_SNAPSHOT_PLACEHOLDER_ID,
+                body: {
+                  status: "ok",
+                  result: {
+                    tool: "browser_wait",
+                    data: {
+                      tabId,
+                      satisfied,
+                      elapsedMs,
+                      matchedValue,
+                      delta: candidateDelta,
+                    },
+                  },
+                },
+              }),
+            });
+            if ("snapshot" in outcome) {
+              snapshot = outcome.snapshot;
+              snapshotSettled = outcome.snapshotSettled;
+            } else {
+              snapshotSkippedReason = outcome.snapshotSkippedReason;
+            }
+          }
+          // Unsatisfied non-dialog timeout omits all 3 snapshot fields.
+        }
+
+        const delta = await buildWaitDelta(
+          deps,
+          tabId,
+          lease,
+          requester,
+          summary,
+          {
+            snapshot,
+            snapshotSettled,
+            snapshotSkippedReason,
+          },
+          sampledMeta,
+        );
         assertLeaseCurrent();
         return {
           tabId,
           satisfied,
-          elapsedMs: budget.elapsedMs(),
+          elapsedMs,
           matchedValue,
           delta,
         };
@@ -203,6 +305,7 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
 
       try {
         if (condition.kind !== "dialog" && deps.dialogCoordinator.hasActiveDialog(tabId)) {
+          interruptedByDialog = true;
           return await makeResult(false, DIALOG_INTERRUPTED_SUMMARY);
         }
         if (signal.aborted) {
