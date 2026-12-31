@@ -105,7 +105,7 @@ impl McpServer {
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
-            open_world_hint = false
+            open_world_hint = true
         )
     )]
     pub async fn browser_tab_list(
@@ -170,8 +170,8 @@ impl McpServer {
         annotations(
             title = "Claim Tab Lease",
             read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
+            destructive_hint = true,
+            idempotent_hint = false,
             open_world_hint = false
         )
     )]
@@ -251,7 +251,7 @@ impl McpServer {
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
-            open_world_hint = false
+            open_world_hint = true
         )
     )]
     pub async fn browser_snapshot(
@@ -283,7 +283,7 @@ impl McpServer {
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
-            open_world_hint = false
+            open_world_hint = true
         )
     )]
     pub async fn browser_read_text(
@@ -349,7 +349,7 @@ impl McpServer {
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
-            open_world_hint = false
+            open_world_hint = true
         )
     )]
     pub async fn browser_screenshot(
@@ -551,7 +551,7 @@ impl McpServer {
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = false,
-            open_world_hint = false
+            open_world_hint = true
         )
     )]
     pub async fn browser_scroll(
@@ -619,7 +619,7 @@ impl McpServer {
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
-            open_world_hint = false
+            open_world_hint = true
         )
     )]
     pub async fn browser_wait(
@@ -654,9 +654,9 @@ impl McpServer {
         annotations(
             title = "Read Console Messages",
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false,
-            open_world_hint = false
+            open_world_hint = true
         )
     )]
     pub async fn browser_console(
@@ -684,9 +684,9 @@ impl McpServer {
         annotations(
             title = "Read Network Telemetry",
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false,
-            open_world_hint = false
+            open_world_hint = true
         )
     )]
     pub async fn browser_network(
@@ -716,7 +716,7 @@ impl McpServer {
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
-            open_world_hint = false
+            open_world_hint = true
         )
     )]
     pub async fn browser_downloads(
@@ -778,7 +778,7 @@ impl McpServer {
         annotations(
             title = "Request Human Intervention",
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false,
             open_world_hint = false
         )

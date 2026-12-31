@@ -1888,29 +1888,30 @@ async fn all_23_tools_expose_explicit_mcp_annotations() {
         .expect("tools/list must return a tools array");
     assert_eq!(tools.len(), 23, "expected exactly 23 MCP tools");
 
+    // (name, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
     let expected: [(&str, bool, bool, bool, bool); 23] = [
         ("browser_status", true, false, true, false),
-        ("browser_tab_list", true, false, true, false),
+        ("browser_tab_list", true, false, true, true), // exposes site-controlled titles/URLs
         ("browser_tab_open", false, false, false, true),
-        ("browser_tab_claim", false, false, true, false),
-        ("browser_tab_release", false, true, true, false),
-        ("browser_snapshot", true, false, true, false),
-        ("browser_read_text", true, false, true, false),
+        ("browser_tab_claim", false, true, false, false), // takeover displaces lease & rotates gen
+        ("browser_tab_release", false, true, true, false), // closeTab is destructive; fenced repeat is safe
+        ("browser_snapshot", true, false, true, true),
+        ("browser_read_text", true, false, true, true),
         ("browser_navigate", false, true, false, true),
-        ("browser_screenshot", true, false, true, false),
+        ("browser_screenshot", true, false, true, true),
         ("browser_click", false, true, false, true),
         ("browser_type", false, true, false, true),
         ("browser_press_key", false, true, false, true),
         ("browser_fill_form", false, true, false, true),
         ("browser_pointer", false, true, false, true),
-        ("browser_scroll", false, false, false, false),
+        ("browser_scroll", false, false, false, true), // wheel events can trigger handlers/loads
         ("browser_dialog", false, true, false, true),
-        ("browser_wait", true, false, true, false),
-        ("browser_console", false, false, false, false),
-        ("browser_network", false, false, false, false),
-        ("browser_downloads", true, false, true, false),
+        ("browser_wait", true, false, true, true),
+        ("browser_console", false, true, false, true), // clear:true deletes buffered entries
+        ("browser_network", false, true, false, true), // clear:true deletes buffered entries
+        ("browser_downloads", true, false, true, true), // exposes site-controlled filenames
         ("browser_eval", false, true, false, true),
-        ("browser_request_human", false, false, false, false),
+        ("browser_request_human", false, true, false, false), // handoff aborts ops & invalidates approvals
         ("browser_upload_files", false, true, false, true),
     ];
 
