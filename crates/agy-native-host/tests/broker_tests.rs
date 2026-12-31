@@ -5267,3 +5267,241 @@ async fn stage_timeout_releases_request_id_for_reuse() {
     let _ = broker_task.await.unwrap();
     staging_guard.cleanup_now();
 }
+
+#[tokio::test]
+async fn upload_dispatch_forwards_include_snapshot_flag() {
+    use agy_native_host::broker::{BrokerHooks, run_broker_loop_with_staging_and_hooks};
+    use agy_native_host::staging::{StagingRootGuard, StagingStore, canonicalize_allowed_roots};
+    use agy_protocol::UploadFilesInput;
+
+    let rt_dir = TempDir::new("up_snap_rt");
+    let root_a = TempDir::new("up_snap_root");
+    let file_a = root_a.0.join("hello.txt");
+    std::fs::write(&file_a, b"hello").unwrap();
+    let root_a_str = root_a.0.to_string_lossy().into_owned();
+
+    let (ext_rx, mut ext_tx, ext_inner) = pipe_pair();
+    let (host_rx, host_tx, _host_inner) = pipe_pair();
+    let (nmh_rx, _ctrl, _rthread) = agy_native_host::nmh_io::spawn_nmh_reader(ext_rx);
+    let (nmh_writer, _wthread) = agy_native_host::nmh_io::spawn_nmh_writer(host_tx);
+
+    let mut staging_guard = StagingRootGuard::create(
+        &rt_dir.0,
+        "1122334455667788",
+        &InstanceId::generate(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64,
+    )
+    .unwrap();
+    let store = Arc::new(Mutex::new(StagingStore::new(
+        staging_guard.root_dir().to_path_buf(),
+    )));
+    let store_for_loop = Arc::clone(&store);
+    let channels = agy_native_host::broker::create_broker_ingress(500);
+    let ingress = channels.ingress.clone();
+    let config = NativeHostConfig::default();
+    let hgen = HostGeneration::from_u64(1);
+    let prof = ProfileId::new("prof_up_snap").unwrap();
+    let prof_for_loop = prof.clone();
+
+    let hooks = BrokerHooks {
+        canonicalize_roots: Arc::new(|raw| Ok(canonicalize_allowed_roots(raw))),
+        ..BrokerHooks::default()
+    };
+    let broker_task = tokio::spawn(async move {
+        run_broker_loop_with_staging_and_hooks(
+            &config,
+            &hgen,
+            &prof_for_loop,
+            nmh_rx,
+            nmh_writer,
+            channels,
+            Some(store_for_loop),
+            hooks,
+            || {},
+            |_| {},
+        )
+        .await
+    });
+
+    let (broker_stream, mut client_stream) = tokio::io::duplex(32 * 1024);
+    ingress
+        .register_client(agy_native_host::broker::RegisteredClient {
+            connection_id: ConnectionId::new("conn_up_snap").unwrap(),
+            client_session_id: "sess-up-snap".to_owned(),
+            stream: broker_stream,
+        })
+        .await
+        .unwrap();
+
+    let read_ext = |rx: &PipeReader| {
+        let mut r = PipeReader(rx.0.clone());
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || {
+                    read_frame::<_, Envelope>(&mut r, MAX_NATIVE_TO_EXT_BYTES)
+                        .unwrap()
+                        .unwrap()
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        }
+    };
+    async fn read_ipc_env(stream: &mut tokio::io::DuplexStream) -> Envelope {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            read_frame_async::<_, Envelope>(stream, MAX_IPC_FRAME_BYTES),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    }
+
+    // Sync client registration before sending ProfileUpdated.
+    write_frame_async(
+        &mut client_stream,
+        &Envelope::Ping(PingEnvelope {
+            v: PROTOCOL_VERSION_MAX,
+            id: "ping-ready-up-snap".to_owned(),
+            timestamp_ms: SafeU64::new(0).unwrap(),
+        }),
+        MAX_IPC_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
+    match read_ipc_env(&mut client_stream).await {
+        Envelope::Pong(p) => assert_eq!(p.id, "ping-ready-up-snap"),
+        other => panic!("expected ready pong, got {other:?}"),
+    }
+
+    // Apply initial ProfileUpdated with root_a.
+    write_frame(
+        &mut ext_tx,
+        &Envelope::Event(EventEnvelope {
+            v: PROTOCOL_VERSION_MAX,
+            seq: SequenceNumber::from_u64(1),
+            timestamp_ms: SafeU64::new(1).unwrap(),
+            event: BridgeEvent::ProfileUpdated {
+                profile_id: prof,
+                profile_label: None,
+                settings: agy_protocol::Settings {
+                    upload_allowed_roots: vec![root_a_str],
+                    ..agy_protocol::Settings::default()
+                },
+            },
+        }),
+        MAX_EXT_TO_NATIVE_BYTES,
+    )
+    .unwrap();
+    write_frame(
+        &mut ext_tx,
+        &Envelope::Ping(PingEnvelope {
+            v: PROTOCOL_VERSION_MAX,
+            id: "ping_sync_profile_1_0".to_owned(),
+            timestamp_ms: SafeU64::new(2).unwrap(),
+        }),
+        MAX_EXT_TO_NATIVE_BYTES,
+    )
+    .unwrap();
+    match read_ext(&host_rx).await {
+        Envelope::Pong(p) => assert_eq!(p.id, "ping_sync_profile_1_0"),
+        other => panic!("expected sync pong, got {other:?}"),
+    }
+    let _ev = read_ipc_env(&mut client_stream).await;
+
+    for (idx, include_snapshot) in [(1, Some(true)), (2, None)] {
+        write_frame_async(
+            &mut client_stream,
+            &Envelope::StageFilesRequest(StageFilesRequestEnvelope {
+                v: PROTOCOL_VERSION_MAX,
+                id: format!("stg-snap-{idx}"),
+                client_session_id: "sess-up-snap".to_owned(),
+                source_paths: vec![file_a.to_string_lossy().into_owned()],
+            }),
+            MAX_IPC_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        let staging_id = match read_ipc_env(&mut client_stream).await {
+            Envelope::StageFilesResponse(resp) => match resp.body {
+                StageFilesBody::Ok { staged } => staged[0].staging_id.clone(),
+                other => panic!("expected StageFilesBody::Ok, got {other:?}"),
+            },
+            other => panic!("expected StageFilesResponse, got {other:?}"),
+        };
+
+        write_frame_async(
+            &mut client_stream,
+            &Envelope::Request(RequestEnvelope {
+                v: PROTOCOL_VERSION_MAX,
+                id: format!("up-snap-{idx}"),
+                client_session_id: "sess-up-snap".to_owned(),
+                connection_id: None,
+                profile_id: None,
+                session: Some(SessionHandle::new("sess_up_snap").unwrap()),
+                command: CommandRequest::BrowserUploadFiles(UploadFilesInput {
+                    tab_id: 1,
+                    target: RefTarget::Ref {
+                        element_ref: ElementRef::from_index(1).unwrap(),
+                        frame_id: None,
+                        expected_attachment_generation: AttachmentGeneration::from_u64(1),
+                        expected_document_generation: None,
+                    },
+                    staging_ids: vec![staging_id],
+                    dispatch_events: None,
+                    include_snapshot,
+                }),
+                deadline_ms: SafeU64::new(30_000).unwrap(),
+                approval_continuation: None,
+            }),
+            MAX_IPC_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+
+        match read_ext(&host_rx).await {
+            Envelope::UploadDispatch(disp) => {
+                assert_eq!(disp.include_snapshot, include_snapshot);
+                write_frame(
+                    &mut ext_tx,
+                    &Envelope::Response(ResponseEnvelope {
+                        v: PROTOCOL_VERSION_MAX,
+                        id: disp.id,
+                        body: ResponseBody::Ok {
+                            result: Box::new(CommandResponse::BrowserStatus(StatusOutput {
+                                connected: true,
+                                profiles: vec![],
+                                active_profile_id: None,
+                                profile_id: None,
+                                profile_label: None,
+                                browser_session_id: None,
+                                host_generation: None,
+                                instance_id: None,
+                                paused: false,
+                                protocol_version: PROTOCOL_VERSION_MAX,
+                                autonomy_mode: AutonomyMode::ConfirmSensitive,
+                                controlled_tabs: vec![],
+                                pending_approvals: vec![],
+                                active_dialogs: vec![],
+                            })),
+                        },
+                    }),
+                    MAX_EXT_TO_NATIVE_BYTES,
+                )
+                .unwrap();
+            }
+            other => panic!("expected UploadDispatchEnvelope, got {other:?}"),
+        }
+        let _resp = read_ipc_env(&mut client_stream).await;
+    }
+
+    ext_inner.close();
+    let _ = broker_task.await.unwrap();
+    staging_guard.cleanup_now();
+}

@@ -2,6 +2,8 @@ import type {
   ActionDelta,
   DialogInfo,
   ElementRef,
+  SnapshotOutput,
+  SnapshotSkipReason,
   TabRuntimeState,
 } from "../shared/generated/protocol.js";
 import { buildActionDelta } from "./action-delta.js";
@@ -19,6 +21,8 @@ import type {
   RequesterContext,
 } from "./m3-ports.js";
 import type { LeaseRecord } from "./min-policy.js";
+import { capturePostActionSnapshot } from "./post-action-snapshot.js";
+import { normalizeIncludeSnapshot } from "./post-action-snapshot-validate.js";
 
 /**
  * Executes a decisive mutating command with the dialog completion witness:
@@ -158,6 +162,8 @@ export async function buildPostActionDelta(
     dialogOverride?: DialogInfo | null;
     scriptedSelectFallback?: boolean;
     zeroDeltaScroll?: boolean;
+    includeSnapshot?: boolean | null;
+    skipSnapshotSettle?: boolean;
   } = {},
 ): Promise<ActionDelta> {
   const meta = await readTabMetadataSafe(deps.tabsApi, ctx.tabId, cachedMeta, ctx.trackRawOperation);
@@ -194,6 +200,65 @@ export async function buildPostActionDelta(
     }
     return authorized;
   };
+
+  let snapshot: SnapshotOutput | undefined;
+  let snapshotSettled: boolean | undefined;
+  let snapshotSkippedReason: SnapshotSkipReason | undefined;
+
+  if (normalizeIncludeSnapshot(options.includeSnapshot)) {
+    const preDialog =
+      options.dialogOverride !== undefined
+        ? options.dialogOverride
+          ? resolveAuthorizedMatchingDialog(options.dialogOverride.dialogGeneration)
+          : null
+        : resolveAuthorizedMatchingDialog();
+    const preHasDialog = preDialog !== null || deps.dialogCoordinator.hasActiveDialog(ctx.tabId);
+    const preRuntimeState: TabRuntimeState = deps.scheduler.getRuntimeStateSnapshot(ctx.tabId).state;
+    const effectivePreRuntimeState: TabRuntimeState =
+      (ctx.progress.phase === "confirmed" || ctx.progress.phase === "completed") &&
+      !preHasDialog &&
+      preRuntimeState.execution === "executing"
+        ? { ...preRuntimeState, execution: "idle" }
+        : preRuntimeState;
+
+    const outcome = await capturePostActionSnapshot({
+      deps: {
+        policy: deps.policy,
+        tabsApi: deps.tabsApi,
+        targetResolver: deps.targetResolver,
+        attachmentCoordinator: deps.attachmentCoordinator,
+        dialogCoordinator: deps.dialogCoordinator,
+        lifecycleTracker: deps.lifecycleTracker,
+        scheduler: deps.scheduler,
+        isPaused: deps.isPaused,
+        getTabAuthorityRevision: deps.getTabAuthorityRevision,
+        now: deps.now,
+        redactor: deps.redactor,
+        snapshotSettleConfig: deps.snapshotSettleConfig,
+      },
+      tabId: ctx.tabId,
+      lease,
+      deadlineAtMs: ctx.deadlineAtMs,
+      signal: ctx.signal,
+      summary,
+      url: meta.url,
+      title: meta.title,
+      runtimeState: effectivePreRuntimeState,
+      skipSnapshotSettle: options.skipSnapshotSettle,
+      ctx,
+      scriptedSelectFallback: options.scriptedSelectFallback,
+      zeroDeltaScroll: options.zeroDeltaScroll,
+    });
+    if ("snapshot" in outcome) {
+      snapshot = outcome.snapshot;
+      snapshotSettled = outcome.snapshotSettled;
+    } else {
+      snapshotSkippedReason = outcome.snapshotSkippedReason;
+    }
+  }
+
+  // Re-read dialog, docGen, and attachmentGeneration after optional snapshot capture
+  // so `focusedRef` resolves against freshly published refs and metadata stays live.
   const dialog =
     options.dialogOverride !== undefined
       ? options.dialogOverride
@@ -241,5 +306,8 @@ export async function buildPostActionDelta(
     scriptedSelectFallback: options.scriptedSelectFallback,
     zeroDeltaScroll: options.zeroDeltaScroll,
     redactor: deps.redactor,
+    snapshot,
+    snapshotSettled,
+    snapshotSkippedReason,
   });
 }

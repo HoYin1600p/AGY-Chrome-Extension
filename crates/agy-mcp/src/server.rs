@@ -199,7 +199,7 @@ impl McpServer {
     /// Capture an accessibility and DOM snapshot of a controlled tab.
     #[tool(
         name = "browser_snapshot",
-        description = "Capture a compact accessibility and DOM snapshot of a controlled Chrome tab with fenced @eN element references and untrusted content provenance metadata."
+        description = "Capture an accessibility and DOM snapshot of a controlled Chrome tab with fenced @eN element references and untrusted content provenance metadata. Set compact to true to omit redundant refs entries (emitting refs: []) and skip unused box measurements."
     )]
     pub async fn browser_snapshot(
         &self,
@@ -249,7 +249,7 @@ impl McpServer {
     /// Navigate a controlled tab (`goto`, `back`, `forward`, or `reload`).
     #[tool(
         name = "browser_navigate",
-        description = "Navigate a controlled Chrome tab using action 'goto', 'back', 'forward', or 'reload'."
+        description = "Navigate a controlled Chrome tab using action 'goto', 'back', 'forward', or 'reload'. Set includeSnapshot to true to return a compact inline post-action snapshot within the 8 MiB MCP output budget."
     )]
     pub async fn browser_navigate(
         &self,
@@ -266,7 +266,7 @@ impl McpServer {
             || build_navigate_input(&params).map(CommandRequest::BrowserNavigate),
             context,
             |resp| match resp {
-                CommandResponse::BrowserNavigate(output) => json_success_result(&output),
+                CommandResponse::BrowserNavigate(output) => to_json_call_result(&output),
                 other => unexpected_response("browser_navigate", &other),
             },
         )
@@ -301,7 +301,7 @@ impl McpServer {
     /// Click an element reference or viewport coordinates in a controlled tab.
     #[tool(
         name = "browser_click",
-        description = "Click a fenced @eN element reference or viewport CSS coordinates in a controlled Chrome tab. Supports mouse button, clickCount (1..=3), modifiers, and force."
+        description = "Click a fenced @eN element reference or viewport CSS coordinates in a controlled Chrome tab. Supports mouse button, clickCount (1..=3), modifiers, force, and includeSnapshot."
     )]
     pub async fn browser_click(
         &self,
@@ -328,7 +328,7 @@ impl McpServer {
     /// Type text into a targeted or currently focused element in a controlled tab.
     #[tool(
         name = "browser_type",
-        description = "Type text into an optional target element or the currently focused element in a controlled Chrome tab. Supports clearFirst, submit, and delayMs (0..=2000)."
+        description = "Type text into an optional target element or the currently focused element in a controlled Chrome tab. Supports clearFirst, submit, delayMs (0..=2000), and includeSnapshot."
     )]
     pub async fn browser_type(
         &self,
@@ -355,7 +355,7 @@ impl McpServer {
     /// Press a keyboard key with optional modifiers in a controlled tab.
     #[tool(
         name = "browser_press_key",
-        description = "Dispatch a key press (with optional modifiers and target element focus) in a controlled Chrome tab."
+        description = "Dispatch a key press (with optional modifiers and target element focus) in a controlled Chrome tab. Set includeSnapshot to true to return a compact inline post-action snapshot."
     )]
     pub async fn browser_press_key(
         &self,
@@ -382,7 +382,7 @@ impl McpServer {
     /// Fill one or more form fields in a controlled tab and optionally submit.
     #[tool(
         name = "browser_fill_form",
-        description = "Fill 1..=64 form fields (text, select, checkbox, or radio) in a controlled Chrome tab and optionally click submitTarget. Rejects radio value 'false' because checked radios cannot be unchecked by clicking."
+        description = "Fill 1..=64 form fields (text, select, checkbox, or radio) in a controlled Chrome tab and optionally click submitTarget. Rejects radio value 'false' because checked radios cannot be unchecked by clicking. Set includeSnapshot to true to return a compact inline post-action snapshot."
     )]
     pub async fn browser_fill_form(
         &self,
@@ -409,7 +409,7 @@ impl McpServer {
     /// Perform hover, move, or drag pointer interactions in a controlled tab.
     #[tool(
         name = "browser_pointer",
-        description = "Perform a pointer 'hover', 'move', or 'drag' interaction in a controlled Chrome tab. endTarget is required for 'drag' and rejected otherwise; steps must be in 1..=50."
+        description = "Perform a pointer 'hover', 'move', or 'drag' interaction in a controlled Chrome tab. endTarget is required for 'drag' and rejected otherwise; steps must be in 1..=50. Set includeSnapshot to true to return a compact inline post-action snapshot."
     )]
     pub async fn browser_pointer(
         &self,
@@ -436,7 +436,7 @@ impl McpServer {
     /// Scroll the viewport or a target element in a controlled tab.
     #[tool(
         name = "browser_scroll",
-        description = "Scroll the viewport or an optional target container in a controlled Chrome tab by finite CSS pixel deltas (deltaX, deltaY)."
+        description = "Scroll the viewport or an optional target container in a controlled Chrome tab by finite CSS pixel deltas (deltaX, deltaY). Set includeSnapshot to true to return a compact inline post-action snapshot."
     )]
     pub async fn browser_scroll(
         &self,
@@ -463,7 +463,7 @@ impl McpServer {
     /// Accept or dismiss an active JavaScript dialog fenced by `dialogGeneration`.
     #[tool(
         name = "browser_dialog",
-        description = "Accept or dismiss an active JavaScript alert/confirm/prompt/beforeunload dialog in a controlled Chrome tab using its fencing dialogGeneration."
+        description = "Accept or dismiss an active JavaScript alert/confirm/prompt/beforeunload dialog in a controlled Chrome tab using its fencing dialogGeneration. Set includeSnapshot to true to return a compact inline post-action snapshot."
     )]
     pub async fn browser_dialog(
         &self,
@@ -490,7 +490,7 @@ impl McpServer {
     /// Wait for a condition in a controlled tab with IPC deadline headroom.
     #[tool(
         name = "browser_wait",
-        description = "Wait for a condition (ref_state, text, url, load_state, dialog, download, or approval) in a controlled Chrome tab up to timeoutMs (1..=300000, default 30000). Extends the IPC deadline so timeouts return { satisfied: false } cleanly."
+        description = "Wait for a condition (ref_state, text, url, load_state, dialog, download, or approval) in a controlled Chrome tab up to timeoutMs (1..=300000, default 30000). Extends the IPC deadline so timeouts return { satisfied: false } cleanly. Set includeSnapshot to true to return a compact inline post-wait snapshot (ignored when condition.kind is 'approval')."
     )]
     pub async fn browser_wait(
         &self,
@@ -643,7 +643,7 @@ impl McpServer {
     /// to a file input element in a controlled tab.
     #[tool(
         name = "browser_upload_files",
-        description = "Stage 1..=64 local files via the native host and assign them to a target file input in a controlled Chrome tab. Requires session. On APPROVAL_PENDING, retries carrying approvalContinuation reuse the exact cached staging IDs without re-staging."
+        description = "Stage 1..=64 local files via the native host and assign them to a target file input in a controlled Chrome tab. Requires session. On APPROVAL_PENDING, retries carrying approvalContinuation reuse the exact cached staging IDs without re-staging. Set includeSnapshot to true to return a compact inline post-action snapshot."
     )]
     pub async fn browser_upload_files(
         &self,

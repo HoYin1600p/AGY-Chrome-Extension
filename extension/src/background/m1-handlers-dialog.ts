@@ -4,6 +4,8 @@ import type {
   DialogInput,
   DialogOutput,
   Envelope,
+  SnapshotOutput,
+  SnapshotSkipReason,
   StatusOutput,
   TabSummary,
 } from "../shared/generated/protocol.js";
@@ -11,6 +13,8 @@ import { buildActionDelta } from "./action-delta.js";
 import type { RequesterContext } from "./m3-ports.js";
 import { type LeaseRecord, PolicyError, makeProtocolError } from "./min-policy.js";
 import { computeNormalizedParamsHash } from "./policy-engine.js";
+import { DIALOG_LANE_WAIT_MS, capturePostActionSnapshot } from "./post-action-snapshot.js";
+import { normalizeIncludeSnapshot, validateOptionalBoolean } from "./post-action-snapshot-validate.js";
 import { buildTabSummary, getDisplayTabUrl, validateTabUrls } from "./tab-handlers.js";
 import {
   type M1SharedDeps,
@@ -139,7 +143,9 @@ export async function handleDialogCommand(
   env: Extract<Envelope, { kind: "request" }>,
   params: DialogInput,
   signal: AbortSignal,
+  deadlineAt?: number,
 ): Promise<DialogOutput> {
+  validateOptionalBoolean(params.includeSnapshot, "includeSnapshot");
   assertRequestNotPaused(deps);
   assertOperationAllowedForHandoff(deps, params.tabId, "browser_dialog");
   if (!deps.dialogCoordinator) {
@@ -180,6 +186,55 @@ export async function handleDialogCommand(
     ? `Dialog ${result.accepted ? "accepted" : "dismissed"}; follow-up dialog opened`
     : `Dialog ${result.accepted ? "accepted" : "dismissed"}`;
 
+  let snapshot: SnapshotOutput | undefined;
+  let snapshotSettled: boolean | undefined;
+  let snapshotSkippedReason: SnapshotSkipReason | undefined;
+
+  if (normalizeIncludeSnapshot(params.includeSnapshot)) {
+    if (followUpDialog) {
+      snapshotSkippedReason = "dialog_active";
+    } else if (deps.attachmentCoordinator && deps.dialogCoordinator) {
+      const effectiveDeadlineAt = deadlineAt ?? deps.now() + deps.navigationTimeoutMs;
+      const outcome = await capturePostActionSnapshot({
+        deps: {
+          policy: deps.policy,
+          tabsApi: deps.tabsApi,
+          targetResolver: deps.targetResolver,
+          attachmentCoordinator: deps.attachmentCoordinator,
+          dialogCoordinator: deps.dialogCoordinator,
+          lifecycleTracker: deps.lifecycleTracker,
+          scheduler: deps.tabScheduler,
+          isPaused: deps.isEffectivelyPaused,
+          getTabAuthorityRevision: deps.humanHandoff
+            ? (tId) => deps.humanHandoff!.getTabAuthorityRevision(tId)
+            : undefined,
+          now: deps.now,
+          redactor: deps.redactor,
+          cdp: deps.debuggerTransport,
+          snapshotSettleConfig: deps.snapshotSettleConfig,
+        },
+        tabId: params.tabId,
+        lease,
+        deadlineAtMs: effectiveDeadlineAt,
+        signal,
+        summary,
+        url,
+        title,
+        runtimeState: buildTabRuntimeState(deps, params.tabId),
+        acquireNormalLane: true,
+        laneWaitMs: DIALOG_LANE_WAIT_MS,
+      });
+      if ("snapshot" in outcome) {
+        snapshot = outcome.snapshot;
+        snapshotSettled = outcome.snapshotSettled;
+      } else {
+        snapshotSkippedReason = outcome.snapshotSkippedReason;
+      }
+    } else {
+      snapshotSkippedReason = "capture_failed";
+    }
+  }
+
   const delta = buildActionDelta({
     attachmentGeneration: deps.debuggerTransport.getAttachmentGeneration(params.tabId) ?? null,
     documentGeneration: deps.policy.getDocumentGeneration(params.tabId),
@@ -190,6 +245,9 @@ export async function handleDialogCommand(
     dialog: followUpDialog,
     summary,
     redactor: deps.redactor,
+    snapshot,
+    snapshotSettled,
+    snapshotSkippedReason,
   });
 
   return {

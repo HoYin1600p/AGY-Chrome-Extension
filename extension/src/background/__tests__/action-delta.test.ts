@@ -113,6 +113,73 @@ describe("action-delta", () => {
     expect(d2.summary).toContain("zero-delta scroll: offset unchanged");
   });
 
+  it("enforces the exact 3-state inline snapshot producer contract", () => {
+    const snap = {
+      tabId: 1,
+      attachmentGeneration: "1",
+      documentGeneration: "1",
+      url: "https://example.com/",
+      urlTruncated: false,
+      title: "Example",
+      titleTruncated: false,
+      nodeCount: 1,
+      truncated: false,
+      content: {
+        origin: "https://example.com",
+        boundary: "b",
+        content: '[@e1] button "Go"',
+      },
+      refs: [],
+    };
+
+    const unrequested = buildActionDelta({
+      documentGeneration: "1",
+      url: "https://example.com/",
+      title: "Example",
+      runtimeState: BASE_STATE,
+      summary: "ok",
+    });
+    expect("snapshot" in unrequested).toBe(false);
+    expect("snapshotSettled" in unrequested).toBe(false);
+    expect("snapshotSkippedReason" in unrequested).toBe(false);
+
+    const captured = buildActionDelta({
+      documentGeneration: "1",
+      url: "https://example.com/",
+      title: "Example",
+      runtimeState: BASE_STATE,
+      summary: "ok",
+      snapshot: snap,
+      snapshotSettled: true,
+      snapshotSkippedReason: "tab_busy",
+    });
+    expect(captured.snapshot).toEqual(snap);
+    expect(captured.snapshotSettled).toBe(true);
+    expect("snapshotSkippedReason" in captured).toBe(false);
+
+    const capturedDefaultSettled = buildActionDelta({
+      documentGeneration: "1",
+      url: "https://example.com/",
+      title: "Example",
+      runtimeState: BASE_STATE,
+      summary: "ok",
+      snapshot: snap,
+    });
+    expect(capturedDefaultSettled.snapshotSettled).toBe(false);
+
+    const skipped = buildActionDelta({
+      documentGeneration: "1",
+      url: "https://example.com/",
+      title: "Example",
+      runtimeState: BASE_STATE,
+      summary: "ok",
+      snapshotSkippedReason: "dialog_active",
+    });
+    expect("snapshot" in skipped).toBe(false);
+    expect("snapshotSettled" in skipped).toBe(false);
+    expect(skipped.snapshotSkippedReason).toBe("dialog_active");
+  });
+
   it("produces secret-free summaries for every action family", () => {
     expect(summarizeClick("left", 1, false)).toBe("Clicked (left)");
     expect(summarizeClick("right", 2, true)).toBe("Clicked (right x2); dialog opened");

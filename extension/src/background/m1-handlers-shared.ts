@@ -42,6 +42,7 @@ import type {
   WebNavigationCommittedEventLike,
   WebNavigationErrorEventLike,
 } from "./navigation-wait.js";
+import type { PostActionSnapshotSettleConfig } from "./post-action-snapshot-settle.js";
 import type { TargetResolverLike } from "./read-handlers.js";
 import type { TabGroupsApiLike, TabsApiLike, WindowsApiLike } from "./tab-handlers.js";
 import type { OverlaySuppressor } from "./target-resolver.js";
@@ -130,6 +131,7 @@ export interface M1HandlersOptions {
   screenshotTimeoutMs?: number;
   screenshotOrphanCeilingMs?: number;
   navigationTimeoutMs?: number;
+  snapshotSettleConfig?: PostActionSnapshotSettleConfig;
   now?: () => number;
   randomHex?: (byteLength?: number) => string;
 }
@@ -202,6 +204,7 @@ export interface M1SharedDeps {
   readonly getActiveDialogs: () => ActiveDialogEntry[];
   readonly getPendingApprovals: () => ApprovalSummary[];
   readonly navigationTimeoutMs: number;
+  readonly snapshotSettleConfig?: PostActionSnapshotSettleConfig;
   readonly now: () => number;
   readonly inFlight: Map<string, InFlightRequest>;
   readonly navigatingTabs: Set<number>;

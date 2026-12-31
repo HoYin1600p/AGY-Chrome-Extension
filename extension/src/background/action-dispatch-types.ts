@@ -10,6 +10,7 @@ import type {
 } from "../shared/generated/protocol.js";
 import type { ActionDeltaRedactor } from "./action-delta.js";
 import type { CdpKeyEventParams } from "./key-definitions.js";
+import type { PostActionSnapshotSettleConfig } from "./post-action-snapshot-settle.js";
 import type {
   ActionProgress,
   ActionTargetPort,
@@ -69,6 +70,7 @@ export interface ActionDispatchDeps {
   readonly getTabAuthorityRevision?: (tabId: number) => number;
   readonly redactor?: ActionDeltaRedactor;
   readonly overlaySuppressor?: OverlaySuppressor;
+  readonly snapshotSettleConfig?: PostActionSnapshotSettleConfig;
 }
 
 export interface ActionLaneHelpers {

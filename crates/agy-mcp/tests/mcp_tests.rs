@@ -2274,6 +2274,7 @@ fn snapshot_max_nodes_zero_and_read_text_max_bytes_cap_are_rejected() {
         max_nodes: Some(0),
         frame_id: None,
         interactive_only: None,
+        compact: None,
         profile_id: None,
     };
     assert_eq!(
@@ -2924,6 +2925,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
             click_count: Some(bad_count),
             modifiers: None,
             force: None,
+            include_snapshot: None,
             approval_continuation: None,
             profile_id: None,
             session: None,
@@ -2940,6 +2942,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
         click_count: Some(3),
         modifiers: None,
         force: None,
+        include_snapshot: None,
         approval_continuation: None,
         profile_id: None,
         session: None,
@@ -2954,6 +2957,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
         clear_first: None,
         submit: None,
         delay_ms: None,
+        include_snapshot: None,
         approval_continuation: None,
         profile_id: None,
         session: None,
@@ -2969,6 +2973,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
         clear_first: None,
         submit: None,
         delay_ms: Some(MAX_TYPE_DELAY_MS + 1),
+        include_snapshot: None,
         approval_continuation: None,
         profile_id: None,
         session: None,
@@ -2984,6 +2989,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
         key: String::new(),
         modifiers: None,
         target: None,
+        include_snapshot: None,
         approval_continuation: None,
         profile_id: None,
         session: None,
@@ -2997,6 +3003,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
         key: "k".repeat(MAX_KEY_BYTES + 1),
         modifiers: None,
         target: None,
+        include_snapshot: None,
         approval_continuation: None,
         profile_id: None,
         session: None,
@@ -3010,6 +3017,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
         key: " ".to_owned(),
         modifiers: None,
         target: None,
+        include_snapshot: None,
         approval_continuation: None,
         profile_id: None,
         session: None,
@@ -3021,6 +3029,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
         tab_id: 1,
         fields: vec![],
         submit_target: None,
+        include_snapshot: None,
         approval_continuation: None,
         profile_id: None,
         session: None,
@@ -3039,6 +3048,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
             })
             .collect(),
         submit_target: None,
+        include_snapshot: None,
         approval_continuation: None,
         profile_id: None,
         session: None,
@@ -3055,6 +3065,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
             value: "false".to_owned(),
         }],
         submit_target: None,
+        include_snapshot: None,
         approval_continuation: None,
         profile_id: None,
         session: None,
@@ -3075,6 +3086,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
         end_target: None,
         steps: None,
         modifiers: None,
+        include_snapshot: None,
         approval_continuation: None,
         profile_id: None,
         session: None,
@@ -3090,6 +3102,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
         end_target: Some(sample_ref_param()),
         steps: None,
         modifiers: None,
+        include_snapshot: None,
         approval_continuation: None,
         profile_id: None,
         session: None,
@@ -3105,6 +3118,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
         end_target: Some(sample_ref_param()),
         steps: None,
         modifiers: None,
+        include_snapshot: None,
         approval_continuation: None,
         profile_id: None,
         session: None,
@@ -3121,6 +3135,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
             end_target: Some(sample_ref_param()),
             steps: Some(bad_steps),
             modifiers: None,
+            include_snapshot: None,
             approval_continuation: None,
             profile_id: None,
             session: None,
@@ -3143,6 +3158,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
             delta_y: dy,
             target: None,
             behavior: None,
+            include_snapshot: None,
             approval_continuation: None,
             profile_id: None,
             session: None,
@@ -3160,6 +3176,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
             dialog_generation: bad_gen.to_owned(),
             action: DialogActionParam::Accept,
             prompt_text: None,
+            include_snapshot: None,
             approval_continuation: None,
             profile_id: None,
             session: None,
@@ -3174,6 +3191,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
         dialog_generation: "5".to_owned(),
         action: DialogActionParam::Accept,
         prompt_text: Some("p".repeat(MAX_ACTION_TEXT_BYTES + 1)),
+        include_snapshot: None,
         approval_continuation: None,
         profile_id: None,
         session: None,
@@ -3189,6 +3207,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
             tab_id: 1,
             condition: WaitConditionParam::Dialog { active: true },
             timeout_ms: Some(bad_timeout),
+            include_snapshot: None,
             profile_id: None,
             session: None,
         };
@@ -3201,6 +3220,7 @@ fn m3_param_validators_enforce_strict_ranges_and_radio_policy() {
         tab_id: 1,
         condition: WaitConditionParam::Dialog { active: false },
         timeout_ms: None,
+        include_snapshot: None,
         profile_id: None,
         session: None,
     };
@@ -3284,6 +3304,7 @@ fn fill_form_enforces_strict_checkbox_and_radio_values() {
                 value: ok_val.to_owned(),
             }],
             submit_target: None,
+            include_snapshot: None,
             approval_continuation: None,
             profile_id: None,
             session: None,
@@ -3311,6 +3332,7 @@ fn fill_form_enforces_strict_checkbox_and_radio_values() {
                 value: bad_checkbox.to_owned(),
             }],
             submit_target: None,
+            include_snapshot: None,
             approval_continuation: None,
             profile_id: None,
             session: None,
@@ -3338,6 +3360,7 @@ fn fill_form_enforces_strict_checkbox_and_radio_values() {
             value: "true".to_owned(),
         }],
         submit_target: None,
+        include_snapshot: None,
         approval_continuation: None,
         profile_id: None,
         session: None,
@@ -3364,6 +3387,7 @@ fn fill_form_enforces_strict_checkbox_and_radio_values() {
                 value: bad_radio.to_owned(),
             }],
             submit_target: None,
+            include_snapshot: None,
             approval_continuation: None,
             profile_id: None,
             session: None,
@@ -3396,6 +3420,7 @@ fn fill_form_enforces_strict_checkbox_and_radio_values() {
                 value: oversized.clone(),
             }],
             submit_target: None,
+            include_snapshot: None,
             approval_continuation: None,
             profile_id: None,
             session: None,
@@ -3433,4 +3458,248 @@ fn format_json_result_returns_internal_error_on_serialization_failure() {
         "expected underlying serde error in message, got: {}",
         err.message
     );
+}
+
+#[test]
+fn compact_and_include_snapshot_flags_canonicalize_across_builders() {
+    use agy_mcp::tools::build_navigate_input;
+
+    for (raw, expected) in [(None, None), (Some(false), None), (Some(true), Some(true))] {
+        let snap = BrowserSnapshotParams {
+            tab_id: 1,
+            session: None,
+            include_hidden: None,
+            max_depth: None,
+            max_nodes: None,
+            frame_id: None,
+            interactive_only: None,
+            compact: raw,
+            profile_id: None,
+        };
+        assert_eq!(build_snapshot_input(&snap).unwrap().compact, expected);
+
+        let nav = BrowserNavigateParams {
+            tab_id: 1,
+            session: None,
+            action: NavigateActionParam::Reload,
+            url: None,
+            wait_until: None,
+            include_snapshot: raw,
+            approval_continuation: None,
+            profile_id: None,
+        };
+        assert_eq!(
+            build_navigate_input(&nav).unwrap().include_snapshot,
+            expected
+        );
+
+        let click = BrowserClickParams {
+            tab_id: 1,
+            target: sample_ref_param(),
+            button: None,
+            click_count: None,
+            modifiers: None,
+            force: None,
+            include_snapshot: raw,
+            approval_continuation: None,
+            profile_id: None,
+            session: None,
+        };
+        assert_eq!(
+            build_click_input(&click).unwrap().include_snapshot,
+            expected
+        );
+
+        let ty = BrowserTypeParams {
+            tab_id: 1,
+            target: None,
+            text: "hi".to_owned(),
+            clear_first: None,
+            submit: None,
+            delay_ms: None,
+            include_snapshot: raw,
+            approval_continuation: None,
+            profile_id: None,
+            session: None,
+        };
+        assert_eq!(build_type_input(&ty).unwrap().include_snapshot, expected);
+
+        let pk = BrowserPressKeyParams {
+            tab_id: 1,
+            key: "Enter".to_owned(),
+            modifiers: None,
+            target: None,
+            include_snapshot: raw,
+            approval_continuation: None,
+            profile_id: None,
+            session: None,
+        };
+        assert_eq!(
+            build_press_key_input(&pk).unwrap().include_snapshot,
+            expected
+        );
+
+        let form = BrowserFillFormParams {
+            tab_id: 1,
+            fields: vec![FormFieldEntryParam {
+                target: sample_ref_param(),
+                kind: FormFieldKindParam::Text,
+                value: "v".to_owned(),
+            }],
+            submit_target: None,
+            include_snapshot: raw,
+            approval_continuation: None,
+            profile_id: None,
+            session: None,
+        };
+        assert_eq!(
+            build_fill_form_input(&form).unwrap().include_snapshot,
+            expected
+        );
+
+        let ptr = BrowserPointerParams {
+            tab_id: 1,
+            action: PointerActionParam::Hover,
+            target: sample_ref_param(),
+            end_target: None,
+            steps: None,
+            modifiers: None,
+            include_snapshot: raw,
+            approval_continuation: None,
+            profile_id: None,
+            session: None,
+        };
+        assert_eq!(
+            build_pointer_input(&ptr).unwrap().include_snapshot,
+            expected
+        );
+
+        let scroll = BrowserScrollParams {
+            tab_id: 1,
+            delta_x: 0.0,
+            delta_y: 100.0,
+            target: None,
+            behavior: None,
+            include_snapshot: raw,
+            approval_continuation: None,
+            profile_id: None,
+            session: None,
+        };
+        assert_eq!(
+            build_scroll_input(&scroll).unwrap().include_snapshot,
+            expected
+        );
+
+        let dlg = BrowserDialogParams {
+            tab_id: 1,
+            dialog_generation: "1".to_owned(),
+            action: DialogActionParam::Accept,
+            prompt_text: None,
+            include_snapshot: raw,
+            approval_continuation: None,
+            profile_id: None,
+            session: None,
+        };
+        assert_eq!(build_dialog_input(&dlg).unwrap().include_snapshot, expected);
+
+        let wait = BrowserWaitParams {
+            tab_id: 1,
+            condition: WaitConditionParam::Dialog { active: true },
+            timeout_ms: None,
+            include_snapshot: raw,
+            profile_id: None,
+            session: None,
+        };
+        assert_eq!(build_wait_input(&wait).unwrap().include_snapshot, expected);
+    }
+}
+
+#[tokio::test]
+async fn browser_navigate_enforces_8mib_mcp_output_budget() {
+    let profile = make_profile("prof_nav_big", "bsess_nav_big", Some("BigNav"));
+    let backend = Arc::new(MockBackend::new(vec![profile]));
+    backend
+        .set_handler("prof_nav_big", |mut stream| async move {
+            while let Ok(Some(env)) =
+                read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+            {
+                if let Envelope::Request(req) = env {
+                    let body = ResponseBody::Ok {
+                        result: Box::new(CommandResponse::BrowserNavigate(NavigateOutput {
+                            tab_id: 1,
+                            delta: ActionDelta {
+                                url: "https://example.com".to_owned(),
+                                url_truncated: false,
+                                title: "Big".to_owned(),
+                                title_truncated: false,
+                                document_generation: DocumentGeneration::from_u64(1),
+                                attachment_generation: None,
+                                dialog: None,
+                                focused_ref: None,
+                                snapshot: Some(Box::new(SnapshotOutput {
+                                    tab_id: 1,
+                                    document_generation: DocumentGeneration::from_u64(1),
+                                    attachment_generation: AttachmentGeneration::from_u64(1),
+                                    url: "https://example.com".to_owned(),
+                                    url_truncated: false,
+                                    title: "Big".to_owned(),
+                                    title_truncated: false,
+                                    truncated: false,
+                                    node_count: 1,
+                                    content: UntrustedPageContent {
+                                        origin: "https://example.com".to_owned(),
+                                        boundary: "agy-untrusted-0123456789abcdef".to_owned(),
+                                        content: "n".repeat(9 * 1024 * 1024),
+                                    },
+                                    refs: vec![],
+                                })),
+                                snapshot_settled: Some(true),
+                                snapshot_skipped_reason: None,
+                                runtime_state: TabRuntimeState {
+                                    attachment: AttachmentState::Attached,
+                                    human_authority: HumanAuthorityState::Active,
+                                    execution: ExecutionState::Idle,
+                                    active_dialog_generation: None,
+                                },
+                                summary: "navigated".to_owned(),
+                            },
+                        })),
+                    };
+                    write_frame_async(
+                        &mut stream,
+                        &Envelope::Response(ResponseEnvelope {
+                            v: 1,
+                            id: req.id,
+                            body,
+                        }),
+                        MAX_IPC_FRAME_BYTES,
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        })
+        .await;
+
+    let pool = Arc::new(ClientPool::new(backend));
+    let server = McpServer::new(pool);
+    let (mut client, task) = JsonRpcClient::connect(server).await;
+
+    let res = client
+        .call_tool(
+            "browser_navigate",
+            serde_json::json!({
+                "tabId": 1,
+                "session": "sess_1",
+                "action": "reload",
+                "includeSnapshot": true
+            }),
+        )
+        .await;
+    assert_eq!(res["isError"], true);
+    let err = parse_first_text_json(&res);
+    assert_eq!(err["code"], "PAYLOAD_TOO_LARGE");
+    assert_eq!(err["outcome"], "completed");
+
+    client.close(task).await;
 }

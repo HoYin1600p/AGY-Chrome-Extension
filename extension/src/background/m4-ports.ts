@@ -420,6 +420,7 @@ export interface UploadDispatchRequest {
   readonly stagingIds: ReadonlyArray<StagingId>;
   readonly resolvedFiles: ReadonlyArray<StagedFileEntry>;
   readonly dispatchEvents?: boolean | null;
+  readonly includeSnapshot?: boolean | null;
   readonly approvalContinuation?: ApprovalContinuation | null;
 }
 

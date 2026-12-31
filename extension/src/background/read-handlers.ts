@@ -51,6 +51,7 @@ export async function handleSnapshot(
     signal,
     async (startDocGen, cdp, opSignal) => {
       const options = {
+        compact: params.compact ?? undefined,
         frameId: params.frameId ?? undefined,
         includeHidden: params.includeHidden ?? undefined,
         interactiveOnly: params.interactiveOnly ?? undefined,

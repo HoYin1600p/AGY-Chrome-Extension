@@ -30,7 +30,7 @@ export interface TargetResolverLike {
     options?: SnapshotCaptureOptions,
     signal?: AbortSignal,
     cdp?: CdpPort,
-  ): Promise<{ snapshot: SnapshotOutput; visibleRefs: ElementRefEntry[] }>;
+  ): Promise<{ snapshot: SnapshotOutput; visibleRefs: ElementRefEntry[]; publish?: () => boolean }>;
   readText(
     tabId: number,
     documentGeneration: DocumentGeneration,

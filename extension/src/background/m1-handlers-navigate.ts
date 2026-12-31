@@ -2,11 +2,16 @@ import type {
   Envelope,
   NavigateInput,
   NavigateOutput,
+  SnapshotOutput,
+  SnapshotSkipReason,
 } from "../shared/generated/protocol.js";
 import { buildActionDelta } from "./action-delta.js";
+import type { OperationContext } from "./m3-ports.js";
 import { type LeaseRecord, type OwnershipToken, PolicyError, makeProtocolError } from "./min-policy.js";
 import { createNavigationWait, validateWaitUntil } from "./navigation-wait.js";
 import { computeNormalizedParamsHash } from "./policy-engine.js";
+import { capturePostActionSnapshot } from "./post-action-snapshot.js";
+import { normalizeIncludeSnapshot, validateOptionalBoolean } from "./post-action-snapshot-validate.js";
 import { getDisplayTabUrl, validateTabUrls } from "./tab-handlers.js";
 import {
   type M1SharedDeps,
@@ -239,9 +244,14 @@ async function executeNavigateAction(
 async function finalizeNavigateResult(
   deps: M1SharedDeps,
   params: NavigateInput,
+  lease: LeaseRecord,
   token: OwnershipToken,
   startDocGen: string,
   targetUrl: string | undefined,
+  waitUntil: "commit" | "load",
+  deadlineAt: number,
+  opSignal: AbortSignal,
+  ctx?: OperationContext,
 ): Promise<NavigateOutput> {
   assertNavigateLeaseCurrent(
     deps,
@@ -283,16 +293,71 @@ async function finalizeNavigateResult(
     deps.targetResolver.onDocumentNavigated(params.tabId);
   }
 
+  const title = updatedTab.title ?? "";
+  const summary = `Navigated (${params.action}) to ${finalRawUrl}`;
+  const runtimeState = buildTabRuntimeState(deps, params.tabId);
+  let snapshot: SnapshotOutput | undefined;
+  let snapshotSettled: boolean | undefined;
+  let snapshotSkippedReason: SnapshotSkipReason | undefined;
+
+  if (
+    normalizeIncludeSnapshot(params.includeSnapshot) &&
+    deps.attachmentCoordinator &&
+    deps.dialogCoordinator
+  ) {
+    const outcome = await capturePostActionSnapshot({
+      deps: {
+        policy: deps.policy,
+        tabsApi: deps.tabsApi,
+        targetResolver: deps.targetResolver,
+        attachmentCoordinator: deps.attachmentCoordinator,
+        dialogCoordinator: deps.dialogCoordinator,
+        lifecycleTracker: deps.lifecycleTracker,
+        scheduler: deps.tabScheduler,
+        isPaused: deps.isEffectivelyPaused,
+        getTabAuthorityRevision: deps.humanHandoff
+          ? (tId) => deps.humanHandoff!.getTabAuthorityRevision(tId)
+          : undefined,
+        now: deps.now,
+        redactor: deps.redactor,
+        cdp: deps.debuggerTransport,
+        snapshotSettleConfig: deps.snapshotSettleConfig,
+      },
+      tabId: params.tabId,
+      lease,
+      deadlineAtMs: deadlineAt,
+      signal: opSignal,
+      summary,
+      url: finalRawUrl,
+      title,
+      runtimeState,
+      skipSnapshotSettle: waitUntil !== "commit",
+      ctx,
+    });
+    if ("snapshot" in outcome) {
+      snapshot = outcome.snapshot;
+      snapshotSettled = outcome.snapshotSettled;
+    } else {
+      snapshotSkippedReason = outcome.snapshotSkippedReason;
+    }
+  }
+
   const delta = buildActionDelta({
-    attachmentGeneration: deps.debuggerTransport.getAttachmentGeneration(params.tabId) ?? null,
+    attachmentGeneration:
+      ctx?.getAttachmentGeneration() ??
+      deps.debuggerTransport.getAttachmentGeneration(params.tabId) ??
+      null,
     documentGeneration,
     url: finalRawUrl,
-    title: updatedTab.title ?? "",
+    title,
     focusedRef: null,
     runtimeState: buildTabRuntimeState(deps, params.tabId),
     dialog: null,
-    summary: `Navigated (${params.action}) to ${finalRawUrl}`,
+    summary,
     redactor: deps.redactor,
+    snapshot,
+    snapshotSettled,
+    snapshotSkippedReason,
   });
 
   return {
@@ -309,13 +374,14 @@ interface RunNavigateBodyParams {
   opSignal: AbortSignal;
   trackRaw: TrackRawFn;
   markProgress?: MarkProgressFn;
+  ctx?: OperationContext;
 }
 
 async function runNavigateBody(
   deps: M1SharedDeps,
   args: RunNavigateBodyParams,
 ): Promise<NavigateOutput> {
-  const { env, params, lease, deadlineAt, opSignal, trackRaw, markProgress } = args;
+  const { env, params, lease, deadlineAt, opSignal, trackRaw, markProgress, ctx } = args;
   const token = deps.policy.makeOwnershipToken(lease);
   const startDocGen = deps.policy.getDocumentGeneration(params.tabId);
   const waitUntil = validateWaitUntil(params.waitUntil);
@@ -370,7 +436,18 @@ async function runNavigateBody(
     markProgress,
   });
 
-  return finalizeNavigateResult(deps, params, token, startDocGen, targetUrl);
+  return finalizeNavigateResult(
+    deps,
+    params,
+    lease,
+    token,
+    startDocGen,
+    targetUrl,
+    waitUntil,
+    deadlineAt,
+    opSignal,
+    ctx,
+  );
 }
 
 export async function handleNavigateCommand(
@@ -380,6 +457,7 @@ export async function handleNavigateCommand(
   signal: AbortSignal,
   deadlineAt: number,
 ): Promise<NavigateOutput> {
+  validateOptionalBoolean(params.includeSnapshot, "includeSnapshot");
   assertRequestMutationAllowed(deps, signal);
   const lease = assertLeaseOwnership(deps, params.tabId, env);
 
@@ -402,6 +480,7 @@ export async function handleNavigateCommand(
           if (patch.mutatingDispatched) ctx.progress.mutatingDispatched = true;
           if (patch.decisiveDispatched) ctx.progress.decisiveDispatched = true;
         },
+        ctx,
       }),
     );
   }

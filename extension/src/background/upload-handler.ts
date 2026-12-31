@@ -16,6 +16,7 @@ import type {
   ActionTargetResolverPort,
   AttachmentCoordinatorPort,
   DialogCoordinatorPort,
+  LifecycleTrackerPort,
   OperationContext,
   TabSchedulerPort,
   ValidatedRecipient,
@@ -29,6 +30,8 @@ import type {
 } from "./m4-ports.js";
 import { type LeaseRecord, type MinPolicy, PolicyError, makeProtocolError } from "./min-policy.js";
 import { computeNormalizedParamsHash } from "./policy-engine.js";
+import type { PostActionSnapshotSettleConfig } from "./post-action-snapshot-settle.js";
+import { validateOptionalBoolean } from "./post-action-snapshot-validate.js";
 import { isSensitiveInputAttrs } from "./sensitive-input.js";
 import type { TabsApiLike } from "./tab-handlers.js";
 import type { OverlaySuppressor } from "./target-resolver.js";
@@ -53,6 +56,7 @@ export interface UploadHandlerDeps {
   readonly actionTarget: ActionTargetPort;
   readonly attachmentCoordinator: AttachmentCoordinatorPort;
   readonly dialogCoordinator: DialogCoordinatorPort;
+  readonly lifecycleTracker?: LifecycleTrackerPort;
   readonly scheduler: TabSchedulerPort;
   readonly getStagingRoot: () => string | null | undefined;
   readonly getAuthorityRevision?: (tabId: number) => number;
@@ -62,6 +66,7 @@ export interface UploadHandlerDeps {
   readonly redactor?: ActionDeltaRedactor;
   readonly rawCdp?: CdpPort;
   readonly overlaySuppressor?: OverlaySuppressor;
+  readonly snapshotSettleConfig?: PostActionSnapshotSettleConfig;
 }
 
 type UploadTargetPlan =
@@ -234,6 +239,7 @@ async function runUploadGate(
     target: request.target,
     stagingIds: request.stagingIds,
     dispatchEvents: request.dispatchEvents === true,
+    ...(request.includeSnapshot === true ? { includeSnapshot: true } : {}),
   });
   const gateOrigin =
     binding.origin && binding.origin !== "opaque" ? binding.origin : meta.fallbackUrl;
@@ -348,6 +354,7 @@ export function createUploadHandler(deps: UploadHandlerDeps): UploadHandlerPort 
       signal: AbortSignal,
       gate?: M4GatePort,
     ): Promise<UploadFilesOutput> {
+      validateOptionalBoolean(request.includeSnapshot, "includeSnapshot");
       validateRefTarget(request.target, "target");
 
       if (deps.isPaused?.()) {
@@ -551,12 +558,16 @@ export function createUploadHandler(deps: UploadHandlerDeps): UploadHandlerPort 
 
           const count = request.resolvedFiles.length;
           const delta = await buildPostActionDelta(
-            deps,
+            {
+              ...deps,
+              getTabAuthorityRevision: deps.getAuthorityRevision,
+            },
             ctx,
             lease,
             requester,
             cachedMeta,
             `Uploaded ${count} file${count === 1 ? "" : "s"}`,
+            { includeSnapshot: request.includeSnapshot },
           );
           ctx.progress.phase = "completed";
 

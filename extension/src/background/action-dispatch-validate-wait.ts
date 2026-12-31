@@ -14,6 +14,7 @@ import {
   invalidParams,
 } from "./action-dispatch-types.js";
 import { validateCanonicalU64 } from "./action-dispatch-validate.js";
+import { validateOptionalBoolean } from "./post-action-snapshot-validate.js";
 
 const VALID_LOAD_STATES = new Set(["commit", "dom_content_loaded", "load", "network_idle"]);
 const VALID_ELEMENT_WAIT_STATES = new Set(["visible", "hidden", "attached", "detached", "enabled"]);
@@ -28,6 +29,7 @@ const VALID_APPROVAL_STATUSES = new Set<ApprovalStatus>([
 ]);
 
 export function validateWaitInput(params: WaitInput): number {
+  validateOptionalBoolean(params.includeSnapshot, "includeSnapshot");
   const timeoutMs = params.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
   if (
     !Number.isInteger(timeoutMs) ||

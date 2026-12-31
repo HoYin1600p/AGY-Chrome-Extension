@@ -523,7 +523,7 @@ export interface ActionTargetResolverPort {
     options?: SnapshotCaptureOptions,
     signal?: AbortSignal,
     cdp?: CdpPort,
-  ): Promise<{ snapshot: SnapshotOutput; visibleRefs: ElementRefEntry[] }>;
+  ): Promise<{ snapshot: SnapshotOutput; visibleRefs: ElementRefEntry[]; publish?: () => boolean }>;
   readText(
     tabId: number,
     documentGeneration: DocumentGeneration,
@@ -571,6 +571,7 @@ export interface ActionTargetResolverPort {
   hasFrameTree?(tabId: number): boolean;
   markUnprepared?(tabId: number): void;
   getRootFrameId?(tabId: number): string | undefined;
+  getTabNavRevision?(tabId: number): number;
   getFrameEntry(tabId: number, frameId: string): FrameEntry | undefined;
   getSessionIncarnation(tabId: number, sessionId: string | null): number | null;
   getChildDocRevision(tabId: number, frameId: string): number;

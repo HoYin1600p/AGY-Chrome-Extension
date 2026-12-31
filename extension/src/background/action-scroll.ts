@@ -485,6 +485,8 @@ export async function executeScroll(
     {
       dialogOverride: dialogOpened ? dialog : undefined,
       zeroDeltaScroll,
+      includeSnapshot: params.includeSnapshot,
+      skipSnapshotSettle: true,
     },
   );
 

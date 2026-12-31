@@ -1654,3 +1654,221 @@ async fn m4_tools_enforce_8mib_mcp_output_budget() {
 
     client.close(task).await;
 }
+
+#[tokio::test]
+async fn upload_files_include_snapshot_canonicalizes_and_has_approval_retry_parity() {
+    use agy_mcp::RefTargetParam;
+    use agy_mcp::tools::{BrowserUploadFilesParams, build_upload_files_input};
+
+    for (raw, expected) in [(None, None), (Some(false), None), (Some(true), Some(true))] {
+        let params = BrowserUploadFilesParams {
+            tab_id: 1,
+            session: Some("sess_1".to_owned()),
+            target: RefTargetParam::Ref {
+                element_ref: "@e1".to_owned(),
+                frame_id: None,
+                expected_attachment_generation: "1".to_owned(),
+                expected_document_generation: None,
+            },
+            paths: vec!["doc.txt".to_owned()],
+            dispatch_events: None,
+            include_snapshot: raw,
+            approval_continuation: None,
+            profile_id: None,
+        };
+        let input =
+            build_upload_files_input(&params, vec![StagingId::new("stg_1").unwrap()]).unwrap();
+        assert_eq!(input.include_snapshot, expected);
+    }
+
+    type SeenUploadFlags = Vec<(Option<bool>, Vec<String>, bool)>;
+
+    let profile = make_profile("prof_up_snap", 1);
+    let backend = Arc::new(MockBackend::new(vec![profile]));
+    let stage_calls = Arc::new(AtomicUsize::new(0));
+    let seen_flags: Arc<Mutex<SeenUploadFlags>> = Arc::new(Mutex::new(Vec::new()));
+    let stage_calls_h = Arc::clone(&stage_calls);
+    let seen_flags_h = Arc::clone(&seen_flags);
+    let appr_counter = Arc::new(AtomicUsize::new(0));
+    let appr_counter_h = Arc::clone(&appr_counter);
+
+    backend
+        .set_handler(move |mut stream| {
+            let stage_calls_h = Arc::clone(&stage_calls_h);
+            let seen_flags_h = Arc::clone(&seen_flags_h);
+            let appr_counter_h = Arc::clone(&appr_counter_h);
+            async move {
+                while let Ok(Some(env)) =
+                    read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+                {
+                    match env {
+                        Envelope::StageFilesRequest(sreq) => {
+                            let idx = stage_calls_h.fetch_add(1, Ordering::SeqCst) + 1;
+                            let staged = sreq
+                                .source_paths
+                                .iter()
+                                .map(|p| StagedFileSummary {
+                                    staging_id: StagingId::new(format!("stg_par_{idx}")).unwrap(),
+                                    file_name: p.clone(),
+                                    byte_size: SafeU64::new(4).unwrap(),
+                                })
+                                .collect();
+                            let resp = Envelope::StageFilesResponse(StageFilesResponseEnvelope {
+                                v: 1,
+                                id: sreq.id,
+                                body: StageFilesBody::Ok { staged },
+                            });
+                            write_frame_async(&mut stream, &resp, MAX_IPC_FRAME_BYTES)
+                                .await
+                                .unwrap();
+                        }
+                        Envelope::Request(req) => {
+                            let body = match req.command {
+                                CommandRequest::BrowserUploadFiles(inp) => {
+                                    let has_cont = req.approval_continuation.is_some();
+                                    let stg_strs: Vec<String> = inp
+                                        .staging_ids
+                                        .iter()
+                                        .map(|s| s.as_str().to_owned())
+                                        .collect();
+                                    seen_flags_h.lock().await.push((
+                                        inp.include_snapshot,
+                                        stg_strs,
+                                        has_cont,
+                                    ));
+                                    if !has_cont {
+                                        let n = appr_counter_h.fetch_add(1, Ordering::SeqCst) + 1;
+                                        let details = ApprovalPendingDetails {
+                                            approval_id: ApprovalId::new(format!("appr_par_{n}"))
+                                                .unwrap(),
+                                            operation_id: OperationId::new(format!("op_par_{n}"))
+                                                .unwrap(),
+                                            expires_at_ms: SafeU64::new(now_ms() + 60_000).unwrap(),
+                                        };
+                                        ResponseBody::Error {
+                                            error: ProtocolError::new(
+                                                ErrorCode::ApprovalPending,
+                                                "approval required",
+                                                false,
+                                                Outcome::NotStarted,
+                                            )
+                                            .with_details(serde_json::to_value(details).unwrap()),
+                                        }
+                                    } else {
+                                        ResponseBody::Ok {
+                                            result: Box::new(CommandResponse::BrowserUploadFiles(
+                                                UploadFilesOutput {
+                                                    tab_id: inp.tab_id,
+                                                    file_count: inp.staging_ids.len() as u32,
+                                                    delta: make_delta(),
+                                                },
+                                            )),
+                                        }
+                                    }
+                                }
+                                _ => panic!("unexpected command"),
+                            };
+                            write_frame_async(
+                                &mut stream,
+                                &Envelope::Response(ResponseEnvelope {
+                                    v: 1,
+                                    id: req.id,
+                                    body,
+                                }),
+                                MAX_IPC_FRAME_BYTES,
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await;
+
+    let pool = Arc::new(ClientPool::new(backend));
+    let server = McpServer::new(pool);
+    let (mut client, task) = JsonRpcClient::connect(server).await;
+
+    // Case 1: initial includeSnapshot: true -> APPROVAL_PENDING, retry with includeSnapshot: false
+    // must hit UploadStagingCache without re-staging and forward include_snapshot: None.
+    let pending1 = client
+        .call_tool(
+            "browser_upload_files",
+            serde_json::json!({
+                "tabId": 1,
+                "session": "sess_1",
+                "target": sample_ref_json(),
+                "paths": ["a.txt"],
+                "includeSnapshot": true
+            }),
+        )
+        .await;
+    assert_eq!(pending1["isError"], true);
+    let d1 = parse_first_json(&pending1)["details"].clone();
+    let ok1 = client
+        .call_tool(
+            "browser_upload_files",
+            serde_json::json!({
+                "tabId": 1,
+                "session": "sess_1",
+                "target": sample_ref_json(),
+                "paths": ["a.txt"],
+                "includeSnapshot": false,
+                "approvalContinuation": {
+                    "approvalId": d1["approvalId"],
+                    "operationId": d1["operationId"]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(ok1["isError"], false);
+
+    // Case 2: initial omitted -> APPROVAL_PENDING, retry with includeSnapshot: true
+    // must hit UploadStagingCache without re-staging and forward include_snapshot: Some(true).
+    let pending2 = client
+        .call_tool(
+            "browser_upload_files",
+            serde_json::json!({
+                "tabId": 1,
+                "session": "sess_1",
+                "target": sample_ref_json(),
+                "paths": ["b.txt"]
+            }),
+        )
+        .await;
+    assert_eq!(pending2["isError"], true);
+    let d2 = parse_first_json(&pending2)["details"].clone();
+    let ok2 = client
+        .call_tool(
+            "browser_upload_files",
+            serde_json::json!({
+                "tabId": 1,
+                "session": "sess_1",
+                "target": sample_ref_json(),
+                "paths": ["b.txt"],
+                "includeSnapshot": true,
+                "approvalContinuation": {
+                    "approvalId": d2["approvalId"],
+                    "operationId": d2["operationId"]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(ok2["isError"], false);
+
+    assert_eq!(stage_calls.load(Ordering::SeqCst), 2);
+    let seen = seen_flags.lock().await.clone();
+    assert_eq!(
+        seen,
+        vec![
+            (Some(true), vec!["stg_par_1".to_owned()], false),
+            (None, vec!["stg_par_1".to_owned()], true),
+            (None, vec!["stg_par_2".to_owned()], false),
+            (Some(true), vec!["stg_par_2".to_owned()], true),
+        ]
+    );
+
+    client.close(task).await;
+}

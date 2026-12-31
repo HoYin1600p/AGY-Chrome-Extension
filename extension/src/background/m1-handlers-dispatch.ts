@@ -303,7 +303,7 @@ async function dispatchActionOrWaitCommand(
     case "browser_dialog":
       return {
         tool: "browser_dialog",
-        data: await handleDialogCommand(deps, env, env.command.params, signal),
+        data: await handleDialogCommand(deps, env, env.command.params, signal, deadlineAt),
       };
 
     case "browser_wait":
