@@ -1,7 +1,7 @@
 {
   "name": "agy-chrome-control",
   "displayName": "AGY Chrome Control",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Control your real Google Chrome profiles from Antigravity without remote debugging ports — 23 MCP tools over OS-private authenticated IPC with human-in-the-loop approvals.",
   "logo": "assets/logo.svg",
   "author": {
