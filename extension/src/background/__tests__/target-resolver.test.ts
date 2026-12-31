@@ -13574,7 +13574,8 @@ describe("TargetResolver", () => {
         }
         return {
           nodes: [
-            { nodeId: "r-root", role: { value: "RootWebArea" }, name: { value: "Host" }, childIds: ["r-link", "r-dlg"] },
+            { nodeId: "r-root", role: { value: "RootWebArea" }, name: { value: "Host" }, childIds: ["r-pad", "r-link", "r-dlg"] },
+            { nodeId: "r-pad", role: { value: "StaticText" }, name: { value: "Overflow filler ".repeat(8) } },
             { nodeId: "r-link", role: { value: "link" }, name: { value: "Root Link" }, backendDOMNodeId: 7001 },
             { nodeId: "r-dlg", role: { value: "dialog" }, name: { value: "Root Dialog" }, childIds: ["r-btn"] },
             { nodeId: "r-btn", role: { value: "button" }, name: { value: "Root OK" }, backendDOMNodeId: 7002 },
@@ -13590,7 +13591,13 @@ describe("TargetResolver", () => {
       maxSerializedContentBytes: 350,
       inlineFallbackInteractive: true,
     });
+    expect(res.snapshot.truncated).toBe(true);
     const outLines = res.snapshot.content.content.split("\n");
+    const rootHeaderCount = outLines.filter((l) => l.includes('# frame "root"')).length;
+    expect(rootHeaderCount).toBe(2);
+    expect(res.snapshot.content.content.indexOf('button "Root OK"')).toBeLessThan(
+      res.snapshot.content.content.indexOf('link "Root Link"'),
+    );
     let currentFrame: string | null = null;
     const nodeFrameByLabel = new Map<string, string>();
     for (const line of outLines) {

@@ -17,6 +17,7 @@ import {
   DIALOG_LANE_WAIT_MS,
   INLINE_SNAPSHOT_PLACEHOLDER_ID,
   capturePostActionSnapshot,
+  capturePreActionNavState,
 } from "./post-action-snapshot.js";
 import { normalizeIncludeSnapshot, validateOptionalBoolean } from "./post-action-snapshot-validate.js";
 import { buildTabSummary, getDisplayTabUrl, validateTabUrls } from "./tab-handlers.js";
@@ -169,6 +170,23 @@ export async function handleDialogCommand(
   // Context 3: dialog control-lane approval gate (strict mode) while dialog is active.
   await checkDialogApprovalGate(deps, env, params, lease, requester, dialogOriginUrl, signal);
 
+  const wantSnapshot = normalizeIncludeSnapshot(params.includeSnapshot);
+  const allowNavigationFollow = params.action === "accept";
+  const preActionNavState =
+    wantSnapshot && allowNavigationFollow
+      ? capturePreActionNavState(
+          {
+            policy: deps.policy,
+            targetResolver: deps.targetResolver,
+            lifecycleTracker: deps.lifecycleTracker,
+            now: deps.now,
+          },
+          params.tabId,
+          deps.policy.getDocumentGeneration(params.tabId),
+        )
+      : undefined;
+  const authorityRevision = deps.humanHandoff?.getTabAuthorityRevision(params.tabId);
+
   const result = await deps.dialogCoordinator.handleDialog(
     params.tabId,
     params,
@@ -177,7 +195,11 @@ export async function handleDialogCommand(
     signal,
   );
 
-  const { url, title } = await fetchDialogTabMetadata(deps.tabsApi, params.tabId);
+  const fetchedMeta = await fetchDialogTabMetadata(deps.tabsApi, params.tabId);
+  let url = fetchedMeta.url;
+  let title = fetchedMeta.title;
+  let urlTruncated: boolean | undefined;
+  let titleTruncated: boolean | undefined;
 
   // Re-check requester authorization after awaiting metadata fetch so follow-up
   // dialog disclosure always matches current lease/origin policy.
@@ -194,7 +216,7 @@ export async function handleDialogCommand(
   let snapshotSettled: boolean | undefined;
   let snapshotSkippedReason: SnapshotSkipReason | undefined;
 
-  if (normalizeIncludeSnapshot(params.includeSnapshot)) {
+  if (wantSnapshot) {
     if (followUpDialog) {
       snapshotSkippedReason = "dialog_active";
     } else if (deps.attachmentCoordinator && deps.dialogCoordinator) {
@@ -230,6 +252,9 @@ export async function handleDialogCommand(
         runtimeState: buildTabRuntimeState(deps, params.tabId),
         acquireNormalLane: true,
         laneWaitMs: DIALOG_LANE_WAIT_MS,
+        allowNavigationFollow,
+        preActionNavState,
+        authorityRevision,
         estimateCandidateResponse: (candidateDelta) => ({
           v: 1,
           kind: "response",
@@ -251,8 +276,16 @@ export async function handleDialogCommand(
       if ("snapshot" in outcome) {
         snapshot = outcome.snapshot;
         snapshotSettled = outcome.snapshotSettled;
+        url = snapshot.url;
+        urlTruncated = snapshot.urlTruncated;
+        title = snapshot.title;
+        titleTruncated = snapshot.titleTruncated;
       } else {
         snapshotSkippedReason = outcome.snapshotSkippedReason;
+        if (snapshotSkippedReason === "blocked_origin") {
+          url = dialogOriginUrl;
+          title = "";
+        }
       }
       followUpDialog = deps.dialogCoordinator.getDialogInfoForRequester(
         params.tabId,
@@ -270,7 +303,9 @@ export async function handleDialogCommand(
     attachmentGeneration: deps.debuggerTransport.getAttachmentGeneration(params.tabId) ?? null,
     documentGeneration: deps.policy.getDocumentGeneration(params.tabId),
     url,
+    urlTruncated,
     title,
+    titleTruncated,
     focusedRef: null,
     runtimeState: buildTabRuntimeState(deps, params.tabId),
     dialog: followUpDialog,

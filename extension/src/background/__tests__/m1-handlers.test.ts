@@ -3209,3 +3209,270 @@ describe("M1Handlers", () => {
     ).toBe(true);
   });
 });
+
+describe("OPT-5 browser_tab_open includeSnapshot", () => {
+  function makeOpt5Fixture(initialTabOverrides: Partial<chrome.tabs.Tab> = {}) {
+    const { policy, cdp, tabsApi, tabGroupsApi, tabs, updatedListeners } = makeFixture({
+      withOnUpdated: true,
+    });
+    const removedListeners = new Set<(tabId: number, removeInfo: chrome.tabs.OnRemovedInfo) => void>();
+    tabsApi.onRemoved = {
+      addListener: (cb) => removedListeners.add(cb),
+      removeListener: (cb) => removedListeners.delete(cb),
+    };
+    const origCreate = tabsApi.create as unknown as (props: chrome.tabs.CreateProperties) => Promise<chrome.tabs.Tab>;
+    tabsApi.create = vi.fn(async (props) => {
+      const created = await origCreate(props);
+      const patched = { ...created, ...initialTabOverrides };
+      tabs.set(patched.id!, patched);
+      return { ...patched };
+    });
+
+    const attachmentCoordinator = {
+      getReadiness: vi.fn(() => "fully_prepared" as const),
+      getPhysicalAttachId: vi.fn(() => "phys-opt5"),
+      getAttachmentGeneration: vi.fn(() => "7"),
+      attachOnly: vi.fn(async () => ({ physicalAttachId: "phys-opt5", attachmentGeneration: "7" })),
+      ensureDialogObservable: vi.fn(async () => ({ physicalAttachId: "phys-opt5", attachmentGeneration: "7" })),
+      ensureFullyPrepared: vi.fn(async (tabId: number) => {
+        cdp.attached.set(tabId, "7");
+        await policy.updateAttachmentGeneration(tabId, "7");
+        return { physicalAttachId: "phys-opt5", attachmentGeneration: "7" };
+      }),
+      reserveLogicalGeneration: vi.fn(async () => undefined),
+      commitLogicalGeneration: vi.fn(() => true),
+      abortReservedGeneration: vi.fn(),
+      detachTab: vi.fn(async () => true),
+      emergencyDetachAll: vi.fn(async () => {}),
+      registerUser: vi.fn((tabId: number, kind: string) => ({
+        id: `tok-${kind}`,
+        tabId,
+        kind: kind as "read",
+        physicalAttachId: "phys-opt5",
+        release: vi.fn(),
+      })),
+      countOtherUsers: vi.fn(() => 0),
+      isRecoveryEligible: vi.fn(() => true),
+      reconcileAttachment: vi.fn(),
+      markUnprepared: vi.fn(),
+      onPhysicalDetach: vi.fn(),
+    };
+    const dialogCoordinator = {
+      hasActiveDialog: vi.fn(() => false),
+      getActiveDialog: vi.fn(() => undefined),
+      getDialogInfoForRequester: vi.fn(() => null),
+      listActiveDialogsForRequester: vi.fn(() => []),
+      subscribeDialogOpening: vi.fn(() => () => {}),
+      handleDialog: vi.fn(),
+      waitForDialogState: vi.fn(),
+      onPhysicalAttach: vi.fn(),
+      onPhysicalDetach: vi.fn(),
+      adoptPersistedDialog: vi.fn(async () => undefined),
+    };
+    const targetResolver = {
+      captureSnapshot: vi.fn(async (tabId: number, docGen: string) => ({
+        snapshot: {
+          tabId,
+          attachmentGeneration: "7",
+          documentGeneration: docGen,
+          url: "https://example.com/",
+          urlTruncated: false,
+          title: "Example",
+          titleTruncated: false,
+          nodeCount: 1,
+          truncated: false,
+          content: { origin: "https://example.com", boundary: "b", content: '[@e1] button "Go"' },
+          refs: [],
+        },
+        visibleRefs: [],
+        publish: () => true,
+      })),
+      getTabNavRevision: vi.fn(() => 1),
+      hasFrameTree: vi.fn(() => true),
+      onTabDetached: vi.fn(),
+      onDocumentNavigated: vi.fn(),
+    };
+    const handlers = new M1Handlers({
+      policy,
+      debuggerTransport: cdp,
+      targetResolver: targetResolver as never,
+      attachmentCoordinator: attachmentCoordinator as never,
+      dialogCoordinator: dialogCoordinator as never,
+      tabsApi,
+      tabGroupsApi,
+      getIdentity: () => ({
+        profileId: "prof_1",
+        browserSessionId: "bs_1",
+        instanceId: "inst_1",
+        extensionVersion: "0.1.3",
+      }),
+      getHostGeneration: () => "3",
+      isConnected: () => true,
+      navigationTimeoutMs: 5_000,
+      snapshotSettleConfig: { maxSettleMs: 0 },
+    });
+
+    return {
+      policy,
+      cdp,
+      tabsApi,
+      tabs,
+      updatedListeners,
+      removedListeners,
+      attachmentCoordinator,
+      targetResolver,
+      handlers,
+    };
+  }
+
+  it("rejects claim: false && includeSnapshot: true with INVALID_PARAMS before creating any tab", async () => {
+    const { handlers, tabsApi } = makeOpt5Fixture();
+    const res = await handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_bad",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/", claim: false, includeSnapshot: true },
+      },
+    });
+    expect(
+      res?.kind === "response" &&
+        res.body.status === "error" &&
+        res.body.error.code === "INVALID_PARAMS" &&
+        res.body.error.outcome === "not_started",
+    ).toBe(true);
+    expect(tabsApi.create).not.toHaveBeenCalled();
+  });
+
+  it("captures already-complete and still-loading tabs with fresh lease.attachmentGeneration and strips resumeCredential", async () => {
+    // Already complete
+    const completeFix = makeOpt5Fixture({ status: "complete", url: "https://example.com/", title: "Example" });
+    const r1 = await completeFix.handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_complete",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/", includeSnapshot: true },
+      },
+    });
+    expect(r1?.kind === "response" && r1.body.status === "ok").toBe(true);
+    if (r1?.kind === "response" && r1.body.status === "ok" && r1.body.result.tool === "browser_tab_open") {
+      expect(r1.body.result.data.lease?.attachmentGeneration).toBe("7");
+      expect(r1.body.result.data.lease?.resumeCredential).toBeUndefined();
+      expect(r1.body.result.data.snapshot?.refs).toEqual([]);
+      expect(r1.body.result.data.snapshotSettled).toBe(false);
+      expect(r1.body.result.data.snapshotSkippedReason).toBeUndefined();
+    }
+
+    // Committed but still loading -> waits for onUpdated status: "complete"
+    const loadFix = makeOpt5Fixture({ status: "loading", url: "https://example.com/", title: "" });
+    const pending = loadFix.handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_loading",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/", includeSnapshot: true },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const tab = loadFix.tabs.get(100)!;
+    const loaded = { ...tab, status: "complete" as const, title: "Loaded" };
+    loadFix.tabs.set(100, loaded);
+    for (const cb of loadFix.updatedListeners) {
+      cb(100, { status: "complete" }, loaded);
+    }
+    const r2 = await pending;
+    expect(r2?.kind === "response" && r2.body.status === "ok").toBe(true);
+    if (r2?.kind === "response" && r2.body.status === "ok" && r2.body.result.tool === "browser_tab_open") {
+      expect(r2.body.result.data.lease?.attachmentGeneration).toBe("7");
+      expect(r2.body.result.data.lease?.resumeCredential).toBeUndefined();
+      expect(r2.body.result.data.snapshot?.url).toBe("https://example.com/");
+    }
+    expect(loadFix.updatedListeners.size).toBe(0);
+    expect(loadFix.removedListeners.size).toBe(0);
+  });
+
+  it("returns blocked_origin before ensureFullyPrepared, authority_changed on displaced lease, and capture_failed on error", async () => {
+    // Blocked redirect
+    const blockedFix = makeOpt5Fixture({ status: "complete", url: "chrome://settings/", title: "Settings" });
+    const rBlocked = await blockedFix.handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_blocked",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/", includeSnapshot: true },
+      },
+    });
+    expect(blockedFix.attachmentCoordinator.ensureFullyPrepared).not.toHaveBeenCalled();
+    if (rBlocked?.kind === "response" && rBlocked.body.status === "ok" && rBlocked.body.result.tool === "browser_tab_open") {
+      expect(rBlocked.body.result.data.snapshotSkippedReason).toBe("blocked_origin");
+      expect(rBlocked.body.result.data.lease?.resumeCredential).toBeUndefined();
+    }
+
+    // Displaced lease during preparation
+    const dispFix = makeOpt5Fixture({ status: "complete", url: "https://example.com/", title: "Example" });
+    dispFix.attachmentCoordinator.ensureFullyPrepared.mockImplementationOnce(async (tabId: number) => {
+      await dispFix.policy.createLease({
+        tabId,
+        session: "sess_other",
+        ownerConnectionId: "conn_other",
+        clientSessionId: "cs_other",
+      });
+      return { physicalAttachId: "phys-opt5", attachmentGeneration: "7" };
+    });
+    const rDisp = await dispFix.handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_disp",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/", includeSnapshot: true },
+      },
+    });
+    if (rDisp?.kind === "response" && rDisp.body.status === "ok" && rDisp.body.result.tool === "browser_tab_open") {
+      expect(rDisp.body.result.data.snapshotSkippedReason).toBe("authority_changed");
+      expect(rDisp.body.result.data.lease?.resumeCredential).toBeUndefined();
+    }
+
+    // ensureFullyPrepared throws -> still returns { tab, lease, snapshotSkippedReason: "capture_failed" }
+    const errFix = makeOpt5Fixture({ status: "complete", url: "https://example.com/", title: "Example" });
+    errFix.attachmentCoordinator.ensureFullyPrepared.mockRejectedValueOnce(new Error("attach exploded"));
+    const rErr = await errFix.handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_err",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/", includeSnapshot: true },
+      },
+    });
+    if (rErr?.kind === "response" && rErr.body.status === "ok" && rErr.body.result.tool === "browser_tab_open") {
+      expect(rErr.body.result.data.tab.tabId).toBe(100);
+      expect(rErr.body.result.data.lease?.leaseGeneration).toBeDefined();
+      expect(rErr.body.result.data.lease?.resumeCredential).toBeUndefined();
+      expect(rErr.body.result.data.snapshotSkippedReason).toBe("capture_failed");
+    }
+  });
+});

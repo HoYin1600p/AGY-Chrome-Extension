@@ -21,7 +21,9 @@ export interface BuildActionDeltaInput {
   readonly attachmentGeneration?: AttachmentGeneration | null;
   readonly documentGeneration: DocumentGeneration;
   readonly url: string;
+  readonly urlTruncated?: boolean;
   readonly title: string;
+  readonly titleTruncated?: boolean;
   readonly focusedRef?: ElementRef | null;
   readonly runtimeState: TabRuntimeState;
   readonly dialog?: DialogInfo | null;
@@ -125,9 +127,9 @@ export function buildActionDelta(input: BuildActionDeltaInput): ActionDelta {
     },
     summary: summaryTrunc.value,
     title: titleTrunc.value,
-    titleTruncated: titleTrunc.truncated,
+    titleTruncated: Boolean(input.titleTruncated || titleTrunc.truncated),
     url: urlTrunc.value,
-    urlTruncated: urlTrunc.truncated,
+    urlTruncated: Boolean(input.urlTruncated || urlTrunc.truncated),
   };
 
   if (input.attachmentGeneration !== undefined && input.attachmentGeneration !== null) {

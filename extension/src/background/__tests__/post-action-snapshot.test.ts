@@ -28,6 +28,9 @@ import {
   INLINE_ACTION_MAX_RESPONSE_BYTES,
   INLINE_SNAPSHOT_MAX_NODES,
   INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES,
+  INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS,
+  INLINE_SNAPSHOT_MIN_CONTENT_BYTES,
+  INLINE_TARGET_RESPONSE_BYTES,
   capturePostActionSnapshot,
 } from "../post-action-snapshot.js";
 import {
@@ -755,6 +758,9 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
     const ok = await run();
     expect("snapshot" in ok).toBe(true);
     expect(published).toHaveBeenCalledTimes(1);
+    expect(INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES).toBe(8_192);
+    expect(INLINE_TARGET_RESPONSE_BYTES).toBe(9_472);
+    expect(INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS).toBe(160);
     expect(baseDeps.targetResolver.captureSnapshot).toHaveBeenCalledWith(
       10,
       lease.documentGeneration,
@@ -762,11 +768,82 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
         compact: true,
         maxNodes: INLINE_SNAPSHOT_MAX_NODES,
         maxSerializedContentBytes: INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES,
+        maxStaticTextChars: 160,
+        inlineFallbackInteractive: true,
         deferPublish: true,
       },
       expect.any(AbortSignal),
       cdp.port,
     );
+  });
+
+  it("shrinks adaptive inner budget for 2,048-char title/URL and deduplicates back-to-back tabs.get when !acquireNormalLane", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({ result: { value: { settled: true } } }));
+    cdp.setAttached(10, "1");
+
+    const longUrl = `${ORIGIN_A}/${"u".repeat(2_048)}`;
+    const longTitle = "T".repeat(2_048);
+    let tabsGetCallsBeforeCapture = -1;
+    const tabsGet = vi.fn(
+      async () => ({ id: 10, url: longUrl, title: longTitle }) as chrome.tabs.Tab,
+    );
+    const captureSnapshot = vi.fn(async () => {
+      tabsGetCallsBeforeCapture = tabsGet.mock.calls.length;
+      return {
+        snapshot: makeSnapshot({
+          url: longUrl.slice(0, 2_048),
+          urlTruncated: true,
+          title: longTitle.slice(0, 2_048),
+          titleTruncated: true,
+        }),
+        visibleRefs: [],
+        publish: () => true,
+      };
+    });
+
+    const outcome = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        tabsApi: {
+          get: tabsGet,
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+        targetResolver: {
+          captureSnapshot,
+          getTabNavRevision: vi.fn(() => 0),
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        now: () => 1_000,
+        redactor: defaultRedactor,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: longUrl,
+      title: longTitle,
+      runtimeState: IDLE_STATE,
+      skipSnapshotSettle: true,
+    });
+
+    expect("snapshot" in outcome).toBe(true);
+    // Deduped: initial pre-check + post-settle check = 2 calls (NOT 3 back-to-back calls!).
+    expect(tabsGetCallsBeforeCapture).toBe(2);
+    const opts = (captureSnapshot.mock.calls[0] as unknown[])[2] as {
+      maxSerializedContentBytes: number;
+      maxStaticTextChars: number;
+      inlineFallbackInteractive: boolean;
+    };
+    expect(opts.maxStaticTextChars).toBe(160);
+    expect(opts.inlineFallbackInteractive).toBe(true);
+    expect(opts.maxSerializedContentBytes).toBeLessThan(INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES);
+    expect(opts.maxSerializedContentBytes).toBeGreaterThanOrEqual(INLINE_SNAPSHOT_MIN_CONTENT_BYTES);
   });
 });
 

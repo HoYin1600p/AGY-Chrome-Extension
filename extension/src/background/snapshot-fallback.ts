@@ -23,6 +23,19 @@ function isHiddenAxNode(node: AxPruneNodeLike): boolean {
   );
 }
 
+const UNEMITTED_WRAPPER_ROLES = new Set([
+  "generic",
+  "none",
+  "presentation",
+  "div",
+  "span",
+  "section",
+  "paragraph",
+  "LayoutTable",
+  "LayoutTableRow",
+  "LayoutTableCell",
+]);
+
 function collectLayoutDescendantText(
   node: AxPruneNodeLike,
   inheritedFrameId: string,
@@ -51,7 +64,7 @@ function collectLayoutDescendantText(
     }
     const beforeLen = state.texts.length;
     if (!collectLayoutDescendantText(child, frameId, ctx, state)) return false;
-    if (!skipped && state.texts.length === beforeLen && childName) {
+    if (!skipped && state.texts.length === beforeLen && childName && !UNEMITTED_WRAPPER_ROLES.has(childRole)) {
       state.texts.push(childName);
     }
   }

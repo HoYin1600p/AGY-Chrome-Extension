@@ -16,8 +16,8 @@ import type {
 import type { RedactorPort } from "./m4-ports.js";
 import { type MinPolicy, type OwnershipToken, PolicyError } from "./min-policy.js";
 import type { PostActionSnapshotSettleConfig } from "./post-action-snapshot-settle.js";
-import { validateTabUrls } from "./tab-handlers.js";
-import type { TabsApiLike } from "./tab-handlers.js";
+import { validateTabUrls } from "./tab-handlers-helpers.js";
+import type { TabsApiLike } from "./tab-handlers-types.js";
 
 const UTF8_ENCODER = new TextEncoder();
 

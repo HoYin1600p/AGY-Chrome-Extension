@@ -3,6 +3,7 @@ import type { CdpPort } from "./debugger-transport.js";
 export const INLINE_SNAPSHOT_QUIET_MS = 100;
 export const INLINE_SNAPSHOT_MAX_SETTLE_MS = 450;
 const HOST_SETTLE_TIMEOUT_BUFFER_MS = 100;
+const SETTLE_ABORT_POLL_MS = 25;
 
 export interface PostActionSnapshotSettleConfig {
   readonly quietMs?: number;
@@ -21,6 +22,7 @@ export interface SettleDomOptions {
   readonly signal: AbortSignal;
   readonly remainingMs: number;
   readonly config?: PostActionSnapshotSettleConfig;
+  readonly shouldAbortSettle?: () => boolean;
 }
 
 function clampFiniteMs(value: number, fallback: number): number {
@@ -97,13 +99,17 @@ export async function waitForDomQuiet(options: SettleDomOptions): Promise<Settle
     : 0;
   const maxSettleMs = Math.min(maxConfigured, safeRemainingMs);
 
-  if (maxSettleMs <= 0 || options.signal.aborted) {
+  if (maxSettleMs <= 0 || options.signal.aborted || options.shouldAbortSettle?.()) {
     return { settled: false };
   }
 
   let abortCleanup: (() => void) | undefined;
   let hostTimer: ReturnType<typeof setTimeout> | undefined;
+  let abortPollTimer: ReturnType<typeof setInterval> | undefined;
   let hostTimedOut = false;
+  let settleAborted = false;
+  const isCancelled = (): boolean =>
+    options.signal.aborted || hostTimedOut || settleAborted || Boolean(options.shouldAbortSettle?.());
   try {
     const runEval = async (): Promise<{ result?: { value?: unknown } } | null> => {
       let frameId = options.frameId;
@@ -125,7 +131,7 @@ export async function waitForDomQuiet(options: SettleDomOptions): Promise<Settle
           // Proceed to fallback below when root frame lookup is unsupported.
         }
       }
-      if (options.signal.aborted || hostTimedOut) {
+      if (isCancelled()) {
         return null;
       }
       let contextId: number | undefined;
@@ -147,7 +153,7 @@ export async function waitForDomQuiet(options: SettleDomOptions): Promise<Settle
           // Fall back to default world when isolated world creation is unsupported.
         }
       }
-      if (options.signal.aborted || hostTimedOut) {
+      if (isCancelled()) {
         return null;
       }
       const evalParams: Record<string, unknown> = {
@@ -173,20 +179,35 @@ export async function waitForDomQuiet(options: SettleDomOptions): Promise<Settle
     const evalTask = runEval();
     void evalTask.catch(() => undefined);
 
+    const racePromises: Array<Promise<{ result?: { value?: unknown } } | null>> = [evalTask];
     const abortPromise = new Promise<null>((resolve) => {
       const onAbort = (): void => resolve(null);
       options.signal.addEventListener("abort", onAbort, { once: true });
       abortCleanup = () => options.signal.removeEventListener("abort", onAbort);
     });
+    racePromises.push(abortPromise);
     const hostTimeoutPromise = new Promise<null>((resolve) => {
       hostTimer = setTimeout(() => {
         hostTimedOut = true;
         resolve(null);
       }, maxSettleMs + HOST_SETTLE_TIMEOUT_BUFFER_MS);
     });
+    racePromises.push(hostTimeoutPromise);
+    if (options.shouldAbortSettle) {
+      racePromises.push(
+        new Promise<null>((resolve) => {
+          abortPollTimer = setInterval(() => {
+            if (options.shouldAbortSettle?.()) {
+              settleAborted = true;
+              resolve(null);
+            }
+          }, SETTLE_ABORT_POLL_MS);
+        }),
+      );
+    }
 
-    const outcome = await Promise.race([evalTask, abortPromise, hostTimeoutPromise]);
-    if (options.signal.aborted || hostTimedOut || outcome === null) {
+    const outcome = await Promise.race(racePromises);
+    if (isCancelled() || outcome === null) {
       return { settled: false };
     }
     const val = outcome?.result?.value as { settled?: unknown } | undefined;
@@ -194,6 +215,9 @@ export async function waitForDomQuiet(options: SettleDomOptions): Promise<Settle
   } catch {
     return { settled: false };
   } finally {
+    if (abortPollTimer !== undefined) {
+      clearInterval(abortPollTimer);
+    }
     if (hostTimer !== undefined) {
       clearTimeout(hostTimer);
     }

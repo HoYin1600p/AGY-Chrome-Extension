@@ -307,6 +307,7 @@ export async function executeClick(
     {
       dialogOverride: result.dialogOpened ? result.dialog : undefined,
       includeSnapshot: params.includeSnapshot,
+      allowNavigationFollow: true,
     },
   );
 

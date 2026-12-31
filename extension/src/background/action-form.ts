@@ -23,6 +23,10 @@ import {
   throwFieldDialogActiveError,
   verifyPostMutationControl,
 } from "./action-form-validation.js";
+import {
+  type PreActionNavState,
+  capturePreActionNavState,
+} from "./post-action-nav-follow.js";
 import { performVerifiedClick } from "./action-pointer.js";
 import { detectPlatformIsMac } from "./key-definitions.js";
 import type {
@@ -217,6 +221,7 @@ export async function executeFillForm(
   let dialog: DialogInfo | null = null;
   let dialogOpened = false;
   let submitted = false;
+  let preActionNavState: PreActionNavState | undefined;
 
   for (const plan of plans) {
     ctx.assertActive();
@@ -299,6 +304,7 @@ export async function executeFillForm(
   }
 
   if (params.submitTarget && !dialogOpened) {
+    preActionNavState = capturePreActionNavState(deps, ctx.tabId, liveDocGen);
     const submitOutcome = await submitFillForm({
       ctx,
       deps,
@@ -330,6 +336,9 @@ export async function executeFillForm(
       dialogOverride: dialogOpened ? dialog : undefined,
       scriptedSelectFallback,
       includeSnapshot: params.includeSnapshot,
+      allowNavigationFollow: submitted,
+      preActionNavState,
+      authorityRevision: helpers.authorityRevision,
     },
   );
 
