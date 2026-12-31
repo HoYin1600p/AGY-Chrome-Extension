@@ -478,8 +478,29 @@ export interface M4GateCheckInput {
    * Optional lazy resolver for the recipient approval label. Invoked ONLY when
    * creating a pending approval grant or consuming an existing continuation,
    * avoiding prediction drift between settings evaluation and grant creation.
+   *
+   * Single-target only (`resolvedTargets.length === 1`); supplying this hook
+   * when `resolvedTargets.length !== 1` fails closed with `INTERNAL_ERROR`
+   * (`outcome: "not_started"`).
+   *
+   * When this resolver returns a `string`, that freshly resolved label is
+   * authoritative for `resolvedTargets[0].label` on BOTH grant-creation and
+   * continuation-consume paths (overriding any eager `resolvedTargets[0].label`
+   * consistently without mutating caller inputs).
    */
   readonly resolveLazyHumanLabel?: () => Promise<string | undefined>;
+  /**
+   * Optional factory invoked on grant creation with the authoritative resolved
+   * label (`lazyLabel ?? resolvedTargets[0]?.label`) so Popup / Side Panel UI
+   * reflects the real target label without mutating caller-owned inputs.
+   */
+  readonly buildHumanDetails?: (label: string | undefined) => {
+    readonly humanDetails: Omit<
+      ApprovalHumanDetails,
+      "approvalId" | "operationId" | "expiresAtMs"
+    >;
+    readonly redactedSummary: string;
+  };
 }
 
 /** Request-scoped policy/approval gate bound into execution helpers. */
@@ -489,10 +510,20 @@ export interface M4GatePort {
   validateContinuationIfPresent(
     binding: ApprovalBindingTuple,
   ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: ProtocolError }>;
+  /**
+   * Checks policy or consumes a supplied continuation.
+   * Callers supplying `resolveLazyHumanLabel` MUST pass the returned
+   * `resolvedLazyLabel` into post-gate label-drift checks (such as
+   * `assertApprovalLabelUnchanged`).
+   */
   checkOrConsume(
     input: M4GateCheckInput,
   ): Promise<
-    | { readonly ok: true; readonly approvalConsumed?: boolean }
+    | {
+        readonly ok: true;
+        readonly approvalConsumed?: boolean;
+        readonly resolvedLazyLabel?: string;
+      }
     | { readonly ok: false; readonly error: ProtocolError }
   >;
 }

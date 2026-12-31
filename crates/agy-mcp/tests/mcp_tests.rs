@@ -3766,7 +3766,7 @@ fn build_tab_open_input_normalizes_include_snapshot_and_rejects_unclaimed_snapsh
 }
 
 #[tokio::test]
-async fn browser_tab_open_enforces_mcp_output_budget_with_completed_outcome() {
+async fn browser_tab_open_drops_oversized_snapshot_to_preserve_tab_and_lease() {
     let profile = make_profile("prof_open_big", "bsess_open_big", None);
     let backend = Arc::new(MockBackend::new(vec![profile]));
     backend
@@ -3836,6 +3836,74 @@ async fn browser_tab_open_enforces_mcp_output_budget_with_completed_outcome() {
             serde_json::json!({
                 "url": "https://example.com",
                 "includeSnapshot": true
+            }),
+        )
+        .await;
+    assert_eq!(res["isError"], false);
+    let out = parse_first_text_json(&res);
+    assert_eq!(out["tab"]["tabId"], 55);
+    assert_eq!(out["lease"]["sessionHandle"], "sess_55");
+    assert!(out["lease"].get("resumeCredential").is_none());
+    assert!(out.get("snapshot").is_none_or(serde_json::Value::is_null));
+    assert!(
+        out.get("snapshotSettled")
+            .is_none_or(serde_json::Value::is_null)
+    );
+    assert_eq!(out["snapshotSkippedReason"], "output_budget_exceeded");
+
+    client.close(task).await;
+}
+
+#[tokio::test]
+async fn browser_tab_open_enforces_mcp_output_budget_with_completed_outcome() {
+    let profile = make_profile("prof_open_huge_meta", "bsess_open_huge_meta", None);
+    let backend = Arc::new(MockBackend::new(vec![profile]));
+    backend
+        .set_handler("prof_open_huge_meta", |mut stream| async move {
+            while let Ok(Some(env)) =
+                read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+            {
+                if let Envelope::Request(req) = env {
+                    let mut tab = make_tab_summary(56, "https://example.com");
+                    tab.fav_icon_url = Some(format!(
+                        "data:image/png;base64,{}",
+                        "A".repeat(9 * 1024 * 1024)
+                    ));
+                    let body = ResponseBody::Ok {
+                        result: Box::new(CommandResponse::BrowserTabOpen(TabOpenOutput {
+                            tab,
+                            lease: None,
+                            snapshot: None,
+                            snapshot_settled: None,
+                            snapshot_skipped_reason: None,
+                        })),
+                    };
+                    write_frame_async(
+                        &mut stream,
+                        &Envelope::Response(ResponseEnvelope {
+                            v: 1,
+                            id: req.id,
+                            body,
+                        }),
+                        MAX_IPC_FRAME_BYTES,
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        })
+        .await;
+
+    let pool = Arc::new(ClientPool::new(backend));
+    let server = McpServer::new(pool);
+    let (mut client, task) = JsonRpcClient::connect(server).await;
+
+    let res = client
+        .call_tool(
+            "browser_tab_open",
+            serde_json::json!({
+                "url": "https://example.com",
+                "claim": false
             }),
         )
         .await;

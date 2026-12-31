@@ -19,11 +19,11 @@ use crate::tools::{
     build_network_input, build_pointer_input, build_press_key_input, build_read_text_input,
     build_request_human_input, build_screenshot_input, build_scroll_input, build_snapshot_input,
     build_tab_claim_input, build_tab_list_input, build_tab_open_input, build_tab_release_input,
-    build_type_input, build_wait_input, format_read_text_result_default,
-    format_screenshot_result_default, format_snapshot_result_default, json_success_result,
-    resolve_wait_ipc_deadline_ms,
+    build_type_input, build_wait_input, format_json_result_default,
+    format_read_text_result_default, format_screenshot_result_default,
+    format_snapshot_result_default, json_success_result, resolve_wait_ipc_deadline_ms,
 };
-use agy_protocol::{CommandRequest, CommandResponse};
+use agy_protocol::{CommandRequest, CommandResponse, ErrorCode, SnapshotSkipReason, TabOpenOutput};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
@@ -54,6 +54,23 @@ impl McpServer {
     #[must_use]
     pub fn pool(&self) -> &Arc<ClientPool> {
         &self.pool
+    }
+}
+
+fn format_tab_open_result(mut output: TabOpenOutput) -> CallToolResult {
+    // Defense-in-depth: never expose resumeCredential to MCP callers.
+    if let Some(ref mut lease) = output.lease {
+        lease.resume_credential = None;
+    }
+    match format_json_result_default(&output) {
+        Ok(result) => result,
+        Err(err) if err.code == ErrorCode::PayloadTooLarge && output.snapshot.is_some() => {
+            output.snapshot = None;
+            output.snapshot_settled = None;
+            output.snapshot_skipped_reason = Some(SnapshotSkipReason::OutputBudgetExceeded);
+            to_json_call_result(&output)
+        }
+        Err(err) => McpBridgeError::protocol_error_to_call_result(&err),
     }
 }
 
@@ -102,7 +119,7 @@ impl McpServer {
     /// Open a browser tab to the specified URL (use `"about:blank"` for a blank tab).
     #[tool(
         name = "browser_tab_open",
-        description = "Open a new Chrome tab to the specified URL (use 'about:blank' for a blank tab) and optionally claim a control lease. Set includeSnapshot to true (cannot be combined with claim: false) to return a compact inline snapshot within the 8 MiB MCP output budget."
+        description = "Open a new Chrome tab to the specified URL (use 'about:blank' for a blank tab) and optionally claim a control lease. Set includeSnapshot to true (cannot be combined with claim: false) to return a compact inline snapshot (to help keep output inline under 10 KiB) within the 8 MiB MCP output budget."
     )]
     pub async fn browser_tab_open(
         &self,
@@ -118,13 +135,7 @@ impl McpServer {
             || build_tab_open_input(&params).map(CommandRequest::BrowserTabOpen),
             context,
             |resp| match resp {
-                CommandResponse::BrowserTabOpen(mut output) => {
-                    // Defense-in-depth: never expose resumeCredential to MCP callers.
-                    if let Some(ref mut lease) = output.lease {
-                        lease.resume_credential = None;
-                    }
-                    to_json_call_result(&output)
-                }
+                CommandResponse::BrowserTabOpen(output) => format_tab_open_result(output),
                 other => unexpected_response("browser_tab_open", &other),
             },
         )
@@ -199,7 +210,7 @@ impl McpServer {
     /// Capture an accessibility and DOM snapshot of a controlled tab.
     #[tool(
         name = "browser_snapshot",
-        description = "Capture an accessibility and DOM snapshot of a controlled Chrome tab with fenced @eN element references and untrusted content provenance metadata. Set compact to true to omit redundant refs entries (emitting refs: []) and skip unused box measurements. Prefer compact: true (and interactiveOnly: true on prose-heavy pages) to keep output inline under 10 KiB."
+        description = "Capture an accessibility and DOM snapshot of a controlled Chrome tab with fenced @eN element references and untrusted content provenance metadata. Set compact to true to omit redundant refs entries (emitting refs: []) and skip unused box measurements. Prefer compact: true (and interactiveOnly: true on prose-heavy pages) to help keep output inline under 10 KiB."
     )]
     pub async fn browser_snapshot(
         &self,

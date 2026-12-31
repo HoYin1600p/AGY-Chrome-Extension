@@ -108,6 +108,7 @@ function buildBindingTuple(
   options: CreateM4GateOptions,
   clientSessionId: string,
   input: M4GateCheckInput,
+  policyRev: number,
   lazyLabel?: string,
 ): ApprovalBindingTuple {
   return {
@@ -125,12 +126,10 @@ function buildBindingTuple(
     normalizedParamsHash: input.normalizedParamsHash,
     resolvedTargets: input.resolvedTargets.map((t, idx) => ({
       ...t,
-      ...(idx === 0 && lazyLabel !== undefined && t.label === undefined
-        ? { label: lazyLabel }
-        : {}),
+      ...(idx === 0 && lazyLabel !== undefined ? { label: lazyLabel } : {}),
       ancestorFrameDeps: t.ancestorFrameDeps.map((d) => ({ ...d })),
     })),
-    policyRev: options.policyEngine.getPolicyRevision(),
+    policyRev,
   };
 }
 
@@ -193,20 +192,113 @@ export function createM4Gate(options: CreateM4GateOptions): M4GatePort {
     async checkOrConsume(
       input: M4GateCheckInput,
     ): Promise<
-      | { readonly ok: true; readonly approvalConsumed: boolean }
+      | {
+          readonly ok: true;
+          readonly approvalConsumed: boolean;
+          readonly resolvedLazyLabel?: string;
+        }
       | { readonly ok: false; readonly error: ProtocolError }
     > {
+      // Fail closed if single-target-only resolveLazyHumanLabel is misapplied.
+      if (input.resolveLazyHumanLabel && input.resolvedTargets.length !== 1) {
+        return {
+          ok: false,
+          error: makeProtocolError(
+            "INTERNAL_ERROR",
+            "resolveLazyHumanLabel requires exactly one resolved target.",
+            "not_started",
+            false,
+          ),
+        };
+      }
+
+      const evaluatePolicy = () =>
+        options.policyEngine.evaluateCommand({
+          commandName: input.commandName,
+          context: input.context,
+          url: input.origin,
+          targetOrigins: input.targetOrigins,
+          sensitive: input.sensitive,
+          textInsertingKey: input.textInsertingKey,
+          takeover: input.takeover,
+          closeTab: input.closeTab,
+        });
+
+      const authorityChangedError = (): ProtocolError =>
+        options.policyEngine.isPaused()
+          ? makeProtocolError(
+              "PAUSED_BY_USER",
+              options.policyEngine.isEmergencyStopLatched()
+                ? "Browser automation is stopped by emergency stop."
+                : "Browser automation is paused by the user.",
+              "not_started",
+              false,
+            )
+          : makeProtocolError(
+              "APPROVAL_INVALIDATED",
+              "Global authority state changed while resolving approval details.",
+              "not_started",
+              true,
+            );
+
+      const resolveWithFences = async (
+        isGrantCreation: boolean,
+      ): Promise<
+        | {
+            readonly kind: "proceed";
+            readonly lazyLabel: string | undefined;
+            readonly capturedPolicyRev: number;
+            readonly capturedAuthorityEpoch: number;
+            readonly pendingReason?: string;
+          }
+        | { readonly kind: "allow"; readonly lazyLabel: string | undefined }
+        | { readonly kind: "deny"; readonly error: ProtocolError }
+      > => {
+        const capturedPolicyRev = options.policyEngine.getPolicyRevision();
+        const capturedAuthorityEpoch = options.policyEngine.getGlobalAuthorityEpoch();
+        if (!input.resolveLazyHumanLabel) {
+          return {
+            kind: "proceed",
+            lazyLabel: undefined,
+            capturedPolicyRev,
+            capturedAuthorityEpoch,
+          };
+        }
+        const lazyLabel = await input.resolveLazyHumanLabel();
+        if (options.policyEngine.getGlobalAuthorityEpoch() !== capturedAuthorityEpoch) {
+          return { kind: "deny", error: authorityChangedError() };
+        }
+        const postDecision = evaluatePolicy();
+        if (postDecision.outcome === "deny") {
+          return { kind: "deny", error: postDecision.error };
+        }
+        if (isGrantCreation && postDecision.outcome === "allow") {
+          return { kind: "allow", lazyLabel };
+        }
+        if (options.policyEngine.getPolicyRevision() !== capturedPolicyRev) {
+          return {
+            kind: "deny",
+            error: makeProtocolError(
+              "APPROVAL_INVALIDATED",
+              "Policy revision changed while resolving approval details.",
+              "not_started",
+              true,
+            ),
+          };
+        }
+        return {
+          kind: "proceed",
+          lazyLabel,
+          capturedPolicyRev,
+          capturedAuthorityEpoch,
+          ...(postDecision.outcome === "require_approval"
+            ? { pendingReason: postDecision.reason }
+            : {}),
+        };
+      };
+
       // 1. Always enforce hard policy blocks, pause/stop, and upload root requirements first.
-      const decision = options.policyEngine.evaluateCommand({
-        commandName: input.commandName,
-        context: input.context,
-        url: input.origin,
-        targetOrigins: input.targetOrigins,
-        sensitive: input.sensitive,
-        textInsertingKey: input.textInsertingKey,
-        takeover: input.takeover,
-        closeTab: input.closeTab,
-      });
+      const decision = evaluatePolicy();
 
       if (decision.outcome === "deny") {
         return { ok: false, error: decision.error };
@@ -217,10 +309,26 @@ export function createM4Gate(options: CreateM4GateOptions): M4GatePort {
         if (!requester.clientSessionId) {
           return { ok: false, error: missingRequesterError() };
         }
-        const lazyLabel = input.resolveLazyHumanLabel
-          ? await input.resolveLazyHumanLabel()
-          : undefined;
-        const binding = buildBindingTuple(options, requester.clientSessionId, input, lazyLabel);
+        const resolved = await resolveWithFences(false);
+        if (resolved.kind === "deny") {
+          return { ok: false, error: resolved.error };
+        }
+        if (resolved.kind === "allow") {
+          return {
+            ok: true,
+            approvalConsumed: false,
+            ...(resolved.lazyLabel !== undefined
+              ? { resolvedLazyLabel: resolved.lazyLabel }
+              : {}),
+          };
+        }
+        const binding = buildBindingTuple(
+          options,
+          requester.clientSessionId,
+          input,
+          resolved.capturedPolicyRev,
+          resolved.lazyLabel,
+        );
         const consumed = await options.approvalStore.consume({
           continuation,
           binding,
@@ -228,7 +336,13 @@ export function createM4Gate(options: CreateM4GateOptions): M4GatePort {
         if (!consumed.ok) {
           return { ok: false, error: consumed.error };
         }
-        return { ok: true, approvalConsumed: true };
+        return {
+          ok: true,
+          approvalConsumed: true,
+          ...(resolved.lazyLabel !== undefined
+            ? { resolvedLazyLabel: resolved.lazyLabel }
+            : {}),
+        };
       }
 
       // 3. No continuation supplied: allow if policy allows.
@@ -240,25 +354,45 @@ export function createM4Gate(options: CreateM4GateOptions): M4GatePort {
       if (!requester.clientSessionId) {
         return { ok: false, error: missingRequesterError() };
       }
-      const lazyLabel = input.resolveLazyHumanLabel
-        ? await input.resolveLazyHumanLabel()
-        : undefined;
-      const binding = buildBindingTuple(options, requester.clientSessionId, input, lazyLabel);
+      const resolved = await resolveWithFences(true);
+      if (resolved.kind === "deny") {
+        return { ok: false, error: resolved.error };
+      }
+      if (resolved.kind === "allow") {
+        return {
+          ok: true,
+          approvalConsumed: false,
+          ...(resolved.lazyLabel !== undefined
+            ? { resolvedLazyLabel: resolved.lazyLabel }
+            : {}),
+        };
+      }
+      const effectiveLabel = resolved.lazyLabel ?? input.resolvedTargets[0]?.label;
+      const detailsPayload = input.buildHumanDetails
+        ? input.buildHumanDetails(effectiveLabel)
+        : { humanDetails: input.humanDetails, redactedSummary: input.redactedSummary };
+      const binding = buildBindingTuple(
+        options,
+        requester.clientSessionId,
+        input,
+        resolved.capturedPolicyRev,
+        resolved.lazyLabel,
+      );
       const approvalStoreWithEpoch: ApprovalStoreWithAuthorityEpoch = options.approvalStore;
       const grant = await approvalStoreWithEpoch.createGrant({
         context: input.context,
         binding,
-        humanDetails: input.humanDetails,
-        redactedSummary: input.redactedSummary,
+        humanDetails: detailsPayload.humanDetails,
+        redactedSummary: detailsPayload.redactedSummary,
         ttlMs: options.ttlMs,
-        createdAuthorityEpoch: options.policyEngine.getGlobalAuthorityEpoch(),
+        createdAuthorityEpoch: resolved.capturedAuthorityEpoch,
       });
 
       const pendingErr = buildApprovalPendingError(
         grant.approvalId,
         grant.operationId,
         grant.expiresAtMs,
-        decision.reason,
+        resolved.pendingReason ?? decision.reason,
       );
       return { ok: false, error: pendingErr.protocolError };
     },

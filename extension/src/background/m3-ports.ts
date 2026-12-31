@@ -277,7 +277,7 @@ export interface StrictViewportMetrics {
   readonly viewportHeight: number;
   readonly pageX: number;
   readonly pageY: number;
-  /** Optional; mutation targeting no longer requires DPR. */
+  /** Optional; M2 removes the DPR evaluation from `getStrictViewport` (until then the resolver still evaluates DPR). */
   readonly devicePixelRatio?: number;
   readonly zoom: number;
 }
@@ -570,6 +570,7 @@ export interface ActionTargetResolverPort {
   ): PinnedRefIdentity;
   isFrameAndAncestorsAllowedById(tabId: number, frameId: string): boolean;
   hasFrameTree?(tabId: number): boolean;
+  /** Returns `true` only when a non-empty ref map is published for `(currentAttachmentGeneration, docGen)`. Absent means unknown; callers keep conservative behavior. */
   hasPublishedRefsForDoc?(tabId: number, docGen: DocumentGeneration): boolean;
   markUnprepared?(tabId: number): void;
   getRootFrameId?(tabId: number): string | undefined;
