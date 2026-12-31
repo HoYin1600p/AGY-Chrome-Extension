@@ -26,7 +26,6 @@ import { MinPolicy, PolicyError, makeProtocolError } from "../min-policy.js";
 import { computeNormalizedParamsHash } from "../policy-engine.js";
 import {
   INLINE_SNAPSHOT_MAX_NODES,
-  INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES,
   INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS,
   INLINE_SPILL_CUTOFF_BYTES,
   INLINE_TARGET_RESPONSE_BYTES,
@@ -748,7 +747,7 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
     expect(await run()).toEqual({ snapshotSkippedReason: "output_budget_exceeded" });
     expect(published).not.toHaveBeenCalled();
 
-    // Happy path commits publish() with conservative double-escape budget
+    // Happy path commits publish() with exact double-escape budget
     (baseDeps.targetResolver.captureSnapshot as ReturnType<typeof vi.fn>).mockClear();
     captureBehavior = async () => ({
       snapshot: makeSnapshot(),
@@ -758,7 +757,6 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
     const ok = await run();
     expect("snapshot" in ok).toBe(true);
     expect(published).toHaveBeenCalledTimes(1);
-    expect(INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES).toBe(8_192);
     expect(INLINE_TARGET_RESPONSE_BYTES).toBe(9_472);
     expect(INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS).toBe(160);
     expect(baseDeps.targetResolver.captureSnapshot).toHaveBeenCalledWith(
@@ -768,6 +766,7 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
         compact: true,
         maxNodes: INLINE_SNAPSHOT_MAX_NODES,
         maxSerializedContentBytes: expect.any(Number),
+        doubleEscapeBudget: true,
         maxStaticTextChars: 160,
         inlineFallbackInteractive: true,
         deferPublish: true,
@@ -776,11 +775,10 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
       cdp.port,
     );
     const happyOpts = (baseDeps.targetResolver.captureSnapshot as ReturnType<typeof vi.fn>).mock
-      .calls[0]?.[2] as { maxSerializedContentBytes: number };
-    expect(happyOpts.maxSerializedContentBytes).toBeGreaterThan(0);
-    expect(happyOpts.maxSerializedContentBytes).toBeLessThan(
-      INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES,
-    );
+      .calls[0]?.[2] as { maxSerializedContentBytes: number; doubleEscapeBudget: boolean };
+    expect(happyOpts.doubleEscapeBudget).toBe(true);
+    expect(happyOpts.maxSerializedContentBytes).toBeGreaterThan(7_500);
+    expect(happyOpts.maxSerializedContentBytes).toBeLessThan(INLINE_TARGET_RESPONSE_BYTES);
   });
 
   it("shrinks adaptive inner budget for 2,048-char title/URL and deduplicates back-to-back tabs.get when !acquireNormalLane", async () => {
@@ -1145,6 +1143,118 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
     if ("snapshot" in outcome) {
       expect(outcome.snapshot.truncated).toBe(true);
       expect(outcome.snapshot.content.content.length).toBeGreaterThan(0);
+      const inner = JSON.stringify({
+        v: 1,
+        kind: "response",
+        id: "00000000-0000-4000-8000-000000000000",
+        body: {
+          status: "ok",
+          result: {
+            tool: "browser_action",
+            data: {
+              tabId: 10,
+              delta: {
+                documentGeneration: "1",
+                runtimeState: IDLE_STATE,
+                summary: "Clicked",
+                title: outcome.snapshot.title,
+                titleTruncated: outcome.snapshot.titleTruncated,
+                url: outcome.snapshot.url,
+                urlTruncated: outcome.snapshot.urlTruncated,
+                attachmentGeneration: "1",
+                snapshot: outcome.snapshot,
+                snapshotSettled: outcome.snapshotSettled,
+              },
+            },
+          },
+        },
+      });
+      const mcpBytes = new TextEncoder().encode(
+        JSON.stringify({ content: [{ type: "text", text: inner }], isError: false }),
+      ).byteLength;
+      expect(mcpBytes).toBeLessThanOrEqual(INLINE_SPILL_CUTOFF_BYTES);
+    }
+  });
+
+  it("fits > 7,500 B of plain prose inline in a single real TargetResolver pass within 10,240 B", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const proseNodes = Array.from({ length: 120 }, (_, i) => ({
+      nodeId: `p-${i + 1}`,
+      backendDOMNodeId: 2_000 + i,
+      role: { value: "StaticText" },
+      name: { value: `Paragraph ${i + 1} explains DNS routing and caching clearly with plain words.` },
+      frameId: "root",
+      childIds: [],
+    }));
+    const cdp = makeFakeCdpPort(async (_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/prose` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/prose`, title: "Prose" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return { root: { nodeId: 1, backendNodeId: 1, nodeName: "#document", children: [] } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              nodeId: "r",
+              role: { value: "RootWebArea" },
+              name: { value: "Prose" },
+              frameId: "root",
+              childIds: proseNodes.map((n) => n.nodeId),
+            },
+            ...proseNodes,
+          ],
+        };
+      }
+      return {};
+    });
+    cdp.setAttached(10, "1");
+    await policy.updateAttachmentGeneration(10, "1");
+
+    const resolver = new TargetResolver({
+      debuggerTransport: cdp.port,
+      policy,
+      storage: createMemoryStorage(),
+      redactor: defaultRedactor,
+    });
+    const captureSpy = vi.spyOn(resolver, "captureSnapshot");
+
+    const outcome = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        tabsApi: {
+          get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/prose`, title: "Prose" })),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+        targetResolver: resolver,
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        now: () => 1_000,
+        redactor: defaultRedactor,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/prose`,
+      title: "Prose",
+      runtimeState: IDLE_STATE,
+      skipSnapshotSettle: true,
+    });
+
+    expect(captureSpy).toHaveBeenCalledTimes(1);
+    expect("snapshot" in outcome).toBe(true);
+    if ("snapshot" in outcome) {
+      const contentBytes = new TextEncoder().encode(outcome.snapshot.content.content).byteLength;
+      expect(contentBytes).toBeGreaterThan(7_500);
       const inner = JSON.stringify({
         v: 1,
         kind: "response",
@@ -1735,5 +1845,66 @@ describe("buildPostActionDelta, dialog, wait, and upload integration", () => {
     expect(delta.summary).toBe("Clicked (left)");
     expect(delta.snapshotSkippedReason).toBe("deadline_insufficient");
     expect("snapshot" in delta).toBe(false);
+  });
+
+  it("re-truncates inline snapshot url and title after re-redaction so masks cannot exceed 2,048 chars", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({}));
+    cdp.setAttached(10, "1");
+    await policy.updateAttachmentGeneration(10, "1");
+
+    const urlBase = `${ORIGIN_A}/${"a".repeat(2048 - ORIGIN_A.length - 1 - 8)}`;
+    const rawUrl = `${urlBase}?token=x`;
+    const rawTitle = `${"t".repeat(2048 - 8)} token=x`;
+    expect(rawUrl.length).toBe(2048);
+    expect(rawTitle.length).toBe(2048);
+
+    const outcome = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        tabsApi: {
+          get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/page`, title: "Page" })),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+        targetResolver: {
+          captureSnapshot: vi.fn(async () => ({
+            snapshot: makeSnapshot({
+              url: rawUrl,
+              urlTruncated: false,
+              title: rawTitle,
+              titleTruncated: false,
+              content: { origin: ORIGIN_A, boundary: "b", content: "ok" },
+            }),
+            visibleRefs: [],
+            publish: vi.fn(() => true),
+          })),
+          getTabNavRevision: vi.fn(() => 0),
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        redactor: defaultRedactor,
+        now: () => 1_000,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: 5_000,
+      signal: new AbortController().signal,
+      summary: "Navigated",
+      url: `${ORIGIN_A}/page`,
+      title: "Page",
+      runtimeState: IDLE_STATE,
+      skipSnapshotSettle: true,
+    });
+
+    expect("snapshot" in outcome).toBe(true);
+    if ("snapshot" in outcome) {
+      expect(outcome.snapshot.url.length).toBeLessThanOrEqual(2048);
+      expect(outcome.snapshot.title.length).toBeLessThanOrEqual(2048);
+      expect(outcome.snapshot.urlTruncated).toBe(true);
+      expect(outcome.snapshot.titleTruncated).toBe(true);
+    }
   });
 });

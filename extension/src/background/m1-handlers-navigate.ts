@@ -296,7 +296,10 @@ async function finalizeNavigateResult(
     deps.targetResolver.onDocumentNavigated(params.tabId);
   }
 
-  const title = updatedTab.title ?? "";
+  let url = finalRawUrl;
+  let urlTruncated: boolean | undefined;
+  let title = updatedTab.title ?? "";
+  let titleTruncated: boolean | undefined;
   const summary = `Navigated (${params.action}) to ${finalRawUrl}`;
   const runtimeState = buildTabRuntimeState(deps, params.tabId);
   let snapshot: SnapshotOutput | undefined;
@@ -352,6 +355,10 @@ async function finalizeNavigateResult(
       if ("snapshot" in outcome) {
         snapshot = outcome.snapshot;
         snapshotSettled = outcome.snapshotSettled;
+        url = outcome.snapshot.url;
+        urlTruncated = outcome.snapshot.urlTruncated;
+        title = outcome.snapshot.title;
+        titleTruncated = outcome.snapshot.titleTruncated;
       } else {
         snapshotSkippedReason = outcome.snapshotSkippedReason;
       }
@@ -366,8 +373,10 @@ async function finalizeNavigateResult(
       deps.debuggerTransport.getAttachmentGeneration(params.tabId) ??
       null,
     documentGeneration,
-    url: finalRawUrl,
+    url,
+    urlTruncated,
     title,
+    titleTruncated,
     focusedRef: null,
     runtimeState: buildTabRuntimeState(deps, params.tabId),
     dialog: null,

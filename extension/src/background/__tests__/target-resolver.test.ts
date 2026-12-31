@@ -13711,4 +13711,186 @@ describe("TargetResolver", () => {
     expect(content.trimEnd().split("\n").pop()).not.toMatch(/^# frame /);
     resolver.dispose();
   });
+
+  it("OPT-1b: suppresses ancestor-covered StaticText in card links, marks seenBackendIds, and preserves uncovered siblings", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/cards` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/cards`, title: "Cards" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 2,
+                nodeType: 1,
+                nodeName: "BODY",
+                children: [
+                  {
+                    nodeId: 3,
+                    nodeType: 1,
+                    nodeName: "DIV",
+                    shadowRoots: [
+                      {
+                        nodeId: 4,
+                        shadowRootType: "open",
+                        children: [
+                          {
+                            nodeId: 5,
+                            backendNodeId: 8003,
+                            nodeType: 1,
+                            nodeName: "DIV",
+                            attributes: ["role", "heading"],
+                            children: [
+                              { nodeId: 6, nodeType: 3, nodeValue: "The root zone is the top level." },
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return {
+          model: {
+            content: [0, 0, 200, 24, 200, 24, 0, 24],
+            border: [0, 0, 200, 24, 200, 24, 0, 24],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              nodeId: "r",
+              role: { value: "RootWebArea" },
+              name: { value: "Cards" },
+              childIds: ["card", "sibling"],
+            },
+            {
+              nodeId: "card",
+              role: { value: "link" },
+              name: { value: "The DNS Root Zone The root zone is the top level." },
+              backendDOMNodeId: 8001,
+              childIds: ["card-h", "card-p"],
+            },
+            {
+              nodeId: "card-h",
+              role: { value: "heading" },
+              name: { value: "The DNS Root Zone" },
+              backendDOMNodeId: 8002,
+              childIds: ["card-h-t"],
+            },
+            {
+              nodeId: "card-h-t",
+              role: { value: "StaticText" },
+              name: { value: "The DNS Root Zone" },
+            },
+            {
+              nodeId: "card-p",
+              role: { value: "paragraph" },
+              name: { value: "" },
+              childIds: ["card-t"],
+            },
+            {
+              nodeId: "card-t",
+              role: { value: "StaticText" },
+              name: { value: "The root zone is the top level." },
+              backendDOMNodeId: 8003,
+            },
+            {
+              nodeId: "sibling",
+              role: { value: "StaticText" },
+              name: { value: "Uncovered sibling note." },
+              backendDOMNodeId: 8004,
+            },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const { snapshot } = await resolver.captureSnapshot(1444, "1", { compact: true });
+    const text = snapshot.content.content;
+    expect(text).toContain('[@e1] link "The DNS Root Zone The root zone is the top level."');
+    expect(text).toContain('[@e2] heading "The DNS Root Zone"');
+    expect(text).not.toContain('StaticText "The root zone is the top level."');
+    expect(text).not.toContain('StaticText "The DNS Root Zone"');
+    // Uncovered sibling StaticText is preserved.
+    expect(text).toContain('StaticText "Uncovered sibling note."');
+    // Backend node 8003 was marked seen during suppression, so shadow fallback omits it.
+    expect(text).not.toContain("[shadow]");
+    resolver.dispose();
+  });
+
+  it("OPT-2b: enforces exact double-escaped MCP byte budget when doubleEscapeBudget is true", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const linkNodes = Array.from({ length: 120 }, (_, i) => ({
+      nodeId: `l-${i}`,
+      role: { value: "link" },
+      name: { value: i % 2 === 0 ? 'A "q"' : "B\\C" },
+      backendDOMNodeId: 8500 + i,
+    }));
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/dbl` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/dbl`, title: "Dbl" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return { root: { nodeId: 1, nodeType: 9, nodeName: "#document", children: [] } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              nodeId: "r",
+              role: { value: "RootWebArea" },
+              name: { value: "Dbl" },
+              childIds: linkNodes.map((n) => n.nodeId),
+            },
+            ...linkNodes,
+          ],
+        };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const limit = 1_200;
+    const { snapshot, visibleRefs } = await resolver.captureSnapshot(1445, "1", {
+      compact: true,
+      maxSerializedContentBytes: limit,
+      doubleEscapeBudget: true,
+    });
+    const encoder = new TextEncoder();
+    const wrapMcpBytes = (text: string): number =>
+      encoder.encode(
+        JSON.stringify({
+          content: [{ type: "text", text: JSON.stringify({ content: text }) }],
+        }),
+      ).byteLength;
+    const actualDoubleEscaped = wrapMcpBytes(snapshot.content.content) - wrapMcpBytes("");
+    expect(snapshot.truncated).toBe(true);
+    expect(actualDoubleEscaped).toBeLessThanOrEqual(limit);
+    // Single-line overshoot should be tiny (exact accounting, not ~1.3x pessimistic).
+    expect(actualDoubleEscaped).toBeGreaterThan(limit - 100);
+    const refLines = snapshot.content.content.split("\n").filter((l) => l.includes("[@e"));
+    expect(refLines.length).toBe(visibleRefs.length);
+    resolver.dispose();
+  });
 });

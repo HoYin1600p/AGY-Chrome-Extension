@@ -19,7 +19,7 @@
 - **Flatpak** packages on Linux (sandboxing blocks direct Native Messaging host access)
 - **WSL-to-Windows** cross-environment bridging (run Chrome, `agy-chrome`, and Antigravity inside the same OS environment)
 
-> **v0.1.0 platform status:** CI release archives cover **Windows, macOS, and Linux (`x64` & `arm64`)**. Live Chrome for Testing 154 E2E (**44/44**) is verified on **Windows x64** (`x86_64-pc-windows-msvc`); macOS and Linux live runtime testing is follow-up/community verification.
+> **v0.1.5 platform status:** CI release archives cover **Windows, macOS, and Linux (`x64` & `arm64`)**. Live Chrome for Testing 154 E2E (**44/44**) is verified on **Windows x64** (`x86_64-pc-windows-msvc`; Checks 45–47 syntax-verified pending live CfT run); macOS and Linux live runtime testing is follow-up/community verification.
 
 > **Chrome 137+ note:** Branded Google Chrome removed the `--load-extension` CLI flag, so automated dev/test runs use Chrome for Testing, Chromium, or Brave. Manual **Load unpacked** via `chrome://extensions` continues to work on all supported browsers.
 
@@ -58,7 +58,7 @@ Release archives cover **Windows, macOS, and Linux (`x64` & `arm64`)** along wit
 
 **Windows (PowerShell):**
 ```powershell
-Get-FileHash .\agy-chrome-0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-FileHash .\agy-chrome-0.1.5-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -81,7 +81,7 @@ Extract the binary into the versioned directory, then run **one CLI command** pa
 
 **Windows (PowerShell):**
 ```powershell
-$ver = "0.1.0"
+$ver = "0.1.5"
 $dest = "$env:LOCALAPPDATA\agy-chrome\bin\$ver"
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 Expand-Archive -Path ".\agy-chrome-$ver-x86_64-pc-windows-msvc.zip" -DestinationPath $dest -Force
@@ -90,7 +90,7 @@ Expand-Archive -Path ".\agy-chrome-$ver-x86_64-pc-windows-msvc.zip" -Destination
 
 **macOS / Linux:**
 ```sh
-VER="0.1.0"
+VER="0.1.5"
 DEST="$HOME/.agy-chrome/bin/$VER"
 mkdir -p "$DEST"
 tar -xzf "agy-chrome-${VER}-<target-triple>.tar.gz" -C "$DEST"
@@ -107,7 +107,7 @@ Open the extension Popup or Side Panel in Chrome to complete onboarding and conf
 ## Step 3: Install the Antigravity Plugin (`agy-chrome-control`)
 
 1. **Make `agy-chrome` reachable by Antigravity:**
-   - Either add the versioned binary directory (e.g., `%LOCALAPPDATA%\agy-chrome\bin\0.1.0` on Windows or `~/.agy-chrome/bin/0.1.0` on macOS/Linux) to your `PATH` (or symlink/copy `agy-chrome` onto `PATH`),
+   - Either add the versioned binary directory (e.g., `%LOCALAPPDATA%\agy-chrome\bin\0.1.5` on Windows or `~/.agy-chrome/bin/0.1.5` on macOS/Linux) to your `PATH` (or symlink/copy `agy-chrome` onto `PATH`),
    - Or edit `mcp_config.json` inside the installed plugin folder and set `"command"` to the full path of the versioned `agy-chrome` binary.
 2. **Install the plugin bundle:** Copy `plugins/agy-chrome-control/` (or extract `agy-chrome-control-plugin-<version>.zip`) into your Antigravity plugins directory:
    - **macOS / Linux:** `~/.gemini/config/plugins/agy-chrome-control/`

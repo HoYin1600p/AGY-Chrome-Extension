@@ -107,13 +107,27 @@ export function classifyFallbackPriority(
   };
 }
 
+/**
+ * Exact UTF-8 byte length occupied by `text` inside the inner JSON string
+ * after a second `JSON.stringify` pass (matching the MCP `CallToolResult`
+ * text-block wrapper).
+ */
+export function doubleEscapedInnerBytes(text: string): number {
+  const inner = JSON.stringify(text).slice(1, -1);
+  return Math.max(0, utf8ByteLength(JSON.stringify(inner)) - 2);
+}
+
 export function computeLineExtraBytes(
   hasExistingLines: boolean,
   text: string,
   useJsonEscaping: boolean,
+  doubleEscape = false,
 ): number {
   if (!useJsonEscaping) {
     return (hasExistingLines ? 1 : 0) + utf8ByteLength(text);
+  }
+  if (doubleEscape) {
+    return (hasExistingLines ? 3 : 0) + doubleEscapedInnerBytes(text);
   }
   const escapedLineBytes = Math.max(0, utf8ByteLength(JSON.stringify(text)) - 2);
   return (hasExistingLines ? 2 : 0) + escapedLineBytes;
@@ -134,6 +148,7 @@ export function planFallbackEmission(input: {
   lineCount: number;
   byteLimit: number;
   useJsonEscaping: boolean;
+  doubleEscape?: boolean;
   lastEmittedFrameId: string | null;
   frameId: string;
   frameOrigin: string;
@@ -147,10 +162,20 @@ export function planFallbackEmission(input: {
   let totalExtraBytes = 0;
   let lineCount = input.lineCount;
   if (headerLine !== null) {
-    totalExtraBytes += computeLineExtraBytes(lineCount > 0, headerLine, input.useJsonEscaping);
+    totalExtraBytes += computeLineExtraBytes(
+      lineCount > 0,
+      headerLine,
+      input.useJsonEscaping,
+      input.doubleEscape === true,
+    );
     lineCount += 1;
   }
-  totalExtraBytes += computeLineExtraBytes(lineCount > 0, input.nodeLine, input.useJsonEscaping);
+  totalExtraBytes += computeLineExtraBytes(
+    lineCount > 0,
+    input.nodeLine,
+    input.useJsonEscaping,
+    input.doubleEscape === true,
+  );
   return {
     fits: input.currentBytes + totalExtraBytes <= input.byteLimit,
     headerLine,

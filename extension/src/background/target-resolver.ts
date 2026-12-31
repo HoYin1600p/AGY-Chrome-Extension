@@ -60,6 +60,7 @@ import {
   hasSensitiveAutocomplete,
   isSensitiveInputAttrs,
 } from "./sensitive-input.js";
+import { shouldSuppressCoveredStaticText } from "./snapshot-ax-covered.js";
 import {
   type AxPruneNodeLike,
   LAYOUT_TABLE_ROLES,
@@ -70,6 +71,8 @@ import {
 } from "./snapshot-ax-prune.js";
 import {
   classifyFallbackPriority,
+  computeLineExtraBytes,
+  doubleEscapedInnerBytes,
   planFallbackEmission,
   shouldFlattenLayoutTableNode,
 } from "./snapshot-fallback.js";
@@ -258,6 +261,7 @@ export interface SnapshotCaptureOptions {
   reuseCachedIfPresent?: boolean | null;
   compact?: boolean | null;
   maxSerializedContentBytes?: number | null;
+  doubleEscapeBudget?: boolean;
   maxStaticTextChars?: number | null;
   inlineFallbackInteractive?: boolean;
   deferPublish?: boolean;
@@ -4749,6 +4753,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         options.maxSerializedContentBytes > 0
           ? Math.floor(options.maxSerializedContentBytes)
           : null;
+      const doubleEscapeBudget = options.doubleEscapeBudget === true;
       const includeHidden = options.includeHidden === true;
       const interactiveOnly = options.interactiveOnly === true;
       const maxStaticTextChars =
@@ -4990,14 +4995,13 @@ export class TargetResolver implements ActionTargetResolverPort {
       let fallbackTriggered = false;
 
       const effectiveContentByteLimit = maxSerializedContentBytes ?? MAX_SNAPSHOT_CONTENT_BYTES;
-      const lineExtraBytes = (text: string): number => {
-        if (maxSerializedContentBytes === null) {
-          return (lines.length > 0 ? 1 : 0) + utf8ByteLength(text);
-        }
-        // Account for JSON escaping inside `"content": "..."` and escaped `\\n` line joins.
-        const escapedLineBytes = Math.max(0, utf8ByteLength(JSON.stringify(text)) - 2);
-        return (lines.length > 0 ? 2 : 0) + escapedLineBytes;
-      };
+      const lineExtraBytes = (text: string): number =>
+        computeLineExtraBytes(
+          lines.length > 0,
+          text,
+          maxSerializedContentBytes !== null,
+          doubleEscapeBudget,
+        );
 
       const canPushLine = (text: string): boolean => {
         return contentBytes + lineExtraBytes(text) <= effectiveContentByteLimit;
@@ -5227,6 +5231,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           axNode: CdpAxNode,
           depth: number,
           inheritedFrameId: string,
+          suppressCoveredStaticText = false,
         ): Promise<void> => {
           throwIfAborted(signal);
           if (nodeBudgetExhausted || byteBudgetExhausted) return;
@@ -5287,7 +5292,16 @@ export class TargetResolver implements ActionTargetResolverPort {
           }
 
           let nextDepth = depth;
+          let childSuppress = suppressCoveredStaticText;
           if (!shouldSkipSelf && inRequestedFrame) {
+            const interactive = isInteractiveRole(lowerRole);
+            const semantic = isSemanticRefRole(lowerRole, name);
+            const assignRef = interactive || (!interactiveOnly && semantic);
+            if (suppressCoveredStaticText && role === "StaticText" && !isSensitiveNode && !assignRef) {
+              markSubtreeBackendIds(axNode);
+              return;
+            }
+
             if (depth > maxDepth) {
               depthLimited = true;
               return;
@@ -5302,9 +5316,6 @@ export class TargetResolver implements ActionTargetResolverPort {
               return;
             }
 
-            const interactive = isInteractiveRole(lowerRole);
-            const semantic = isSemanticRefRole(lowerRole, name);
-            const assignRef = interactive || (!interactiveOnly && semantic);
             const pruneCtx = {
               axById,
               rootFrameId: frameId,
@@ -5391,6 +5402,16 @@ export class TargetResolver implements ActionTargetResolverPort {
                 markSubtreeBackendIds(axNode);
                 return;
               }
+              childSuppress =
+                !interactiveOnly &&
+                shouldSuppressCoveredStaticText(
+                  axNode,
+                  role,
+                  name,
+                  isSensitiveNode,
+                  rawValueText,
+                  pruneCtx,
+                );
               nextDepth = depth + 1;
             } else if (isSensitiveNode) {
               markSubtreeBackendIds(axNode);
@@ -5402,7 +5423,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             for (const childId of axNode.childIds) {
               const child = axById.get(childId);
               if (!child) continue;
-              await visitAxNode(child, nextDepth, frameId);
+              await visitAxNode(child, nextDepth, frameId, childSuppress);
               if (nodeBudgetExhausted || byteBudgetExhausted) return;
             }
           }
@@ -5974,6 +5995,7 @@ export class TargetResolver implements ActionTargetResolverPort {
                 lineCount: fbLines.length,
                 byteLimit: effectiveContentByteLimit,
                 useJsonEscaping,
+                doubleEscape: doubleEscapeBudget,
                 lastEmittedFrameId: fbLastEmittedFrameId,
                 frameId,
                 frameOrigin: frameEntry.origin,
@@ -6198,7 +6220,9 @@ export class TargetResolver implements ActionTargetResolverPort {
       };
 
       const escapedInnerBytes = (text: string): number =>
-        Math.max(0, utf8ByteLength(JSON.stringify(text)) - 2);
+        doubleEscapeBudget
+          ? doubleEscapedInnerBytes(text)
+          : Math.max(0, utf8ByteLength(JSON.stringify(text)) - 2);
 
       let finalized = buildFinalContent(finalLines);
       if (
