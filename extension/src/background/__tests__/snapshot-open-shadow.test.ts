@@ -860,5 +860,56 @@ describe("snapshot-open-shadow", () => {
       visible: false,
       modalSearchIncomplete: true,
     });
+
+    // Candidate slotted via assignedSlot into an open modal dialog remains visible
+    // (composedParent follows assignedSlot before parentNode).
+    const slotModal = makeEl({ isModal: true });
+    const modalSlot = {
+      nodeType: 1,
+      parentNode: slotModal,
+      assignedSlot: null,
+      inert: false,
+      getAttribute: () => null,
+      matches: () => false,
+    };
+    const slottedTarget = {
+      nodeType: 1,
+      parentNode: makeEl(),
+      assignedSlot: modalSlot,
+      inert: false,
+      getAttribute: () => null,
+      checkVisibility: () => true,
+      matches: () => false,
+    };
+    const slotDoc = {
+      querySelectorAll: (sel: string) => {
+        if (sel === "dialog:modal") return [slotModal];
+        if (sel === "*") return [slotModal, modalSlot, slottedTarget];
+        return [];
+      },
+    };
+    expect(runProbe(slottedTarget, slotDoc)).toEqual({ visible: true });
+
+    // Duplicate same-name slots consume their bucket once (O(slots + lightChildren)).
+    const manyLight = Array.from({ length: 10 }, (_, i) => ({
+      nodeId: 900 + i,
+      nodeType: 1,
+      nodeName: "SPAN",
+      attributes: ["slot", "dup"],
+      children: [{ nodeId: 950 + i, nodeType: 3, nodeValue: `V${i}` }],
+    }));
+    const dupSlots = Array.from({ length: 10 }, (_, i) => ({
+      nodeId: 980 + i,
+      nodeType: 1,
+      nodeName: "SLOT",
+      attributes: ["name", "dup"],
+      children: [],
+    }));
+    const dupMap = buildShadowSlotOwnershipMap(
+      { nodeId: 999, nodeType: 11, shadowRootType: "open", children: dupSlots },
+      manyLight,
+    );
+    expect(dupMap.get(dupSlots[0]!)).toHaveLength(10);
+    expect(dupMap.get(dupSlots[1]!)).toEqual([]);
   });
 });

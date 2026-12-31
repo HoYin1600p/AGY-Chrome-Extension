@@ -51,6 +51,13 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
       return { visible: false };
     }
   }
+  var composedParent = function(node) {
+    if (!node) return null;
+    if (node.assignedSlot) return node.assignedSlot;
+    if (node.parentNode) return node.parentNode;
+    if (node.nodeType === 11 && node.host) return node.host;
+    return null;
+  };
   var cur = this;
   var steps = 0;
   while (cur && steps < 256) {
@@ -64,13 +71,7 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
         return { visible: false };
       }
     }
-    if (cur.parentNode) {
-      cur = cur.parentNode;
-    } else if (cur.nodeType === 11 && cur.host) {
-      cur = cur.host;
-    } else {
-      break;
-    }
+    cur = composedParent(cur);
   }
   if (cur && steps >= 256) {
     return { visible: false };
@@ -91,13 +92,7 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
     } catch (_e) {
       // Ignore nodes without selector matching support.
     }
-    if (selfModalCur.parentNode) {
-      selfModalCur = selfModalCur.parentNode;
-    } else if (selfModalCur.nodeType === 11 && selfModalCur.host) {
-      selfModalCur = selfModalCur.host;
-    } else {
-      break;
-    }
+    selfModalCur = composedParent(selfModalCur);
   }
   var modalSearchIncomplete = false;
   if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
@@ -123,7 +118,7 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
       if (!root || seenRoots.indexOf(root) !== -1) continue;
       if (root !== document && scannedShadowRoots >= MAX_MODAL_ROOTS) {
         modalSearchIncomplete = true;
-        continue;
+        break;
       }
       seenRoots.push(root);
       if (root !== document) {
@@ -184,13 +179,7 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
           insideModal = true;
           break;
         }
-        if (mCur.parentNode) {
-          mCur = mCur.parentNode;
-        } else if (mCur.nodeType === 11 && mCur.host) {
-          mCur = mCur.host;
-        } else {
-          break;
-        }
+        mCur = composedParent(mCur);
       }
       if (!insideModal) {
         return modalSearchIncomplete
@@ -906,6 +895,9 @@ export function buildShadowSlotOwnershipMap(
         }
       }
       ownership.set(node, assigned);
+      if (bucket) {
+        lightBySlotName.delete(slotName);
+      }
     }
     if (node.children) {
       for (const child of node.children) {

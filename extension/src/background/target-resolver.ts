@@ -5810,7 +5810,7 @@ export class TargetResolver implements ActionTargetResolverPort {
                       : 4;
                 pushLine(frameId, lineText, true, allocatedRef ?? undefined, priorityTier);
                 if (backendNodeId !== null) attemptEmittedBackendIds.add(backendNodeId);
-                if (!isSensitiveNode && domMatch !== undefined) {
+                if (assignRef && interactive && !isSensitiveNode && domMatch !== undefined) {
                   const hostInnerBtn = findIconButtonHostTarget(domMatch.node);
                   if (typeof hostInnerBtn?.backendNodeId === "number") {
                     attemptSuppressedBackendIds.add(hostInnerBtn.backendNodeId);
@@ -6782,7 +6782,7 @@ export class TargetResolver implements ActionTargetResolverPort {
                 const curPreorder = preorderSeq++;
                 frameLastPreorder.set(frameId, curPreorder);
                 const suppressedInnerBtn =
-                  !isSensitiveNode && domMatch !== undefined
+                  interactive && !isSensitiveNode && domMatch !== undefined
                     ? findIconButtonHostTarget(domMatch.node)
                     : null;
                 const suppressedInnerButtonBackendId =
@@ -6929,6 +6929,12 @@ export class TargetResolver implements ActionTargetResolverPort {
         };
 
         const emitCandidate = async (c: FallbackCandidate): Promise<boolean> => {
+          if (
+            c.suppressedInnerButtonBackendId !== undefined &&
+            fbAttemptEmittedBackendIds.has(c.suppressedInnerButtonBackendId)
+          ) {
+            return false;
+          }
           if (fbNodeCount >= maxNodes) {
             fbNodeBudgetExhausted = true;
             return false;

@@ -15985,4 +15985,141 @@ describe("TargetResolver", () => {
     expect(fb.snapshot.content.content).not.toContain("[shadow]");
     resolver.dispose();
   });
+
+  it("Round 5 H1: non-actionable *-BUTTON host retains AX-absent inner button, and Tier 2 inner shadow button suppresses Tier 4 host in fallback", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    let expandRedactor = false;
+    let redactCalls = 0;
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r5-h1` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r5-h1`, title: "R5H1" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              // (a) Non-actionable status *-BUTTON host MUST NOT suppress its inner button!
+              {
+                nodeId: 10,
+                backendNodeId: 9901,
+                nodeType: 1,
+                nodeName: "X-STATUS-BUTTON",
+                attributes: ["role", "status", "aria-label", "Ready"],
+                shadowRoots: [
+                  {
+                    nodeId: 11,
+                    nodeType: 11,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 12,
+                        backendNodeId: 9902,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-label", "Retry"],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // (b) Non-modal AX button host whose open-shadow dialog wraps its sole inner button:
+              // fallback emits inner button (Tier 2) before host (Tier 4), so host must be skipped.
+              {
+                nodeId: 20,
+                backendNodeId: 9903,
+                nodeType: 1,
+                nodeName: "X-WRAP-BUTTON",
+                attributes: ["role", "button", "aria-label", "Launch"],
+                shadowRoots: [
+                  {
+                    nodeId: 21,
+                    nodeType: 11,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 22,
+                        nodeType: 1,
+                        nodeName: "DIALOG",
+                        attributes: ["open", ""],
+                        children: [
+                          {
+                            nodeId: 23,
+                            backendNodeId: 9904,
+                            nodeType: 1,
+                            nodeName: "BUTTON",
+                            children: [{ nodeId: 24, nodeType: 3, nodeValue: "delete" }],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, name: { value: "R5H1" }, childIds: ["st", "wb"] },
+            { nodeId: "st", role: { value: "status" }, name: { value: "Ready" }, backendDOMNodeId: 9901 },
+            { nodeId: "wb", role: { value: "button" }, name: { value: "Launch" }, backendDOMNodeId: 9903 },
+          ],
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { border: [0, 0, 40, 40, 40, 40, 0, 40], content: [0, 0, 40, 40, 40, 40, 0, 40] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-r5-h1" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "object", value: { visible: true } } };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({
+      debuggerTransport: fake.port,
+      policy,
+      redactor: {
+        redactUrl: (u) => u,
+        redactText: (t) => t,
+        redactUntrusted: (w) => {
+          redactCalls += 1;
+          if (expandRedactor && redactCalls === 1) {
+            return { ...w, content: `${w.content} ${"Q".repeat(500)}` };
+          }
+          return w;
+        },
+      },
+    });
+
+    // Primary: non-actionable status host retains inner button (9902); actionable host (9903) suppresses inner (9904).
+    const primary = await resolver.captureSnapshot(1485, "1", { compact: true });
+    expect(primary.visibleRefs.map((r) => r.backendNodeId)).toContain(9902);
+    expect(primary.visibleRefs.map((r) => r.backendNodeId)).toContain(9903);
+    expect(primary.visibleRefs.map((r) => r.backendNodeId)).not.toContain(9904);
+
+    // Fallback: inner shadow button (9904) emitted as Tier 2 prevents Tier 4 host (9903) from duplicating.
+    expandRedactor = true;
+    redactCalls = 0;
+    const fb = await resolver.captureSnapshot(1485, "1", {
+      compact: true,
+      maxSerializedContentBytes: 280,
+      inlineFallbackInteractive: true,
+    });
+    expect(redactCalls).toBeGreaterThanOrEqual(2);
+    expect(fb.visibleRefs.map((r) => r.backendNodeId)).toContain(9902);
+    const wrapRefs = fb.visibleRefs.filter((r) => r.backendNodeId === 9903 || r.backendNodeId === 9904);
+    expect(wrapRefs).toHaveLength(1);
+    resolver.dispose();
+  });
 });
