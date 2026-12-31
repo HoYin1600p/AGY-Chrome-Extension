@@ -4,7 +4,6 @@ import { getDisplayTabUrl, validateTabUrls } from "./tab-handlers-helpers.js";
 import {
   type ActiveWaitContext,
   DIALOG_INTERRUPTED_SUMMARY,
-  WAIT_META_READ_CAP_MS,
   type WaitCondition,
   assertNotCancelled,
   isDialogInterrupted,
@@ -147,7 +146,11 @@ export async function waitForUrlCondition(
   });
 
   const isTerminated = (): boolean =>
-    isTimedOut() || signal.aborted || waitSignal.aborted || isDialogInterrupted(ctx);
+    isTimedOut() ||
+    signal.aborted ||
+    waitSignal.aborted ||
+    isDialogInterrupted(ctx) ||
+    ctx.remainingMs() <= 0;
 
   const checkUrl = (url: string | undefined): void => {
     if (!url || matchedUrl !== null || isTerminated()) return;
@@ -180,7 +183,7 @@ export async function waitForUrlCondition(
         deps.tabsApi,
         tabId,
         initialReadController.signal,
-        WAIT_META_READ_CAP_MS,
+        Math.max(0, ctx.remainingMs()),
         wallDeadlineAtMs,
         deps.now,
       ).then(
@@ -190,11 +193,11 @@ export async function waitForUrlCondition(
             abortWait(new DOMException("Lease lost", "AbortError"));
             return;
           }
-          const rawUrl = getDisplayTabUrl(readRes.tab, "");
+          const displayUrl = getDisplayTabUrl(readRes.tab, "");
           if (validateTabUrls(deps.policy, readRes.tab, true).ok) {
-            recordCachedMeta({ url: rawUrl, title: readRes.tab.title ?? "" });
+            recordCachedMeta({ url: displayUrl, title: readRes.tab.title ?? "" });
           }
-          checkUrl(rawUrl);
+          checkUrl(readRes.tab.url);
         },
         () => undefined,
       );
@@ -207,7 +210,7 @@ export async function waitForUrlCondition(
     if (isDialogInterrupted(ctx)) {
       return await makeResult(false, DIALOG_INTERRUPTED_SUMMARY);
     }
-    if (isTimedOut()) {
+    if (isTimedOut() || matchedUrl === null) {
       return await makeResult(false, 'Wait condition "url" timed out');
     }
     assertNotCancelled(ctx);

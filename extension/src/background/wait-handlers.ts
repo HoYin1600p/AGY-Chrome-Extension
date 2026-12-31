@@ -210,10 +210,11 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
         assertLeaseCurrent();
         // Record elapsed wait time BEFORE any optional post-wait snapshot capture.
         const elapsedMs = budget.elapsedMs();
-        // Post-satisfaction reads use caller signal + full command deadline (reply reserve)
-        // so cancellation during optional snapshot enrichment preserves confirmed results.
-        // Interrupted/timed-out unsatisfied waits abort immediately via waitController.signal.
-        const usePromptFallback = !satisfied && (timedOut || interruptedByDialog);
+        // Post-satisfaction and timeout reads use caller signal + bounded 500 ms cap +
+        // full command deadline (reply reserve) so confirmed results preserve enrichment
+        // and timed-out waits report current validated URL/title instead of stale pre-wait
+        // metadata. Dialog interruptions abort immediately via waitController.signal.
+        const usePromptFallback = !satisfied && interruptedByDialog;
         const resultMetaOptions = {
           signal: usePromptFallback ? waitController.signal : signal,
           capMs: WAIT_META_READ_CAP_MS,
@@ -370,6 +371,7 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
       try {
         if (condition.kind !== "dialog" && deps.dialogCoordinator.hasActiveDialog(tabId)) {
           interruptedByDialog = true;
+          waitController.abort(new DOMException("Dialog active", "AbortError"));
           return await makeResult(false, DIALOG_INTERRUPTED_SUMMARY);
         }
         if (signal.aborted) {
