@@ -16118,8 +16118,294 @@ describe("TargetResolver", () => {
     });
     expect(redactCalls).toBeGreaterThanOrEqual(2);
     expect(fb.visibleRefs.map((r) => r.backendNodeId)).toContain(9902);
-    const wrapRefs = fb.visibleRefs.filter((r) => r.backendNodeId === 9903 || r.backendNodeId === 9904);
-    expect(wrapRefs).toHaveLength(1);
+    const fbIds = fb.visibleRefs.map((r) => r.backendNodeId);
+    expect(fbIds).toContain(9904);
+    expect(fbIds).not.toContain(9903);
+    resolver.dispose();
+  });
+
+  it("Round 6 H1: fallback dedup sets are scoped per CDP session so root backendNodeId does not suppress OOPIF host", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    let redactCalls = 0;
+    const fake = createFakeCdpPort((target, method) => {
+      if (target.sessionId === "sess-r6-oopif") {
+        if (method === "Page.getFrameTree") {
+          return {
+            frameTree: {
+              frame: { id: "frame-r6-b", parentId: "root", url: `${ORIGIN_B}/r6-oopif` },
+            },
+          };
+        }
+        if (method === "DOM.getDocument") {
+          return {
+            root: {
+              nodeId: 1,
+              nodeType: 9,
+              nodeName: "#document",
+              children: [
+                {
+                  nodeId: 10,
+                  backendNodeId: 1002,
+                  nodeType: 1,
+                  nodeName: "X-OOPIF-BUTTON",
+                  attributes: ["role", "button", "aria-label", "Child Action"],
+                  shadowRoots: [
+                    {
+                      nodeId: 11,
+                      nodeType: 11,
+                      shadowRootType: "open",
+                      children: [
+                        {
+                          nodeId: 12,
+                          backendNodeId: 1001,
+                          nodeType: 1,
+                          nodeName: "BUTTON",
+                          children: [{ nodeId: 13, nodeType: 3, nodeValue: "Inner" }],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          };
+        }
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes: [
+              {
+                nodeId: "b-root",
+                role: { value: "RootWebArea" },
+                name: { value: "Child" },
+                frameId: "frame-r6-b",
+                childIds: ["b-host"],
+              },
+              {
+                nodeId: "b-host",
+                role: { value: "button" },
+                name: { value: "Child Action" },
+                frameId: "frame-r6-b",
+                backendDOMNodeId: 1002,
+              },
+            ],
+          };
+        }
+        if (method === "DOM.getBoxModel") {
+          return { model: { border: [10, 10, 110, 10, 110, 50, 10, 50], content: [10, 10, 110, 10, 110, 50, 10, 50] } };
+        }
+        if (method === "Page.getLayoutMetrics") {
+          return { cssLayoutViewport: { clientWidth: 200, clientHeight: 200 } };
+        }
+        if (method === "DOM.resolveNode") {
+          return { object: { objectId: "obj-r6-oopif" } };
+        }
+        if (method === "Runtime.callFunctionOn") {
+          return { result: { type: "object", value: { visible: true } } };
+        }
+        return {};
+      }
+
+      if (method === "Page.getFrameTree") {
+        return {
+          frameTree: {
+            frame: { id: "root", url: `${ORIGIN_A}/r6-h1` },
+            childFrames: [{ frame: { id: "frame-r6-b", parentId: "root", url: `${ORIGIN_B}/r6-oopif` } }],
+          },
+        };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r6-h1`, title: "R6H1" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 20,
+                backendNodeId: 1001,
+                nodeType: 1,
+                nodeName: "BUTTON",
+                attributes: ["aria-label", "Root Action"],
+              },
+              {
+                nodeId: 30,
+                backendNodeId: 2000,
+                nodeType: 1,
+                nodeName: "IFRAME",
+                frameId: "frame-r6-b",
+                attributes: ["src", `${ORIGIN_B}/r6-oopif`],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, name: { value: "R6H1" }, childIds: ["rb"] },
+            {
+              nodeId: "rb",
+              role: { value: "button" },
+              name: { value: "Root Action" },
+              backendDOMNodeId: 1001,
+            },
+          ],
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { border: [0, 0, 200, 0, 200, 200, 0, 200], content: [0, 0, 200, 0, 200, 200, 0, 200] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-r6-root" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "object", value: { visible: true } } };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({
+      debuggerTransport: fake.port,
+      policy,
+      redactor: {
+        redactUrl: (u) => u,
+        redactText: (t) => t,
+        redactUntrusted: (w) => {
+          redactCalls += 1;
+          if (redactCalls === 1) {
+            return { ...w, content: `${w.content} ${"Q".repeat(600)}` };
+          }
+          return w;
+        },
+      },
+    });
+
+    fake.emitEvent({
+      source: { tabId: 1486 },
+      method: "Target.attachedToTarget",
+      params: {
+        sessionId: "sess-r6-oopif",
+        targetInfo: { targetId: "frame-r6-b", type: "iframe", url: `${ORIGIN_B}/r6-oopif` },
+      },
+    });
+
+    const fb = await resolver.captureSnapshot(1486, "1", {
+      compact: true,
+      maxSerializedContentBytes: 360,
+      inlineFallbackInteractive: true,
+    });
+    expect(redactCalls).toBeGreaterThanOrEqual(2);
+    expect(fb.visibleRefs.some((r) => r.sessionId === null && r.backendNodeId === 1001)).toBe(true);
+    expect(fb.visibleRefs.some((r) => r.sessionId === "sess-r6-oopif" && r.backendNodeId === 1002)).toBe(true);
+    resolver.dispose();
+  });
+
+  it("Round 6 M1: context-only inner button with role=heading does not suppress actionable host in fallback", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    let redactCalls = 0;
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r6-m1` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r6-m1`, title: "R6M1" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 20,
+                backendNodeId: 9903,
+                nodeType: 1,
+                nodeName: "X-WRAP-BUTTON",
+                attributes: ["role", "button", "aria-label", "Launch"],
+                shadowRoots: [
+                  {
+                    nodeId: 21,
+                    nodeType: 11,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 22,
+                        nodeType: 1,
+                        nodeName: "DIALOG",
+                        attributes: ["open", ""],
+                        children: [
+                          {
+                            nodeId: 23,
+                            backendNodeId: 9904,
+                            nodeType: 1,
+                            nodeName: "BUTTON",
+                            attributes: ["role", "heading"],
+                            children: [{ nodeId: 24, nodeType: 3, nodeValue: "Title" }],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, name: { value: "R6M1" }, childIds: ["wb"] },
+            {
+              nodeId: "wb",
+              role: { value: "button" },
+              name: { value: "Launch" },
+              backendDOMNodeId: 9903,
+            },
+          ],
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { border: [0, 0, 40, 40, 40, 40, 0, 40], content: [0, 0, 40, 40, 40, 40, 0, 40] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-r6-m1" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "object", value: { visible: true } } };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({
+      debuggerTransport: fake.port,
+      policy,
+      redactor: {
+        redactUrl: (u) => u,
+        redactText: (t) => t,
+        redactUntrusted: (w) => {
+          redactCalls += 1;
+          if (redactCalls === 1) {
+            return { ...w, content: `${w.content} ${"Q".repeat(500)}` };
+          }
+          return w;
+        },
+      },
+    });
+
+    const fb = await resolver.captureSnapshot(1487, "1", {
+      compact: true,
+      maxSerializedContentBytes: 340,
+      inlineFallbackInteractive: true,
+    });
+    expect(redactCalls).toBeGreaterThanOrEqual(2);
+    expect(fb.snapshot.content.content).toContain('heading "Title"');
+    expect(fb.visibleRefs.map((r) => r.backendNodeId)).toContain(9903);
+    expect(fb.visibleRefs.map((r) => r.backendNodeId)).not.toContain(9904);
     resolver.dispose();
   });
 });

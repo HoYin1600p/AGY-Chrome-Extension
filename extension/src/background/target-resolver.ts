@@ -6523,8 +6523,20 @@ export class TargetResolver implements ActionTargetResolverPort {
         const fbVisibleRefs: ElementRefEntry[] = [];
         const fbRefsMeta: SnapshotRefMeta[] = [];
         const fbBundle = { refMap: fbRefMap, visibleRefs: fbVisibleRefs, refsMeta: fbRefsMeta };
-        const fbAttemptEmittedBackendIds = new Set<number>();
-        const fbAttemptSuppressedBackendIds = new Set<number>();
+        const getFbSessionSet = (
+          map: Map<string | null, Set<number>>,
+          sid: string | null,
+        ): Set<number> => {
+          let set = map.get(sid);
+          if (!set) {
+            set = new Set<number>();
+            map.set(sid, set);
+          }
+          return set;
+        };
+        const fbAttemptEmittedBySession = new Map<string | null, Set<number>>();
+        const fbAttemptSuppressedBySession = new Map<string | null, Set<number>>();
+        const fbAttemptActionableBySession = new Map<string | null, Set<number>>();
         let fbNodeCount = 0;
         let fbContentBytes = 0;
         let fbNodeBudgetExhausted = false;
@@ -6605,7 +6617,9 @@ export class TargetResolver implements ActionTargetResolverPort {
             if (mVisited.has(node.nodeId)) return;
             mVisited.add(node.nodeId);
             if (typeof node.backendDOMNodeId === "number") {
-              fbAttemptSuppressedBackendIds.add(node.backendDOMNodeId);
+              getFbSessionSet(fbAttemptSuppressedBySession, block.sessionId).add(
+                node.backendDOMNodeId,
+              );
             }
             if (node.childIds) {
               for (const cid of node.childIds) {
@@ -6642,7 +6656,9 @@ export class TargetResolver implements ActionTargetResolverPort {
             const backendNodeId =
               typeof axNode.backendDOMNodeId === "number" ? axNode.backendDOMNodeId : null;
             if (role === "InlineTextBox") {
-              if (backendNodeId !== null) fbAttemptSuppressedBackendIds.add(backendNodeId);
+              if (backendNodeId !== null) {
+                getFbSessionSet(fbAttemptSuppressedBySession, block.sessionId).add(backendNodeId);
+              }
               return;
             }
             const domMatch =
@@ -6931,7 +6947,9 @@ export class TargetResolver implements ActionTargetResolverPort {
         const emitCandidate = async (c: FallbackCandidate): Promise<boolean> => {
           if (
             c.suppressedInnerButtonBackendId !== undefined &&
-            fbAttemptEmittedBackendIds.has(c.suppressedInnerButtonBackendId)
+            getFbSessionSet(fbAttemptActionableBySession, c.sessionId).has(
+              c.suppressedInnerButtonBackendId,
+            )
           ) {
             return false;
           }
@@ -6991,16 +7009,23 @@ export class TargetResolver implements ActionTargetResolverPort {
           });
           fbContentBytes += plan.totalExtraBytes;
           fbLastEmittedFrameId = c.frameId;
-          if (c.backendNodeId !== null) fbAttemptEmittedBackendIds.add(c.backendNodeId);
+          if (c.backendNodeId !== null) {
+            getFbSessionSet(fbAttemptEmittedBySession, c.sessionId).add(c.backendNodeId);
+            if (allocatedRef !== null && c.interactive) {
+              getFbSessionSet(fbAttemptActionableBySession, c.sessionId).add(c.backendNodeId);
+            }
+          }
           if (c.suppressedInnerButtonBackendId !== undefined) {
-            fbAttemptSuppressedBackendIds.add(c.suppressedInnerButtonBackendId);
+            getFbSessionSet(fbAttemptSuppressedBySession, c.sessionId).add(
+              c.suppressedInnerButtonBackendId,
+            );
           }
           fbNodeCount += 1;
           return true;
         };
 
         // Recover open-shadow candidates from cached session DOM (modal-first),
-        // respecting fbAttemptEmittedBackendIds / fbAttemptSuppressedBackendIds (e.g. 8003)
+        // respecting session-scoped emitted/suppressed backend IDs (e.g. 8003)
         // and reusing shadowCache boxes/visibility/probe budget.
         interface PendingShadowFb {
           shadowSession: CachedShadowSession;
@@ -7034,8 +7059,8 @@ export class TargetResolver implements ActionTargetResolverPort {
               !canRecoverShadowBackendId(
                 shadowNode.backendNodeId,
                 shadowSession.shadowCache,
-                fbAttemptEmittedBackendIds,
-                fbAttemptSuppressedBackendIds,
+                getFbSessionSet(fbAttemptEmittedBySession, shadowSession.sessionId),
+                getFbSessionSet(fbAttemptSuppressedBySession, shadowSession.sessionId),
               )
             ) {
               continue;
@@ -7080,8 +7105,8 @@ export class TargetResolver implements ActionTargetResolverPort {
             !canRecoverShadowBackendId(
               shadowNode.backendNodeId,
               shadowSession.shadowCache,
-              fbAttemptEmittedBackendIds,
-              fbAttemptSuppressedBackendIds,
+              getFbSessionSet(fbAttemptEmittedBySession, shadowSession.sessionId),
+              getFbSessionSet(fbAttemptSuppressedBySession, shadowSession.sessionId),
             )
           ) {
             return null;
@@ -7231,7 +7256,9 @@ export class TargetResolver implements ActionTargetResolverPort {
           simNodes += 1;
           admittedGroup1.push(c);
           if (c.suppressedInnerButtonBackendId !== undefined) {
-            fbAttemptSuppressedBackendIds.add(c.suppressedInnerButtonBackendId);
+            getFbSessionSet(fbAttemptSuppressedBySession, c.sessionId).add(
+              c.suppressedInnerButtonBackendId,
+            );
           }
           return delta;
         };
