@@ -1320,7 +1320,7 @@
           "$ref": "#/$defs/WaitCondition"
         },
         "includeSnapshot": {
-          "description": "Request an optional post-wait inline snapshot on `delta`.\nIgnored when `condition.kind == \"approval\"` (no normal lease / `delta` is `None`).",
+          "description": "Request an optional post-wait inline snapshot on `delta`.\nIgnored when `condition.kind == \"approval\"` (no normal lease / `delta` is `None`).\nUnsatisfied non-dialog `browser_wait` timeouts (without dialog interruption) omit all\nthree snapshot fields (`snapshot`, `snapshotSettled`, `snapshotSkippedReason`).",
           "type": [
             "boolean",
             "null"

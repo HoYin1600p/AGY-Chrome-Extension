@@ -34,7 +34,8 @@ export const WAIT_LANE_WAIT_MS = 250;
 export const INLINE_SNAPSHOT_PLACEHOLDER_ID = "00000000-0000-4000-8000-000000000000";
 
 const DEADLINE_RESERVE_MS = 500;
-const FOCUSED_REF_MARGIN_BYTES = 64;
+// Covers hitPoint + startPoint + endPoint + focusedRef (~256 B); late post-capture dialogs are excluded.
+const FOCUSED_REF_MARGIN_BYTES = 256;
 
 export interface InlineSnapshotDeltaFields {
   readonly snapshot?: SnapshotOutput;

@@ -186,7 +186,7 @@ export async function handleDialogCommand(
     requester,
   );
 
-  const summary = followUpDialog
+  let summary = followUpDialog
     ? `Dialog ${result.accepted ? "accepted" : "dismissed"}; follow-up dialog opened`
     : `Dialog ${result.accepted ? "accepted" : "dismissed"}`;
 
@@ -258,6 +258,9 @@ export async function handleDialogCommand(
         params.tabId,
         requester,
       );
+      summary = followUpDialog
+        ? `Dialog ${result.accepted ? "accepted" : "dismissed"}; follow-up dialog opened`
+        : `Dialog ${result.accepted ? "accepted" : "dismissed"}`;
     } else {
       snapshotSkippedReason = "capture_failed";
     }
@@ -347,7 +350,7 @@ export async function handleStatusCommand(
         browserName: "chrome",
         browserSessionId: identity.browserSessionId,
         connected,
-        extensionVersion: identity.extensionVersion ?? "0.1.2",
+        extensionVersion: identity.extensionVersion ?? "0.1.3",
         hostGeneration: hostGeneration ?? "0",
         isDefault: true,
         profileId: identity.profileId,

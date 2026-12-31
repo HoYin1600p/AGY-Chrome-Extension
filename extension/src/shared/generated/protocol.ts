@@ -16,7 +16,8 @@ export interface ActionDelta {
    *
    * Three-state producer contract (enforced producer-side; explicit JSON `null` deserializes to
    * `None` and is omitted on re-serialization):
-   * - Unrequested (`includeSnapshot` omitted/`false`/`null`, or approval waits): `snapshot`,
+   * - Unrequested (`includeSnapshot` omitted/`false`/`null`, approval waits, or unsatisfied
+   *   non-dialog `browser_wait` timeouts without dialog interruption): `snapshot`,
    *   `snapshot_settled`, and `snapshot_skipped_reason` are all `None`.
    * - Captured: `snapshot` is `Some`, `snapshot_settled` is `Some(true | false)`, and
    *   `snapshot_skipped_reason` is `None`.
@@ -27,8 +28,9 @@ export interface ActionDelta {
    */
   snapshot?: SnapshotOutput | null;
   /**
-   * Whether the DOM settled before `snapshot` was captured (`false` = bounded settle timer
-   * expired before the DOM quieted). Present (`Some`) only when `snapshot` is `Some`.
+   * Whether the DOM settled before `snapshot` was captured (`false` = DOM did not quiet within
+   * the bounded settle window, or settle was skipped for `scroll`, `wait`, or `navigate` with
+   * `waitUntil != "commit"`). Present (`Some`) only when `snapshot` is `Some`.
    */
   snapshotSettled?: boolean | null;
   /**
@@ -1393,6 +1395,8 @@ export interface WaitInput {
   /**
    * Request an optional post-wait inline snapshot on `delta`.
    * Ignored when `condition.kind == "approval"` (no normal lease / `delta` is `None`).
+   * Unsatisfied non-dialog `browser_wait` timeouts (without dialog interruption) omit all
+   * three snapshot fields (`snapshot`, `snapshotSettled`, `snapshotSkippedReason`).
    */
   includeSnapshot?: boolean | null;
   tabId: number;

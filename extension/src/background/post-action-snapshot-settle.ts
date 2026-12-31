@@ -106,13 +106,35 @@ export async function waitForDomQuiet(options: SettleDomOptions): Promise<Settle
   let hostTimedOut = false;
   try {
     const runEval = async (): Promise<{ result?: { value?: unknown } } | null> => {
+      let frameId = options.frameId;
+      if (!frameId) {
+        try {
+          const treePromise = options.cdp.sendCommand<{ frameTree?: { frame?: { id?: string } } }>(
+            { tabId: options.tabId },
+            "Page.getFrameTree",
+            {},
+            options.attachmentGeneration,
+            options.signal,
+          );
+          void treePromise.catch(() => undefined);
+          const treeRes = await treePromise;
+          if (typeof treeRes?.frameTree?.frame?.id === "string") {
+            frameId = treeRes.frameTree.frame.id;
+          }
+        } catch {
+          // Proceed to fallback below when root frame lookup is unsupported.
+        }
+      }
+      if (options.signal.aborted || hostTimedOut) {
+        return null;
+      }
       let contextId: number | undefined;
-      if (options.frameId) {
+      if (frameId) {
         try {
           const worldPromise = options.cdp.sendCommand<{ executionContextId?: number }>(
             { tabId: options.tabId },
             "Page.createIsolatedWorld",
-            { frameId: options.frameId, worldName: "agy-dom-settle" },
+            { frameId, worldName: "agy-dom-settle" },
             options.attachmentGeneration,
             options.signal,
           );

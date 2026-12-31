@@ -222,7 +222,7 @@ export class NativeBridge {
     this.clientName = options.clientName ?? "agy-chrome-extension";
     this.runtime = options.runtime ?? globalThis.chrome?.runtime;
     this.extensionVersion =
-      options.extensionVersion ?? this.runtime?.getManifest?.()?.version ?? "0.1.2";
+      options.extensionVersion ?? this.runtime?.getManifest?.()?.version ?? "0.1.3";
     this.capabilities = options.capabilities ? [...options.capabilities] : [];
     this.localStorage = options.localStorage ?? globalThis.chrome?.storage?.local;
     this.sessionStorage = options.sessionStorage ?? globalThis.chrome?.storage?.session;

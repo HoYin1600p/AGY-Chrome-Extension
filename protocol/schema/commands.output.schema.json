@@ -49,10 +49,10 @@
               "type": "null"
             }
           ],
-          "description": "Optional inline post-action snapshot captured when `includeSnapshot: true` succeeded.\n\nThree-state producer contract (enforced producer-side; explicit JSON `null` deserializes to\n`None` and is omitted on re-serialization):\n- Unrequested (`includeSnapshot` omitted/`false`/`null`, or approval waits): `snapshot`,\n  `snapshot_settled`, and `snapshot_skipped_reason` are all `None`.\n- Captured: `snapshot` is `Some`, `snapshot_settled` is `Some(true | false)`, and\n  `snapshot_skipped_reason` is `None`.\n- Skipped: `snapshot` and `snapshot_settled` are `None`, and `snapshot_skipped_reason` is\n  `Some(...)`.\n\n`snapshot` and `snapshot_skipped_reason` are mutually exclusive."
+          "description": "Optional inline post-action snapshot captured when `includeSnapshot: true` succeeded.\n\nThree-state producer contract (enforced producer-side; explicit JSON `null` deserializes to\n`None` and is omitted on re-serialization):\n- Unrequested (`includeSnapshot` omitted/`false`/`null`, approval waits, or unsatisfied\n  non-dialog `browser_wait` timeouts without dialog interruption): `snapshot`,\n  `snapshot_settled`, and `snapshot_skipped_reason` are all `None`.\n- Captured: `snapshot` is `Some`, `snapshot_settled` is `Some(true | false)`, and\n  `snapshot_skipped_reason` is `None`.\n- Skipped: `snapshot` and `snapshot_settled` are `None`, and `snapshot_skipped_reason` is\n  `Some(...)`.\n\n`snapshot` and `snapshot_skipped_reason` are mutually exclusive."
         },
         "snapshotSettled": {
-          "description": "Whether the DOM settled before `snapshot` was captured (`false` = bounded settle timer\nexpired before the DOM quieted). Present (`Some`) only when `snapshot` is `Some`.",
+          "description": "Whether the DOM settled before `snapshot` was captured (`false` = DOM did not quiet within\nthe bounded settle window, or settle was skipped for `scroll`, `wait`, or `navigate` with\n`waitUntil != \"commit\"`). Present (`Some`) only when `snapshot` is `Some`.",
           "type": [
             "boolean",
             "null"
