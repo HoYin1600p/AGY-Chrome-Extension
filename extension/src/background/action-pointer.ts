@@ -119,19 +119,6 @@ export async function performVerifiedClick(
       assertRecipientMatchesApprovalBinding(recipient, options.approvedBinding, "not_started", "click target");
     }
 
-    if (reusedRecipient) {
-      recipient = await revalidatePointerWithBinding({
-        ctx,
-        deps,
-        recipient,
-        binding: effectiveBinding,
-        force,
-        allowLabelHit,
-        outcome: "not_started",
-        label: "click target",
-        missingPointMessage: "Target element does not have a valid hit point.",
-      });
-    }
     requireHitPoint(recipient, "Target element does not have a valid hit point.");
 
     await deps.scheduler.ensureFocusEmulation(ctx.tabId, ctx);
@@ -262,16 +249,36 @@ export async function executeClick(
       force: params.force ?? false,
       allowLabelHit: true,
       overlayTag: "overlay:click-inspect",
+      lazyLabel: true,
     });
     const approvedBinding = preparedTarget.approvedBinding;
+    const clickDescPrefix = `Click (${button}${clickCount > 1 ? ` x${clickCount}` : ""}) on `;
+    let resolvedLazyLabel: string | undefined;
     approvalConsumed = await runActionM4Gate(ctx, deps, lease, helpers, {
       commandName: "browser_click",
       params,
       resolvedTargets: [approvedBinding],
       sensitive: approvedBinding.sensitive,
       summary: summarizeClick(button, clickCount, false),
-      actionDescription: `Click (${button}${clickCount > 1 ? ` x${clickCount}` : ""}) on ${approvedBinding.label ?? approvedBinding.frameId}`,
+      actionDescription: `${clickDescPrefix}${approvedBinding.label ?? approvedBinding.frameId}`,
+      ...(preparedTarget.resolveLazyHumanLabel
+        ? {
+            resolveLazyHumanLabel: preparedTarget.resolveLazyHumanLabel,
+            buildHumanDetails: (label) => ({
+              actionDescription: `${clickDescPrefix}${label ?? approvedBinding.frameId}`,
+            }),
+            onResolvedLazyLabel: (label) => {
+              resolvedLazyLabel = label;
+            },
+          }
+        : {}),
     });
+    if (resolvedLazyLabel !== undefined) {
+      preparedTarget = {
+        ...preparedTarget,
+        approvedBinding: { ...preparedTarget.approvedBinding, label: resolvedLazyLabel },
+      };
+    }
   }
 
   const result = await performVerifiedClick(ctx, deps, helpers.heldInputs, helpers.requester, lease, params.target, {
@@ -312,15 +319,17 @@ async function preparePointerApproval(
   if (!helpers.m4Gate) {
     return { approvalConsumed: false };
   }
-  const startPrepared = await prepareApprovalTarget(ctx, deps, lease, params.target, helpers, {
+  const isDrag = params.action === "drag" && Boolean(params.endTarget);
+  let startPrepared = await prepareApprovalTarget(ctx, deps, lease, params.target, helpers, {
     force: false,
     allowLabelHit: true,
     overlayTag: "overlay:pointer-inspect-start",
+    ...(isDrag ? {} : { lazyLabel: true }),
   });
-  const startBinding = startPrepared.approvedBinding;
+  let startBinding = startPrepared.approvedBinding;
   let endPrepared: PreparedApprovalTarget | undefined;
   let endBinding: ResolvedTargetBinding | undefined;
-  if (params.action === "drag" && params.endTarget) {
+  if (isDrag && params.endTarget) {
     endPrepared = await prepareApprovalTarget(ctx, deps, lease, params.endTarget, helpers, {
       force: false,
       allowLabelHit: true,
@@ -329,6 +338,9 @@ async function preparePointerApproval(
     endBinding = endPrepared.approvedBinding;
   }
   const bindings = endBinding ? [startBinding, endBinding] : [startBinding];
+  const lazyResolver =
+    bindings.length === 1 ? startPrepared.resolveLazyHumanLabel : undefined;
+  let resolvedLazyLabel: string | undefined;
   const approvalConsumed = await runActionM4Gate(ctx, deps, lease, helpers, {
     commandName: "browser_pointer",
     params,
@@ -339,7 +351,22 @@ async function preparePointerApproval(
       params.action === "drag"
         ? `Drag pointer across ${bindings.length} target(s)`
         : `${params.action} pointer on ${startBinding.label ?? startBinding.frameId}`,
+    ...(lazyResolver
+      ? {
+          resolveLazyHumanLabel: lazyResolver,
+          buildHumanDetails: (label) => ({
+            actionDescription: `${params.action} pointer on ${label ?? startBinding.frameId}`,
+          }),
+          onResolvedLazyLabel: (label) => {
+            resolvedLazyLabel = label;
+          },
+        }
+      : {}),
   });
+  if (resolvedLazyLabel !== undefined) {
+    startBinding = { ...startBinding, label: resolvedLazyLabel };
+    startPrepared = { ...startPrepared, approvedBinding: startBinding };
+  }
   return { startPrepared, endPrepared, startBinding, endBinding, approvalConsumed };
 }
 

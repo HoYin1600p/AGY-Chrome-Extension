@@ -540,6 +540,12 @@ export async function getFocusedRef(
   signal: AbortSignal,
   cleanupHost?: ObjectCleanupHost,
 ): Promise<ElementRef | null> {
+  if (
+    typeof resolver.hasPublishedRefsForDoc === "function" &&
+    !resolver.hasPublishedRefsForDoc(tabId, documentGeneration)
+  ) {
+    return null;
+  }
   const attachmentGeneration = await resolver.ensureTabPrepared(tabId, signal, { cdp });
   const rootFrame = await resolver.refreshFrameTreeForAction(
     tabId,

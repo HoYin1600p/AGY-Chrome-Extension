@@ -90,6 +90,7 @@ export async function readRecipientApprovalLabel(
   let nodeName = redirected ? "" : (recipient.tagName ?? "").toLowerCase();
   const attrMap: Record<string, string> = {};
   let childText = "";
+  let hasCompleteTextOnlyChildren = false;
 
   if (targetNodeId > 0) {
     try {
@@ -97,6 +98,7 @@ export async function readRecipientApprovalLabel(
         node?: {
           nodeName?: string;
           attributes?: string[];
+          childNodeCount?: number;
           children?: Array<{ nodeType?: number; nodeValue?: string }>;
         };
       }>(
@@ -121,6 +123,16 @@ export async function readRecipientApprovalLabel(
       }
       if (!recipient.sensitive) {
         childText = extractDescribeNodeText(desc?.node);
+        const children = desc?.node?.children;
+        const childCount = desc?.node?.childNodeCount;
+        // Require CDP childNodeCount confirmation so partial/omitted child arrays
+        // still fall through to isolated-world innerText/textContent inspection.
+        hasCompleteTextOnlyChildren =
+          Array.isArray(children) &&
+          children.length > 0 &&
+          !children.some((c) => c.nodeType === 1) &&
+          typeof childCount === "number" &&
+          childCount <= children.length;
       }
     } catch (err) {
       if (ctx.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
@@ -151,6 +163,9 @@ export async function readRecipientApprovalLabel(
         if (val.length > 0) return val.slice(0, 128);
       }
     } else if (nodeName !== "textarea" && nodeName !== "select") {
+      if (childText.length > 0 && hasCompleteTextOnlyChildren) {
+        return childText.slice(0, 128);
+      }
       if (targetNodeId > 0 && recipient.frameId) {
         try {
           const worldRes = await ctx.scopedCdp.sendCommand<{ executionContextId?: number }>(

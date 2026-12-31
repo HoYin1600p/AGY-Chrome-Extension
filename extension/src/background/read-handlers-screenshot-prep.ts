@@ -155,14 +155,14 @@ export async function prepareScreenshotAnnotations(
         ? await deps.targetResolver.captureSnapshot(
             tabId,
             startDocGen,
-            { interactiveOnly: true, reuseCachedIfPresent: true },
+            { interactiveOnly: true, reuseCachedIfPresent: true, compact: true },
             phaseSignal,
             cdp,
           )
         : await deps.targetResolver.captureSnapshot(
             tabId,
             startDocGen,
-            { interactiveOnly: true, reuseCachedIfPresent: true },
+            { interactiveOnly: true, reuseCachedIfPresent: true, compact: true },
             phaseSignal,
           );
     visibleRefs = captured.visibleRefs;

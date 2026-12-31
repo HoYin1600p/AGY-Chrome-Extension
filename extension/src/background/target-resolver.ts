@@ -60,6 +60,14 @@ import {
   hasSensitiveAutocomplete,
   isSensitiveInputAttrs,
 } from "./sensitive-input.js";
+import {
+  type AxPruneNodeLike,
+  PRIORITY_FALLBACK_ROLES,
+  capTextPreservingMasks,
+  isDecorativeBulletMarker,
+  isPriorityFallbackNode,
+  shouldPruneRedundantTextSubtree,
+} from "./snapshot-ax-prune.js";
 
 export type { FrameEntry } from "./frame-reconciler.js";
 export { SENSITIVE_AUTOCOMPLETE_EXACT, hasSensitiveAutocomplete, isSensitiveInputAttrs };
@@ -77,6 +85,7 @@ export const DEFAULT_READ_TEXT_MAX_BYTES = 65_536;
 export const MAX_READ_TEXT_BYTES = 1_048_576;
 export const MAX_SNAPSHOT_CONTENT_BYTES = 7_500_000;
 export const REF_COUNTERS_STORAGE_KEY = "agy_m2_ref_counters_v1";
+const BOX_REFRESH_CONCURRENCY = 8;
 const REDACTED_VALUE = "[REDACTED]";
 const MAX_WAIT_SNIPPET_BYTES = 512;
 
@@ -244,6 +253,8 @@ export interface SnapshotCaptureOptions {
   reuseCachedIfPresent?: boolean | null;
   compact?: boolean | null;
   maxSerializedContentBytes?: number | null;
+  maxStaticTextChars?: number | null;
+  inlineFallbackInteractive?: boolean;
   deferPublish?: boolean;
 }
 
@@ -592,6 +603,9 @@ const STRUCTURAL_CONTAINER_ROLES = new Set<string>([
   "status",
   "img",
   "image",
+  "LayoutTable",
+  "LayoutTableRow",
+  "LayoutTableCell",
 ]);
 
 function docKey(attachmentGeneration: AttachmentGeneration, documentGeneration: DocumentGeneration): string {
@@ -4605,8 +4619,14 @@ export class TargetResolver implements ActionTargetResolverPort {
         )
       : new Map<string, SessionGeometry>();
 
-    const out: ElementRefEntry[] = [];
-    for (const refEntry of refs) {
+    const out = new Array<ElementRefEntry>(refs.length);
+    const workerCount = Math.min(BOX_REFRESH_CONCURRENCY, refs.length);
+    let nextIndex = 0;
+    let firstError: unknown;
+    let hasError = false;
+
+    const processRefAt = async (index: number): Promise<void> => {
+      const refEntry = refs[index]!;
       throwIfAborted(signal);
       if (
         !this.isRefEntryLive(
@@ -4617,8 +4637,8 @@ export class TargetResolver implements ActionTargetResolverPort {
           documentGeneration,
         )
       ) {
-        out.push({ ...refEntry, boundingBox: undefined });
-        continue;
+        out[index] = { ...refEntry, boundingBox: undefined };
+        return;
       }
       const preAncestorFrameDeps =
         refEntry.frameId !== rootFrame.frameId
@@ -4646,15 +4666,38 @@ export class TargetResolver implements ActionTargetResolverPort {
           ? this.collectGeometryDeps(refEntry.sessionId, geometryBySessionId)
           : undefined;
       const ancestorFrameDeps = boundingBox ? preAncestorFrameDeps : undefined;
-      out.push({
+      out[index] = {
         ...refEntry,
         documentGeneration,
         attachmentGeneration,
         ...(boundingBox ? { boundingBox } : { boundingBox: undefined }),
         ...(geometryDeps ? { geometryDeps } : { geometryDeps: undefined }),
         ...(ancestorFrameDeps ? { ancestorFrameDeps } : { ancestorFrameDeps: undefined }),
-      });
+      };
+    };
+
+    const runWorker = async (): Promise<void> => {
+      while (!hasError && !signal?.aborted) {
+        const idx = nextIndex;
+        if (idx >= refs.length) return;
+        nextIndex += 1;
+        try {
+          await processRefAt(idx);
+        } catch (err) {
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+          return;
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    if (hasError) {
+      throw firstError;
     }
+    throwIfAborted(signal);
 
     const finalAttachmentGen = this.debuggerTransport.getAttachmentGeneration(tabId);
     const finalLiveRefMap =
@@ -4703,6 +4746,13 @@ export class TargetResolver implements ActionTargetResolverPort {
           : null;
       const includeHidden = options.includeHidden === true;
       const interactiveOnly = options.interactiveOnly === true;
+      const maxStaticTextChars =
+        typeof options.maxStaticTextChars === "number" &&
+        Number.isFinite(options.maxStaticTextChars) &&
+        options.maxStaticTextChars > 0
+          ? Math.floor(options.maxStaticTextChars)
+          : null;
+      const inlineFallbackInteractive = options.inlineFallbackInteractive === true;
       const maxNodes = clampMaxNodes(options.maxNodes);
       const maxDepth = normalizeMaxDepth(options.maxDepth);
       const requestedFrameId =
@@ -4823,13 +4873,6 @@ export class TargetResolver implements ActionTargetResolverPort {
         }
       };
 
-      // Root frame is verified allowed before issuing Runtime.evaluate.
-      const rootMeta = await this.readPageMetadata(tabId, attachmentGeneration, signal, cdp);
-      assertSnapshotDispatchValid();
-      const effectiveUrl =
-        requestedFrameId !== null ? snapshotTargetFrame.url : rootFrame.url || rootMeta.url;
-      const effectiveOrigin = snapshotTargetFrame.origin;
-
       const boundary = createUntrustedBoundary(this.randomHex);
       const lines: Array<{ frameId: string; text: string; isNode: boolean; ref?: string }> = [];
       let refsMeta: SnapshotRefMeta[] = [];
@@ -4860,11 +4903,86 @@ export class TargetResolver implements ActionTargetResolverPort {
         }
       };
 
+      // Root frame is verified allowed before issuing DOM/AX/Runtime.evaluate.
+      const targetingOopif = requestedFrameId !== null && snapshotTargetFrame.sessionId !== null;
+      const rootDomByBackendId = new Map<number, IndexedDomNode>();
+      const rootOpenShadowNodes: IndexedDomNode[] = [];
+      let rootAxRes: CdpGetFullAxTreeResult | undefined;
+      let rootMeta: { url: string; title: string };
+      let rootPrefetched = false;
+
+      if (!targetingOopif) {
+        assertSnapshotDispatchValid();
+        // Sample root and existing same-process child frame revisions BEFORE DOM.getDocument.
+        recordFrameCaptureStart(rootFrame.frameId);
+        for (const frame of state.framesById.values()) {
+          if (frame.sessionId === null && frame.allowed) {
+            recordFrameCaptureStart(frame.frameId);
+          }
+        }
+        // Issue DOM.getDocument before Accessibility.getFullAXTree alongside readPageMetadata.
+        const rootDomPromise = this.indexSessionDom(
+          tabId,
+          null,
+          rootFrame.frameId,
+          attachmentGeneration,
+          state,
+          iframeBackendByFrameId,
+          rootOpenShadowNodes,
+          rootDomByBackendId,
+          signal,
+          cdp,
+        );
+        const rootAxPromise = port.sendCommand<CdpGetFullAxTreeResult>(
+          makeTarget(tabId, null),
+          "Accessibility.getFullAXTree",
+          undefined,
+          attachmentGeneration,
+          signal,
+        );
+        const rootMetaPromise = this.readPageMetadata(tabId, attachmentGeneration, signal, cdp);
+        rootDomPromise.catch(() => undefined);
+        rootAxPromise.catch(() => undefined);
+        rootMetaPromise.catch(() => undefined);
+        const [domSettled, axSettled, metaSettled] = await Promise.allSettled([
+          rootDomPromise,
+          rootAxPromise,
+          rootMetaPromise,
+        ]);
+        throwIfAborted(signal);
+        for (const res of [domSettled, axSettled, metaSettled]) {
+          if (res.status === "rejected" && isAbortError(res.reason)) throw res.reason;
+        }
+        if (domSettled.status === "rejected") throw domSettled.reason;
+        if (axSettled.status === "rejected") throw axSettled.reason;
+        if (metaSettled.status === "rejected") throw metaSettled.reason;
+        rootAxRes = axSettled.value;
+        rootMeta = metaSettled.value;
+        rootPrefetched = true;
+      } else {
+        rootMeta = await this.readPageMetadata(tabId, attachmentGeneration, signal, cdp);
+      }
+      assertSnapshotDispatchValid();
+      const effectiveUrl =
+        requestedFrameId !== null ? snapshotTargetFrame.url : rootFrame.url || rootMeta.url;
+      const effectiveOrigin = snapshotTargetFrame.origin;
+
+      interface CachedAxBlock {
+        sessionId: string | null;
+        defaultFrameId: string;
+        baseDepth: number;
+        axNodes: CdpAxNode[];
+        domByBackendId: ReadonlyMap<number, IndexedDomNode>;
+      }
+      const cachedAxBlocks: CachedAxBlock[] = [];
+
       let nodeCount = 0;
       let contentBytes = 0;
       let depthLimited = false;
       let nodeBudgetExhausted = false;
       let byteBudgetExhausted = false;
+      let textCapped = false;
+      let fallbackTriggered = false;
 
       const effectiveContentByteLimit = maxSerializedContentBytes ?? MAX_SNAPSHOT_CONTENT_BYTES;
       const lineExtraBytes = (text: string): number => {
@@ -5060,16 +5178,36 @@ export class TargetResolver implements ActionTargetResolverPort {
           (n) => !hasParent.has(n.nodeId) && (!n.parentId || !axById.has(n.parentId)),
         );
 
-        const markSubtreeBackendIds = (node: CdpAxNode): void => {
+        const markSubtreeBackendIds = (node: CdpAxNode, visited = new Set<string>()): void => {
+          if (visited.has(node.nodeId)) return;
+          visited.add(node.nodeId);
           if (typeof node.backendDOMNodeId === "number") {
             seenBackendIds.add(node.backendDOMNodeId);
           }
           if (node.childIds) {
             for (const cid of node.childIds) {
               const child = axById.get(cid);
-              if (child) markSubtreeBackendIds(child);
+              if (child) markSubtreeBackendIds(child, visited);
             }
           }
+        };
+
+        const resolveIsSensitive = (node: AxPruneNodeLike, nodeLowerRole: string): boolean => {
+          const bId = typeof node.backendDOMNodeId === "number" ? node.backendDOMNodeId : null;
+          const dMatch = bId !== null ? domByBackendId.get(bId) : undefined;
+          return (
+            (dMatch !== undefined && isSensitiveInputAttrs(dMatch.nodeName, dMatch.attributes)) ||
+            isPropertyTruthy(node as CdpAxNode, "protected") ||
+            (dMatch === undefined && INPUT_LIKE_ROLES.has(nodeLowerRole))
+          );
+        };
+
+        const resolveIsOverlay = (node: AxPruneNodeLike): boolean => {
+          const bId = typeof node.backendDOMNodeId === "number" ? node.backendDOMNodeId : null;
+          const dMatch = bId !== null ? domByBackendId.get(bId) : undefined;
+          return Boolean(
+            dMatch && (dMatch.inOverlay || isOverlayElement(dMatch.nodeName, dMatch.attributes)),
+          );
         };
 
         const visitAxNode = async (
@@ -5146,6 +5284,11 @@ export class TargetResolver implements ActionTargetResolverPort {
               seenBackendIds.add(backendNodeId);
             }
 
+            if (isDecorativeBulletMarker(role, name)) {
+              markSubtreeBackendIds(axNode);
+              return;
+            }
+
             const interactive = isInteractiveRole(lowerRole);
             const semantic = isSemanticRefRole(lowerRole, name);
             const assignRef = interactive || (!interactiveOnly && semantic);
@@ -5161,13 +5304,19 @@ export class TargetResolver implements ActionTargetResolverPort {
                 nodeBudgetExhausted = true;
                 return;
               }
+              let displayName = name;
+              if (role === "StaticText" && maxStaticTextChars !== null && displayName !== "") {
+                const capped = capTextPreservingMasks(displayName, maxStaticTextChars, REDACTED_VALUE);
+                displayName = capped.text;
+                if (capped.truncated) textCapped = true;
+              }
               const valueText = isSensitiveNode
                 ? REDACTED_VALUE
                 : this.redactor
                   ? this.redactor.redactText(rawValueText)
                   : rawValueText;
               const disabledTag = isPropertyTruthy(axNode, "disabled") ? " [disabled]" : "";
-              const namePart = name !== "" ? ` ${JSON.stringify(name)}` : "";
+              const namePart = displayName !== "" ? ` ${JSON.stringify(displayName)}` : "";
               const valuePart = valueText !== "" ? ` value=${JSON.stringify(valueText)}` : "";
               const predictedPrefix = assignRef ? `[@e${state.nextRefNum}] ` : "";
               const lineText = `${"  ".repeat(depth)}${predictedPrefix}${role || "node"}${namePart}${valuePart}${disabledTag}`;
@@ -5200,6 +5349,26 @@ export class TargetResolver implements ActionTargetResolverPort {
               pushLine(frameId, lineText, true, allocatedRef ?? undefined);
               nodeCount += 1;
               if (isSensitiveNode) {
+                markSubtreeBackendIds(axNode);
+                return;
+              }
+              if (
+                shouldPruneRedundantTextSubtree(axNode, role, name, isSensitiveNode, rawValueText, {
+                  axById,
+                  rootFrameId: frameId,
+                  includeHidden,
+                  structuralContainerRoles: STRUCTURAL_CONTAINER_ROLES,
+                  isSensitiveNode: resolveIsSensitive,
+                  isOverlayNode: resolveIsOverlay,
+                  getsRef: (childLower, childName) =>
+                    isInteractiveRole(childLower) ||
+                    (!interactiveOnly && isSemanticRefRole(childLower, childName)),
+                  resolveText: (raw) => {
+                    const sanitized = sanitizeOutgoingString(raw).trim();
+                    return this.redactor ? this.redactor.redactText(sanitized) : sanitized;
+                  },
+                })
+              ) {
                 markSubtreeBackendIds(axNode);
                 return;
               }
@@ -5340,23 +5509,25 @@ export class TargetResolver implements ActionTargetResolverPort {
           }
         }
 
-        assertSnapshotDispatchValid();
-        const domByBackendId = new Map<number, IndexedDomNode>();
-        const openShadowNodes: IndexedDomNode[] = [];
-        await this.indexSessionDom(
-          tabId,
-          sessionId,
-          defaultFrameId,
-          attachmentGeneration,
-          state,
-          iframeBackendByFrameId,
-          openShadowNodes,
-          domByBackendId,
-          signal,
-          cdp,
-        );
-
-        assertSnapshotDispatchValid();
+        const useRootPrefetch = sessionId === null && rootPrefetched;
+        const domByBackendId = useRootPrefetch ? rootDomByBackendId : new Map<number, IndexedDomNode>();
+        const openShadowNodes = useRootPrefetch ? rootOpenShadowNodes : [];
+        if (!useRootPrefetch) {
+          assertSnapshotDispatchValid();
+          await this.indexSessionDom(
+            tabId,
+            sessionId,
+            defaultFrameId,
+            attachmentGeneration,
+            state,
+            iframeBackendByFrameId,
+            openShadowNodes,
+            domByBackendId,
+            signal,
+            cdp,
+          );
+          assertSnapshotDispatchValid();
+        }
         if (!isSessionCaptureValid()) {
           handleInvalidSessionCapture();
           return;
@@ -5376,14 +5547,25 @@ export class TargetResolver implements ActionTargetResolverPort {
         }
 
         const seenBackendIds = new Set<number>();
-        const axRes = await port.sendCommand<CdpGetFullAxTreeResult>(
-          makeTarget(tabId, sessionId),
-          "Accessibility.getFullAXTree",
-          undefined,
-          attachmentGeneration,
-          signal,
-        );
+        const axRes = useRootPrefetch
+          ? rootAxRes
+          : await port.sendCommand<CdpGetFullAxTreeResult>(
+              makeTarget(tabId, sessionId),
+              "Accessibility.getFullAXTree",
+              undefined,
+              attachmentGeneration,
+              signal,
+            );
         const axNodes = Array.isArray(axRes?.nodes) ? axRes.nodes : [];
+        if (inlineFallbackInteractive) {
+          cachedAxBlocks.push({
+            sessionId,
+            defaultFrameId,
+            baseDepth,
+            axNodes,
+            domByBackendId,
+          });
+        }
         await processAxTree(
           axNodes,
           defaultFrameId,
@@ -5426,6 +5608,15 @@ export class TargetResolver implements ActionTargetResolverPort {
               signal,
             );
             const childNodes = Array.isArray(childAx?.nodes) ? childAx.nodes : [];
+            if (inlineFallbackInteractive && childNodes.length > 0) {
+              cachedAxBlocks.push({
+                sessionId,
+                defaultFrameId: frame.frameId,
+                baseDepth: baseDepth + 1,
+                axNodes: childNodes,
+                domByBackendId,
+              });
+            }
             if (childNodes.length > 0) {
               if (
                 !pushLine(
@@ -5575,7 +5766,6 @@ export class TargetResolver implements ActionTargetResolverPort {
         }
       };
 
-      const targetingOopif = requestedFrameId !== null && snapshotTargetFrame.sessionId !== null;
       if (!targetingOopif) {
         await captureSession(null, rootFrame.frameId, 0);
       } else {
@@ -5659,6 +5849,181 @@ export class TargetResolver implements ActionTargetResolverPort {
         }
       }
 
+      const rebuildInteractiveFallback = async (): Promise<void> => {
+        fallbackTriggered = true;
+        lines.length = 0;
+        refsMeta = [];
+        visibleRefs = [];
+        refMap.clear();
+        nodeCount = 0;
+        contentBytes = 0;
+        nodeBudgetExhausted = false;
+        byteBudgetExhausted = false;
+        textCapped = false;
+
+        const emittedAxKeys = new Set<string>();
+        const emittedFrameHeaders = new Set<string>();
+        const ensureFrameHeader = (frameId: string, origin: string, depth: number): boolean => {
+          if (emittedFrameHeaders.has(frameId)) return true;
+          emittedFrameHeaders.add(frameId);
+          return pushLine(
+            frameId,
+            `${"  ".repeat(depth)}# frame ${JSON.stringify(frameId)} origin=${origin}`,
+            false,
+          );
+        };
+
+        const emitFallbackNode = async (
+          block: CachedAxBlock,
+          axById: ReadonlyMap<string, CdpAxNode>,
+          axNode: CdpAxNode,
+          depth: number,
+          inheritedFrameId: string,
+          inPriority: boolean,
+          visited: Set<string>,
+        ): Promise<void> => {
+          if (nodeBudgetExhausted || byteBudgetExhausted) return;
+          const axKey = `${block.sessionId ?? "root"}:${axNode.nodeId}`;
+          if (visited.has(axKey)) return;
+          visited.add(axKey);
+
+          const frameId =
+            typeof axNode.frameId === "string" && axNode.frameId !== ""
+              ? axNode.frameId
+              : inheritedFrameId;
+          const frameEntry = state.framesById.get(frameId);
+          if (!frameEntry || !frameEntry.allowed || !this.isFrameAndAncestorsAllowed(state, frameId)) {
+            return;
+          }
+          const role = axString(axNode.role);
+          const lowerRole = role.toLowerCase();
+          if (role === "InlineTextBox") return;
+          const backendNodeId =
+            typeof axNode.backendDOMNodeId === "number" ? axNode.backendDOMNodeId : null;
+          const domMatch =
+            backendNodeId !== null ? block.domByBackendId.get(backendNodeId) : undefined;
+          if (domMatch && (domMatch.inOverlay || isOverlayElement(domMatch.nodeName, domMatch.attributes))) {
+            return;
+          }
+          const isSensitiveNode =
+            (domMatch !== undefined && isSensitiveInputAttrs(domMatch.nodeName, domMatch.attributes)) ||
+            isPropertyTruthy(axNode, "protected") ||
+            (domMatch === undefined && INPUT_LIKE_ROLES.has(lowerRole));
+          const isHidden = isPropertyTruthy(axNode, "hidden");
+          const shouldSkipSelf = axNode.ignored === true || (isHidden && !includeHidden);
+          if (isSensitiveNode && shouldSkipSelf) return;
+
+          const inRequestedFrame = requestedFrameId === null || frameId === requestedFrameId;
+          const enterPriority =
+            inPriority || (!shouldSkipSelf && inRequestedFrame && isPriorityFallbackNode(axNode, lowerRole));
+          let nextDepth = depth;
+          if (enterPriority && !shouldSkipSelf && inRequestedFrame && !emittedAxKeys.has(axKey)) {
+            const rawName = sanitizeOutgoingString(axString(axNode.name)).trim();
+            const rawValueText = sanitizeOutgoingString(axString(axNode.value)).trim();
+            const shouldRedactName =
+              isSensitiveNode &&
+              rawName !== "" &&
+              ((rawValueText !== "" && rawName.includes(rawValueText)) ||
+                (domMatch === undefined && (lowerRole === "listbox" || lowerRole === "combobox")));
+            const redactedNameBase = shouldRedactName ? REDACTED_VALUE : rawName;
+            const name =
+              this.redactor && !shouldRedactName
+                ? this.redactor.redactText(redactedNameBase)
+                : redactedNameBase;
+            const interactive = isInteractiveRole(lowerRole);
+            const isContextHeader = !interactive && PRIORITY_FALLBACK_ROLES.has(lowerRole) && name !== "";
+            if (interactive || isContextHeader) {
+              if (nodeCount >= maxNodes) {
+                nodeBudgetExhausted = true;
+                return;
+              }
+              if (!ensureFrameHeader(frameId, frameEntry.origin, block.baseDepth)) return;
+              const valueText = isSensitiveNode
+                ? REDACTED_VALUE
+                : this.redactor
+                  ? this.redactor.redactText(rawValueText)
+                  : rawValueText;
+              const disabledTag = isPropertyTruthy(axNode, "disabled") ? " [disabled]" : "";
+              const namePart = name !== "" ? ` ${JSON.stringify(name)}` : "";
+              const valuePart = valueText !== "" ? ` value=${JSON.stringify(valueText)}` : "";
+              const predictedPrefix = interactive ? `[@e${state.nextRefNum}] ` : "";
+              const lineText = `${"  ".repeat(depth)}${predictedPrefix}${role || "node"}${namePart}${valuePart}${disabledTag}`;
+              if (!canPushLine(lineText)) {
+                byteBudgetExhausted = true;
+                return;
+              }
+              let allocatedRef: string | null = null;
+              if (interactive) {
+                allocatedRef = await addRefEntry({
+                  role: lowerRole || role,
+                  name,
+                  frameId,
+                  sessionId: block.sessionId,
+                  sessionIncarnation: frameEntry.sessionIncarnation,
+                  origin: frameEntry.origin,
+                  backendNodeId,
+                  nodeId: domMatch?.nodeId ?? null,
+                  premeasuredBox: null,
+                });
+                if (allocatedRef === null) return;
+              }
+              pushLine(frameId, lineText, true, allocatedRef ?? undefined);
+              emittedAxKeys.add(axKey);
+              nodeCount += 1;
+              nextDepth = depth + 1;
+            }
+          }
+          if (isSensitiveNode) return;
+          if (axNode.childIds) {
+            for (const cid of axNode.childIds) {
+              const child = axById.get(cid);
+              if (!child) continue;
+              await emitFallbackNode(block, axById, child, nextDepth, frameId, enterPriority, visited);
+              if (nodeBudgetExhausted || byteBudgetExhausted) return;
+            }
+          }
+        };
+
+        const runFallbackPass = async (priorityOnly: boolean): Promise<void> => {
+          for (const block of cachedAxBlocks) {
+            if (nodeBudgetExhausted || byteBudgetExhausted) return;
+            const axById = new Map<string, CdpAxNode>();
+            const hasParent = new Set<string>();
+            for (const n of block.axNodes) {
+              axById.set(n.nodeId, n);
+              if (n.childIds) {
+                for (const cid of n.childIds) hasParent.add(cid);
+              }
+            }
+            const roots = block.axNodes.filter(
+              (n) => !hasParent.has(n.nodeId) && (!n.parentId || !axById.has(n.parentId)),
+            );
+            const visited = new Set<string>();
+            for (const rootAx of roots) {
+              await emitFallbackNode(
+                block,
+                axById,
+                rootAx,
+                block.baseDepth,
+                block.defaultFrameId,
+                !priorityOnly,
+                visited,
+              );
+              if (nodeBudgetExhausted || byteBudgetExhausted) return;
+            }
+          }
+        };
+
+        await runFallbackPass(true);
+        if (!nodeBudgetExhausted && !byteBudgetExhausted) {
+          await runFallbackPass(false);
+        }
+      };
+
+      if (inlineFallbackInteractive && byteBudgetExhausted && cachedAxBlocks.length > 0) {
+        await rebuildInteractiveFallback();
+      }
+
       // Fence before persisting high-water mark, and repeat FULL fence after persist
       // immediately before atomically publishing the ref maps.
       assertSnapshotDispatchValid();
@@ -5668,8 +6033,8 @@ export class TargetResolver implements ActionTargetResolverPort {
       );
       assertSnapshotDispatchValid();
 
-      let finalLines = lines;
-      if (requestedFrameId === null) {
+      const applyChangedFramesFilter = (): void => {
+        if (requestedFrameId !== null) return;
         const changedFrames = new Set<string>();
         for (const fId of capturedFrameIds) {
           if (fId === rootFrame.frameId) continue;
@@ -5717,7 +6082,10 @@ export class TargetResolver implements ActionTargetResolverPort {
             });
           }
         }
-      }
+      };
+
+      let finalLines = lines;
+      applyChangedFramesFilter();
 
       for (const entry of visibleRefs) {
         if (
@@ -5752,6 +6120,28 @@ export class TargetResolver implements ActionTargetResolverPort {
         Math.max(0, utf8ByteLength(JSON.stringify(text)) - 2);
 
       let finalized = buildFinalContent(finalLines);
+      if (
+        inlineFallbackInteractive &&
+        !fallbackTriggered &&
+        maxSerializedContentBytes !== null &&
+        finalLines.length > 0 &&
+        escapedInnerBytes(finalized.content.content) > maxSerializedContentBytes &&
+        cachedAxBlocks.length > 0
+      ) {
+        const preFallbackNextRef = state.nextRefNum;
+        await rebuildInteractiveFallback();
+        if (state.nextRefNum !== preFallbackNextRef) {
+          assertSnapshotDispatchValid();
+          await raceWithSignal(
+            this.recordRefCounterHighWater(tabId, attachmentGeneration, state.nextRefNum),
+            signal,
+          );
+          assertSnapshotDispatchValid();
+        }
+        finalLines = lines;
+        applyChangedFramesFilter();
+        finalized = buildFinalContent(finalLines);
+      }
       if (
         maxSerializedContentBytes !== null &&
         finalLines.length > 0 &&
@@ -5822,7 +6212,13 @@ export class TargetResolver implements ActionTargetResolverPort {
       const urlMeta = truncateMetadata(sanitizeOutgoingString(rawUrlOut));
       const titleMeta = truncateMetadata(sanitizeOutgoingString(rawTitleOut));
       const finalContent = finalized.content;
-      const truncated = depthLimited || nodeBudgetExhausted || byteBudgetExhausted || finalized.truncated;
+      const truncated =
+        depthLimited ||
+        nodeBudgetExhausted ||
+        byteBudgetExhausted ||
+        textCapped ||
+        fallbackTriggered ||
+        finalized.truncated;
 
       return {
         snapshot: {
@@ -6020,6 +6416,19 @@ export class TargetResolver implements ActionTargetResolverPort {
         (entry.ancestorFrameDeps === undefined ||
           this.areAncestorFramesValid(state, entry.ancestorFrameDeps)),
     );
+  }
+
+  /**
+   * Returns `true` only when a non-empty ref map is published for the tab's
+   * current attachment generation and the given `documentGeneration`.
+   */
+  public hasPublishedRefsForDoc(tabId: number, docGen: DocumentGeneration): boolean {
+    const attachmentGen = this.debuggerTransport.getAttachmentGeneration(tabId);
+    if (!attachmentGen) return false;
+    const state = this.tabs.get(tabId);
+    if (!state) return false;
+    const refMap = state.refsByDocKey.get(docKey(attachmentGen, docGen));
+    return refMap !== undefined && refMap.size > 0;
   }
 
   /**
@@ -6384,48 +6793,12 @@ export class TargetResolver implements ActionTargetResolverPort {
     }
 
     const zoom = typeof scale === "number" && Number.isFinite(scale) && scale > 0 ? scale : 1;
-    let devicePixelRatio: number | undefined;
-    try {
-      const evalRes = await port.sendCommand<CdpRuntimeEvalResult>(
-        makeTarget(tabId, null),
-        "Runtime.evaluate",
-        {
-          expression: "window.devicePixelRatio",
-          returnByValue: true,
-        },
-        attachmentGeneration,
-        signal,
-      );
-      if (!evalRes?.exceptionDetails && typeof evalRes?.result?.value === "number") {
-        const val = evalRes.result.value;
-        if (Number.isFinite(val) && val > 0) {
-          devicePixelRatio = val;
-        }
-      }
-    } catch (err) {
-      if (isAbortError(err) || signal?.aborted) throw err;
-    }
-    if (devicePixelRatio === undefined) {
-      if (typeof scale === "number" && Number.isFinite(scale) && scale > 0) {
-        devicePixelRatio = scale;
-      } else {
-        throw new PolicyError(
-          makeProtocolError(
-            "CDP_COMMAND_FAILED",
-            "Device pixel ratio could not be verified for strict targeting.",
-            "not_started",
-            true,
-          ),
-        );
-      }
-    }
 
     return {
       viewportWidth,
       viewportHeight,
       pageX,
       pageY,
-      devicePixelRatio,
       zoom,
     };
   }

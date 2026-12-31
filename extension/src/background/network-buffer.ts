@@ -216,6 +216,7 @@ async function readNetworkBuffer(
     if (!discloseBodies) candidate.responseBody = null;
     if (params.urlPattern && !candidate.url.includes(params.urlPattern)) continue;
     filtered.push(candidate);
+    if (filtered.length > limit) break;
   }
 
   const page = buildReadPage(

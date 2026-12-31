@@ -218,6 +218,12 @@ export interface RunActionM4GateInput {
   readonly summary: string;
   readonly actionDescription: string;
   readonly maskedFields?: Readonly<Record<string, string>>;
+  readonly resolveLazyHumanLabel?: () => Promise<string | undefined>;
+  readonly buildHumanDetails?: (label: string | undefined) => {
+    readonly summary?: string;
+    readonly actionDescription: string;
+  };
+  readonly onResolvedLazyLabel?: (label: string | undefined) => void;
 }
 
 /**
@@ -277,6 +283,11 @@ export async function runActionM4Gate(
     ...(input.maskedFields !== undefined ? { maskedFields: input.maskedFields } : {}),
   };
 
+  const useLazyLabel =
+    input.resolveLazyHumanLabel !== undefined &&
+    input.resolvedTargets.length === 1;
+  const buildDetailsForLabel = input.buildHumanDetails;
+
   const gateResult = await helpers.m4Gate.checkOrConsume({
     context: "normal_lane",
     tabId: ctx.tabId,
@@ -295,10 +306,34 @@ export async function runActionM4Gate(
     ...(input.textInsertingKey !== undefined ? { textInsertingKey: input.textInsertingKey } : {}),
     humanDetails,
     redactedSummary: input.summary,
+    ...(useLazyLabel
+      ? {
+          resolveLazyHumanLabel: input.resolveLazyHumanLabel,
+          ...(buildDetailsForLabel
+            ? {
+                buildHumanDetails: (label: string | undefined) => {
+                  const built = buildDetailsForLabel(label);
+                  const nextSummary = built.summary ?? input.summary;
+                  return {
+                    humanDetails: {
+                      ...humanDetails,
+                      summary: nextSummary,
+                      actionDescription: built.actionDescription,
+                    },
+                    redactedSummary: nextSummary,
+                  };
+                },
+              }
+            : {}),
+        }
+      : {}),
   });
 
   if (!gateResult.ok) {
     throw new PolicyError(gateResult.error);
+  }
+  if (gateResult.resolvedLazyLabel !== undefined) {
+    input.onResolvedLazyLabel?.(gateResult.resolvedLazyLabel);
   }
   return gateResult.approvalConsumed ?? Boolean(helpers.m4Gate.getApprovalContinuation());
 }

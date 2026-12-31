@@ -223,9 +223,9 @@ export async function resolvePointerTarget(
     ctx.signal,
   );
   assertFrameAllowedOrThrow(resolver, tabId, rootFrame.frameId);
-  const viewport = await resolver.getStrictViewport(tabId, ctx.scopedCdp, ctx.signal);
 
   if (target.type === "coords") {
+    const viewport = await resolver.getStrictViewport(tabId, ctx.scopedCdp, ctx.signal);
     return resolveCoordsPointerTarget(
       resolver,
       overlaySuppressor,

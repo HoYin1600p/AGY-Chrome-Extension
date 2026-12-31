@@ -993,8 +993,12 @@ describe("action-pointer", () => {
           getApprovalContinuation: () => undefined,
           getRequester: () => ({ clientSessionId: "client-1" }),
           validateContinuationIfPresent: async () => ({ ok: true as const }),
-          checkOrConsume: vi.fn(async (input: { resolvedTargets: ReadonlyArray<{ label?: string }> }) => {
-            capturedLabel = input.resolvedTargets[0]?.label;
+          checkOrConsume: vi.fn(async (input: {
+            resolvedTargets: ReadonlyArray<{ label?: string }>;
+            resolveLazyHumanLabel?: () => Promise<string | undefined>;
+          }) => {
+            capturedLabel =
+              input.resolvedTargets[0]?.label ?? (await input.resolveLazyHumanLabel?.());
             return { ok: true as const };
           }),
         },
@@ -4793,7 +4797,13 @@ describe("action-pointer", () => {
             getApprovalContinuation: () => undefined,
             getRequester: () => ({ clientSessionId: "client-1" }),
             validateContinuationIfPresent: async () => ({ ok: true as const }),
-            checkOrConsume: vi.fn(async () => ({ ok: true as const, approvalConsumed: true })),
+            checkOrConsume: vi.fn(async (input: {
+              resolveLazyHumanLabel?: () => Promise<string | undefined>;
+            }) => ({
+              ok: true as const,
+              approvalConsumed: true,
+              resolvedLazyLabel: await input.resolveLazyHumanLabel?.(),
+            })),
           },
           authorityRevision: 1,
         },

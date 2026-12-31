@@ -204,10 +204,6 @@ export function buildTabSummary(
   const rawTitle = redactor ? redactor.redactText(displayTitle) : displayTitle;
   const urlMeta = truncateMetadata(rawUrl);
   const titleMeta = truncateMetadata(rawTitle);
-  const rawFavIcon = tab.favIconUrl
-    ? sanitizeOutgoingString(tab.favIconUrl)
-    : null;
-  const redactedFavIcon = rawFavIcon && redactor ? redactor.redactUrl(rawFavIcon) : rawFavIcon;
 
   return {
     tabId,
@@ -221,7 +217,6 @@ export function buildTabSummary(
     titleTruncated: titleMeta.truncated,
     url: urlMeta.value,
     urlTruncated: urlMeta.truncated,
-    favIconUrl: redactedFavIcon ? truncateMetadata(redactedFavIcon).value : null,
   };
 }
 
