@@ -3089,4 +3089,179 @@ describe("HeldInputTracker & dialog witness", () => {
       vi.useRealTimers();
     }
   });
+
+  it("restores cachedMeta and suppresses getFocusedRef when post-action meta read finishes after deadline, before abort, fails, or lacks tabsApi", async () => {
+    const { buildPostActionDelta } = await import("../action-dispatch.js");
+    const { MinPolicy } = await import("../min-policy.js");
+    const policy = new MinPolicy({
+      storage: { get: async () => ({}), set: async () => {} },
+      ownExtensionId: "abcdefghijklmnopabcdefghijklmnop",
+    });
+    const lease = await policy.createLease({
+      session: "sess-1",
+      tabId: 1,
+      clientSessionId: "client-1",
+      ownerConnectionId: "conn-1",
+      attachmentGeneration: "1",
+      documentGeneration: "1",
+    });
+
+    const makeBase = (signal: AbortSignal, deadlineAtMs: number, nowFn: () => number) => {
+      const getFocusedRef = vi.fn().mockResolvedValue("@e1");
+      const ctx = {
+        tabId: 1,
+        physicalAttachId: "phys-1",
+        getAttachmentGeneration: () => "1",
+        scopedCdp: { sendCommand: vi.fn(), onEvent: vi.fn(() => () => {}) } as never,
+        signal,
+        progress: {
+          ...createInitialProgress(),
+          phase: "confirmed" as const,
+          mutatingDispatched: true,
+          decisiveDispatched: true,
+          confirmed: true,
+        },
+        deadlineAtMs,
+        trackRawOperation: vi.fn(async (_l: string, fn: () => Promise<unknown>) => fn()),
+        isTerminated: () => false,
+        assertActive: () => {},
+        registerCleanup: vi.fn(),
+        unregisterCleanup: vi.fn(),
+      } as unknown as OperationContext;
+      const baseDeps = {
+        policy,
+        targetResolver: {
+          captureSnapshot: vi.fn().mockRejectedValue(new Error("boom")),
+          getTabNavRevision: vi.fn(() => 0),
+        },
+        actionTarget: { getFocusedRef },
+        attachmentCoordinator: {
+          getAttachmentGeneration: () => "1",
+          getPhysicalAttachId: () => "phys-1",
+        },
+        dialogCoordinator: {
+          hasActiveDialog: () => false,
+          getActiveDialog: () => undefined,
+          getDialogInfoForRequester: () => null,
+          subscribeDialogOpening: () => () => {},
+        },
+        scheduler: {
+          getRuntimeStateSnapshot: () => ({
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+        },
+        now: nowFn,
+      };
+      return { ctx, baseDeps, getFocusedRef };
+    };
+
+    const cached = { url: "https://safe.example/cached", title: "Cached" };
+
+    // (a) Read completing after deadline restores cachedMeta and suppresses getFocusedRef.
+    {
+      let nowMs = 1_000;
+      const controller = new AbortController();
+      const { ctx, baseDeps, getFocusedRef } = makeBase(controller.signal, 1_500, () => nowMs);
+      const delta = await buildPostActionDelta(
+        {
+          ...baseDeps,
+          tabsApi: {
+            get: vi.fn(async () => {
+              nowMs = 1_500;
+              return { id: 1, url: "https://live.example/after-deadline", title: "Late" } as chrome.tabs.Tab;
+            }),
+          },
+        } as never,
+        ctx,
+        lease,
+        { clientSessionId: "client-1" },
+        cached,
+        "Clicked (left)",
+        { includeSnapshot: false },
+      );
+      expect(delta.url).toBe(cached.url);
+      expect(delta.title).toBe(cached.title);
+      expect(getFocusedRef).not.toHaveBeenCalled();
+    }
+
+    // (b) Read resolving immediately before abort restores cachedMeta and suppresses getFocusedRef.
+    {
+      const controller = new AbortController();
+      const origRemove = controller.signal.removeEventListener.bind(controller.signal);
+      vi.spyOn(controller.signal, "removeEventListener").mockImplementation(
+        (...args: Parameters<AbortSignal["removeEventListener"]>) => {
+          origRemove(...args);
+          controller.abort();
+        },
+      );
+      const { ctx, baseDeps, getFocusedRef } = makeBase(controller.signal, 10_000, () => 1_000);
+      const delta = await buildPostActionDelta(
+        {
+          ...baseDeps,
+          tabsApi: {
+            get: vi.fn(async () => ({
+              id: 1,
+              url: "https://live.example/pre-abort",
+              title: "PreAbort",
+            }) as chrome.tabs.Tab),
+          },
+        } as never,
+        ctx,
+        lease,
+        { clientSessionId: "client-1" },
+        cached,
+        "Clicked (left)",
+        { includeSnapshot: false },
+      );
+      expect(delta.url).toBe(cached.url);
+      expect(delta.title).toBe(cached.title);
+      expect(getFocusedRef).not.toHaveBeenCalled();
+    }
+
+    // (c) Missing tabsApi on includeSnapshot: true skip path fails closed and suppresses getFocusedRef.
+    {
+      const controller = new AbortController();
+      const { ctx, baseDeps, getFocusedRef } = makeBase(controller.signal, 10_000, () => 1_000);
+      const delta = await buildPostActionDelta(
+        { ...baseDeps, tabsApi: undefined } as never,
+        ctx,
+        lease,
+        { clientSessionId: "client-1" },
+        cached,
+        "Clicked (left)",
+        { includeSnapshot: true, skipSnapshotSettle: true },
+      );
+      expect(delta.snapshot).toBeUndefined();
+      expect(delta.snapshotSkippedReason).toBe("capture_failed");
+      expect(delta.url).toBe(cached.url);
+      expect(delta.title).toBe(cached.title);
+      expect(getFocusedRef).not.toHaveBeenCalled();
+    }
+
+    // (d) Rejected tabs.get on includeSnapshot: false restores cachedMeta and suppresses getFocusedRef.
+    {
+      const controller = new AbortController();
+      const { ctx, baseDeps, getFocusedRef } = makeBase(controller.signal, 10_000, () => 1_000);
+      const delta = await buildPostActionDelta(
+        {
+          ...baseDeps,
+          tabsApi: { get: vi.fn().mockRejectedValue(new Error("tab vanished")) },
+        } as never,
+        ctx,
+        lease,
+        { clientSessionId: "client-1" },
+        cached,
+        "Clicked (left)",
+        { includeSnapshot: false },
+      );
+      expect(delta.url).toBe(cached.url);
+      expect(delta.title).toBe(cached.title);
+      expect(getFocusedRef).not.toHaveBeenCalled();
+    }
+  });
 });

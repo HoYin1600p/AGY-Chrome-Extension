@@ -296,4 +296,6 @@ Optional flags:
     - **47c:** `browser_click` with `includeSnapshot: false` redirecting via
       `/m4-redirect-to-blocked` omits all three snapshot fields, retains the
       pre-action URL and title (`/v014-nav-origin` / `"v0.1.4 Nav Origin"`),
-      does not leak the blocked origin, and omits `focusedRef`.
+      does not leak the blocked origin, and either omits `focusedRef` (if the
+      302 redirect is observed) or returns the clicked link's pre-navigation
+      ref (since `includeSnapshot: false` does not wait for the redirect).

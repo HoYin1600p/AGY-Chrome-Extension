@@ -704,6 +704,43 @@ describe("shouldSuppressCoveredStaticText", () => {
       ),
     ).toBe(true);
   });
+
+  it("rejects synthetic StaticText nodes that contain non-InlineTextBox descendants", () => {
+    const nodes: AxPruneNodeLike[] = [
+      { nodeId: "card", role: { value: "link" }, name: { value: "Title Body" }, childIds: ["h", "t"] },
+      { nodeId: "h", role: { value: "heading" }, name: { value: "Title" } },
+      { nodeId: "t", role: { value: "StaticText" }, name: { value: "Body" }, childIds: ["nested-h"] },
+      { nodeId: "nested-h", role: { value: "heading" }, name: { value: "Nested Ref" } },
+    ];
+    expect(
+      shouldSuppressCoveredStaticText(
+        nodes[0]!,
+        "link",
+        "Title Body",
+        false,
+        "",
+        makeCtx(nodes, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef }),
+      ),
+    ).toBe(false);
+
+    // Valid InlineTextBox child under StaticText remains allowed.
+    const validNodes: AxPruneNodeLike[] = [
+      { nodeId: "card", role: { value: "link" }, name: { value: "Title Body" }, childIds: ["h", "t"] },
+      { nodeId: "h", role: { value: "heading" }, name: { value: "Title" } },
+      { nodeId: "t", role: { value: "StaticText" }, name: { value: "Body" }, childIds: ["ib"] },
+      { nodeId: "ib", role: { value: "InlineTextBox" }, name: { value: "Body" } },
+    ];
+    expect(
+      shouldSuppressCoveredStaticText(
+        validNodes[0]!,
+        "link",
+        "Title Body",
+        false,
+        "",
+        makeCtx(validNodes, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef }),
+      ),
+    ).toBe(true);
+  });
 });
 
 describe("doubleEscapedInnerBytes & computeLineExtraBytes", () => {
@@ -722,6 +759,7 @@ describe("doubleEscapedInnerBytes & computeLineExtraBytes", () => {
       '[@e1] link "Say \\"hi\\""',
       "a\nb",
       "Line with \\backslash\\ and \t tab and \r CR",
+      "Control chars \b backspace \f formfeed \u0007 bell",
       "Emoji 🚀 and CJK 你好",
     ];
 

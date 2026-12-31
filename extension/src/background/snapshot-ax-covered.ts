@@ -20,6 +20,27 @@ function isAxPropTruthy(node: AxPruneNodeLike, propName: string): boolean {
   );
 }
 
+function onlyInlineTextBoxDescendants(
+  node: AxPruneNodeLike,
+  inheritedFrameId: string,
+  ctx: PruneSubtreeContext,
+  state: { visited: Set<string> },
+): boolean {
+  for (const cid of node.childIds ?? []) {
+    const child = ctx.axById.get(cid);
+    if (!child || state.visited.has(cid) || state.visited.size > MAX_PRUNE_SUBTREE_NODES) {
+      return false;
+    }
+    state.visited.add(cid);
+
+    const frameId = child.frameId || inheritedFrameId;
+    if (frameId !== ctx.rootFrameId) return false;
+    if (readAxStr(child.role) !== "InlineTextBox") return false;
+    if (!onlyInlineTextBoxDescendants(child, frameId, ctx, state)) return false;
+  }
+  return true;
+}
+
 function inspectCoveredDescendants(
   node: AxPruneNodeLike,
   inheritedFrameId: string,
@@ -60,7 +81,7 @@ function inspectCoveredDescendants(
     if (childRole === "StaticText") {
       if (childName) state.texts.push(childName);
       state.sawStaticText = true;
-      if (!inspectCoveredDescendants(child, frameId, ctx, state)) return false;
+      if (!onlyInlineTextBoxDescendants(child, frameId, ctx, state)) return false;
       continue;
     }
 

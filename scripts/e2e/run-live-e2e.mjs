@@ -6850,7 +6850,9 @@ async function main() {
     );
 
     // (47c) Default includeSnapshot: false click redirecting to a blocked origin
-    // retains pre-action URL/title without leaking the blocked origin or focusedRef.
+    // retains pre-action URL/title without leaking the blocked origin. Because
+    // includeSnapshot: false does not wait for the HTTP 302 redirect, focusedRef
+    // may either be omitted (redirect observed) or equal the clicked link ref.
     const v015BlockedOriginNav = (await mcp.callToolOk('browser_navigate', {
       tabId: redTabId,
       session: activeRedSession,
@@ -6892,8 +6894,9 @@ async function main() {
         `Check 47c: expected pre-action URL/title retained on blocked redirect, got: ${JSON.stringify(v015BlockedClick?.delta)}`,
       );
       assert(
-        !v015BlockedClick?.delta?.focusedRef,
-        `Check 47c: expected focusedRef omitted on blocked redirect, got: ${JSON.stringify(v015BlockedClick?.delta)}`,
+        !v015BlockedClick?.delta?.focusedRef ||
+          v015BlockedClick.delta.focusedRef === v015BlockedLinkRef,
+        `Check 47c: expected focusedRef omitted or equal to clicked link ref ${v015BlockedLinkRef} on blocked redirect, got: ${JSON.stringify(v015BlockedClick?.delta)}`,
       );
     } finally {
       await updateSettingsViaSidePanel({ allow: [], block: [] });

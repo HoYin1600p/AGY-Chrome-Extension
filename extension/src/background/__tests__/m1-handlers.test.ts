@@ -4102,4 +4102,105 @@ describe("OPT-5 browser_tab_open includeSnapshot", () => {
     expect(dOverflow.tab.runtimeState.execution).toBe("idle");
     overflowFix.expectAllListenersCleaned();
   });
+
+  it("syncs browser_navigate delta metadata with captured snapshot when title changes before capture", async () => {
+    const clock = 2_000;
+    const fix = makeOpt5Fixture(
+      { status: "complete", url: "https://example.com/start", title: "Start" },
+      { withScheduler: false, now: () => clock },
+    );
+    const opened = expectTabOpenOk(
+      await fix.handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "nav_sync_open",
+        clientSessionId: "cs_1",
+        connectionId: "conn_1",
+        deadlineMs: 10_000,
+        command: { tool: "browser_tab_open", params: { url: "https://example.com/start", claim: true } },
+      }),
+    );
+    const tabId = opened.tab.tabId;
+    const session = opened.lease!.sessionHandle;
+
+    const initialLongTitle = "T".repeat(MAX_TAB_METADATA_LEN + 100);
+    const finalShortTitle = "Done";
+    vi.mocked(fix.tabsApi.update).mockImplementationOnce(async (id, props) => {
+      const updated = {
+        ...fix.tabs.get(id)!,
+        ...props,
+        status: "complete" as const,
+        url: typeof props.url === "string" ? props.url : "https://example.com/final",
+        title: initialLongTitle,
+      };
+      fix.tabs.set(id, updated);
+      for (const cb of fix.updatedListeners) cb(id, { status: "complete" }, updated);
+      return updated;
+    });
+    fix.targetResolver.captureSnapshot.mockImplementationOnce(
+      async (tId: number, docGen: string, opts?: { maxSerializedContentBytes?: number }) => {
+        const cap = opts?.maxSerializedContentBytes ?? 1_000;
+        // Simulate title changing between updatedTab and snapshot capture.
+        const live = fix.tabs.get(tId)!;
+        fix.tabs.set(tId, { ...live, title: finalShortTitle });
+        return {
+          snapshot: {
+            tabId: tId,
+            attachmentGeneration: "7",
+            documentGeneration: docGen,
+            url: "https://example.com/final",
+            urlTruncated: false,
+            title: finalShortTitle,
+            titleTruncated: false,
+            nodeCount: 1,
+            truncated: true,
+            content: {
+              origin: "https://example.com",
+              boundary: "b",
+              content: "a".repeat(Math.max(100, cap)),
+            },
+            refs: [],
+          },
+          visibleRefs: [],
+          publish: () => true,
+        };
+      },
+    );
+
+    const navRes = await fix.handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "nav_sync_title",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      session,
+      deadlineMs: 10_000,
+      command: {
+        tool: "browser_navigate",
+        params: {
+          tabId,
+          action: "goto",
+          url: "https://example.com/final",
+          waitUntil: "load",
+          includeSnapshot: true,
+        },
+      },
+    });
+    expect(navRes?.kind).toBe("response");
+    if (navRes?.kind !== "response" || navRes.body.status !== "ok" || navRes.body.result.tool !== "browser_navigate") {
+      throw new Error(`expected browser_navigate ok response, got ${JSON.stringify(navRes)}`);
+    }
+    const navData = navRes.body.result.data;
+    expect(navData.delta.snapshot).toBeDefined();
+    expect(navData.delta.url).toBe(navData.delta.snapshot!.url);
+    expect(navData.delta.urlTruncated).toBe(false);
+    expect(navData.delta.title).toBe(finalShortTitle);
+    expect(navData.delta.titleTruncated).toBe(false);
+
+    const mcpWrapped = {
+      content: [{ type: "text", text: JSON.stringify(navData) }],
+    };
+    expect(new TextEncoder().encode(JSON.stringify(mcpWrapped)).byteLength).toBeLessThanOrEqual(10_240);
+    fix.expectAllListenersCleaned();
+  });
 });

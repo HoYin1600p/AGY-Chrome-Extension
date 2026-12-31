@@ -13746,7 +13746,8 @@ describe("TargetResolver", () => {
                             nodeId: 5,
                             backendNodeId: 8003,
                             nodeType: 1,
-                            nodeName: "SPAN",
+                            nodeName: "DIV",
+                            attributes: ["role", "heading"],
                             children: [
                               { nodeId: 6, nodeType: 3, nodeValue: "The root zone is the top level." },
                             ],
@@ -13758,6 +13759,14 @@ describe("TargetResolver", () => {
                 ],
               },
             ],
+          },
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return {
+          model: {
+            content: [0, 0, 200, 24, 200, 24, 0, 24],
+            border: [0, 0, 200, 24, 200, 24, 0, 24],
           },
         };
       }
@@ -13822,6 +13831,8 @@ describe("TargetResolver", () => {
     expect(text).not.toContain('StaticText "The DNS Root Zone"');
     // Uncovered sibling StaticText is preserved.
     expect(text).toContain('StaticText "Uncovered sibling note."');
+    // Backend node 8003 was marked seen during suppression, so shadow fallback omits it.
+    expect(text).not.toContain("[shadow]");
     resolver.dispose();
   });
 

@@ -55,8 +55,8 @@ async function readValidatedPostActionMeta(
       deadlineAtMs,
       nowFn,
     );
-    if (readRes.aborted || !readRes.tab) {
-      // Unverified metadata on timeout/abort/missing tab: fall back to approved
+    if (signal.aborted || nowFn() >= deadlineAtMs || readRes.aborted || !readRes.tab) {
+      // Unverified metadata on timeout/abort/expired deadline/missing tab: fall back to approved
       // pre-action cachedMeta and suppress focusedRef without registering lane work.
       return { meta: cachedMeta, blocked: true };
     }
@@ -343,7 +343,7 @@ export async function buildPostActionDelta(
   } else if (includeSnapshotEnabled) {
     if (snapshotFields.snapshotSkippedReason === "blocked_origin") {
       metaBlocked = true;
-    } else if (deps.tabsApi) {
+    } else {
       const refreshed = await readValidatedPostActionMeta(
         deps,
         ctx.tabId,
@@ -366,6 +366,7 @@ export async function buildPostActionDelta(
   const deadlineExpired = ctx.deadlineAtMs - nowFn() <= 0;
   const skipFocusedRef =
     metaBlocked ||
+    ctx.signal.aborted ||
     deadlineExpired ||
     (snapshotFields.snapshotSkippedReason !== undefined &&
       SKIP_FOCUSED_REF_REASONS.has(snapshotFields.snapshotSkippedReason));
