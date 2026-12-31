@@ -7542,4 +7542,507 @@ describe("action-target", () => {
       expect(selectMeta.options).toBeUndefined();
     });
   });
+
+  describe("M2B CDP & lazy approval label optimizations", () => {
+    it("ref-path resolvePointerTarget calls getStrictViewport once (not twice) while coords calls it once", async () => {
+      const refFake = makeFakeCdp((_t, method) => {
+        if (method === "DOM.scrollIntoViewIfNeeded") return {};
+        if (method === "DOM.getBoxModel") {
+          return { model: { border: [10, 10, 110, 10, 110, 50, 10, 50] } };
+        }
+        if (method === "DOM.getNodeForLocation") {
+          return { backendNodeId: 100, frameId: "root" };
+        }
+        if (method === "DOM.describeNode") {
+          return { node: { backendNodeId: 100, nodeName: "BUTTON" } };
+        }
+        if (method === "DOM.resolveNode") return { object: { objectId: "obj-1" } };
+        if (method === "Runtime.callFunctionOn") {
+          return { result: { type: "object", subtype: "null", value: null } };
+        }
+        return {};
+      });
+      const refResolver = makeFakeResolver({ root: ROOT_FRAME });
+      const refTarget = createActionTarget(refResolver);
+      await refTarget.resolvePointerTarget(
+        1,
+        "1",
+        { type: "ref", ref: "@e1", expectedAttachmentGeneration: "1", expectedDocumentGeneration: "1" },
+        {},
+        makeCtx(refFake.port),
+      );
+      expect(refResolver.getStrictViewport).toHaveBeenCalledTimes(1);
+      expect(refFake.calls.filter((c) => c.method === "DOM.getBoxModel").length).toBeGreaterThanOrEqual(2);
+
+      const coordResolver = makeFakeResolver({ root: ROOT_FRAME });
+      const coordTarget = createActionTarget(coordResolver);
+      await coordTarget.resolvePointerTarget(
+        1,
+        "1",
+        { type: "coords", x: 50, y: 30, expectedDocumentGeneration: "1" },
+        {},
+        makeCtx(refFake.port),
+      );
+      expect(coordResolver.getStrictViewport).toHaveBeenCalledTimes(1);
+    });
+
+    it("getFocusedRef returns null with 0 CDP calls when hasPublishedRefsForDoc returns false", async () => {
+      const fake = makeFakeCdp(() => {
+        throw new Error("Must not dispatch any CDP command when no refs are published");
+      });
+      const hasPublishedRefsForDoc = vi.fn(() => false);
+      const resolver = makeFakeResolver({ root: ROOT_FRAME }, undefined, { hasPublishedRefsForDoc });
+      const target = createActionTarget(resolver);
+      const ref = await target.getFocusedRef(1, "1", fake.port, new AbortController().signal);
+      expect(ref).toBeNull();
+      expect(hasPublishedRefsForDoc).toHaveBeenCalledWith(1, "1");
+      expect(resolver.ensureTabPrepared).not.toHaveBeenCalled();
+      expect(resolver.refreshFrameTreeForAction).not.toHaveBeenCalled();
+      expect(fake.calls).toHaveLength(0);
+    });
+
+    it("readRecipientApprovalLabel takes describeNode text-only shortcut when zero element children and falls back when element child exists", async () => {
+      const { readRecipientApprovalLabel } = await import("../action-dispatch.js");
+      const btn: ValidatedRecipient = {
+        tabId: 1,
+        attachmentGeneration: "1",
+        documentGeneration: "1",
+        frameId: "root",
+        sessionId: null,
+        sessionIncarnation: null,
+        origin: "https://a.example",
+        backendNodeId: 200,
+        childDocRevision: 0,
+        ancestorFrameDeps: [],
+        sensitive: false,
+        tagName: "button",
+      };
+
+      // Text-only node with complete childNodeCount: 1 CDP call total (no isolated world).
+      const textOnly = makeFakeCdp((_t, method) => {
+        if (method === "DOM.describeNode") {
+          return {
+            node: {
+              nodeName: "BUTTON",
+              attributes: [],
+              childNodeCount: 1,
+              children: [{ nodeType: 3, nodeValue: "  Confirm order  " }],
+            },
+          };
+        }
+        throw new Error(`Unexpected isolated-world CDP call: ${method}`);
+      });
+      expect(await readRecipientApprovalLabel(makeCtx(textOnly.port), btn)).toBe("Confirm order");
+      expect(textOnly.calls.map((c) => c.method)).toEqual(["DOM.describeNode"]);
+
+      // Element child present: falls back to isolated-world innerText inspection.
+      const withChild = makeFakeCdp((_t, method) => {
+        if (method === "DOM.describeNode") {
+          return {
+            node: {
+              nodeName: "BUTTON",
+              attributes: [],
+              childNodeCount: 2,
+              children: [
+                { nodeType: 3, nodeValue: "Delete " },
+                { nodeType: 1, nodeName: "B" },
+              ],
+            },
+          };
+        }
+        if (method === "Page.createIsolatedWorld") return { executionContextId: 9 };
+        if (method === "DOM.resolveNode") return { object: { objectId: "obj-btn" } };
+        if (method === "Runtime.callFunctionOn") return { result: { value: "Delete item" } };
+        if (method === "Runtime.releaseObject") return {};
+        return {};
+      });
+      expect(await readRecipientApprovalLabel(makeCtx(withChild.port), btn)).toBe("Delete item");
+      expect(withChild.calls.map((c) => c.method)).toEqual([
+        "DOM.describeNode",
+        "Page.createIsolatedWorld",
+        "DOM.resolveNode",
+        "Runtime.callFunctionOn",
+        "Runtime.releaseObject",
+      ]);
+
+      // Truncated child array (childNodeCount > children.length): falls back safely to isolated world.
+      const truncated = makeFakeCdp((_t, method) => {
+        if (method === "DOM.describeNode") {
+          return {
+            node: {
+              nodeName: "BUTTON",
+              attributes: [],
+              childNodeCount: 3,
+              children: [{ nodeType: 3, nodeValue: "Open " }],
+            },
+          };
+        }
+        if (method === "Page.createIsolatedWorld") return { executionContextId: 10 };
+        if (method === "DOM.resolveNode") return { object: { objectId: "obj-trunc" } };
+        if (method === "Runtime.callFunctionOn") return { result: { value: "Open settings menu" } };
+        if (method === "Runtime.releaseObject") return {};
+        return {};
+      });
+      expect(await readRecipientApprovalLabel(makeCtx(truncated.port), btn)).toBe("Open settings menu");
+      expect(truncated.calls.some((c) => c.method === "Page.createIsolatedWorld")).toBe(true);
+    });
+
+    it("executeClick skips lazy label CDP on allow, passes real label via buildHumanDetails on pending, enforces assertApprovalLabelUnchanged on consume, and drops redundant revalidation #1", async () => {
+      const { executeClick } = await import("../action-pointer.js");
+      const { HeldInputTracker } = await import("../action-dispatch.js");
+      const { createM4Gate } = await import("../m4-gate.js");
+      const { ApprovalStore } = await import("../approval-store.js");
+      const { PolicyEngine } = await import("../policy-engine.js");
+      const { SettingsStore } = await import("../settings-store.js");
+
+      const makeMemStorage = () => {
+        const data = new Map<string, unknown>();
+        return {
+          async get(keys?: string | string[] | Record<string, unknown> | null) {
+            const list = Array.isArray(keys) ? keys : typeof keys === "string" ? [keys] : [];
+            const out: Record<string, unknown> = {};
+            for (const k of list) {
+              if (data.has(k)) out[k] = structuredClone(data.get(k));
+            }
+            return out;
+          },
+          async set(items: Record<string, unknown>) {
+            for (const [k, v] of Object.entries(items)) {
+              data.set(k, structuredClone(v));
+            }
+          },
+        };
+      };
+
+      const refTarget = {
+        type: "ref" as const,
+        ref: "@e1",
+        expectedAttachmentGeneration: "1",
+        expectedDocumentGeneration: "1",
+      };
+      const recipient: ValidatedRecipient = {
+        tabId: 1,
+        attachmentGeneration: "1",
+        documentGeneration: "1",
+        frameId: "root",
+        sessionId: null,
+        sessionIncarnation: null,
+        origin: "https://a.example",
+        backendNodeId: 100,
+        pinnedBackendNodeId: 100,
+        childDocRevision: 0,
+        ancestorFrameDeps: [],
+        sensitive: false,
+        tagName: "button",
+        point: { x: 50, y: 30 },
+      };
+      const lease = {
+        session: "s1",
+        ownerConnectionId: "c1",
+        clientSessionId: "cs1",
+        tabId: 1,
+        leaseGeneration: "1",
+        attachmentGeneration: "1",
+        documentGeneration: "1",
+        resumeCredential: "a".repeat(64),
+      };
+
+      const makeHarness = async (autonomyMode: "autonomous" | "strict", labelText: string) => {
+        const currentLabel = labelText;
+        const describeCalls: string[] = [];
+        const mouseEvents: string[] = [];
+        const fakeCdp = makeFakeCdp((_t, method, params) => {
+          if (method === "DOM.describeNode") {
+            describeCalls.push(currentLabel);
+            return {
+              node: {
+                nodeName: "BUTTON",
+                attributes: [],
+                childNodeCount: 1,
+                children: [{ nodeType: 3, nodeValue: currentLabel }],
+              },
+            };
+          }
+          if (method === "Input.dispatchMouseEvent") {
+            mouseEvents.push(String(params?.type));
+          }
+          return {};
+        });
+        const revalidatePointerTarget = vi.fn(async () => recipient);
+        const resolvePointerTarget = vi.fn(async () => recipient);
+        const scheduler = {
+          ensureFocusEmulation: vi.fn(async () => undefined),
+          registerResource: vi.fn(),
+          getRuntimeStateSnapshot: () => ({
+            state: {
+              attachment: "attached" as const,
+              execution: "running" as const,
+              humanAuthority: "active" as const,
+              activeDialogGeneration: null,
+            },
+          }),
+        };
+        const dialogCoordinator = {
+          hasActiveDialog: () => false,
+          getActiveDialog: () => undefined,
+          getDialogInfoForRequester: () => null,
+          subscribeDialogOpening: () => () => undefined,
+          registerActionWaiter: () => ({
+            wait: Promise.resolve(null),
+            cancel: () => undefined,
+          }),
+          clearActionWaiter: () => undefined,
+        } as unknown as DialogCoordinatorPort;
+        const settingsStore = new SettingsStore({ storage: makeMemStorage() });
+        await settingsStore.ensureInit();
+        await settingsStore.update({ autonomyMode });
+        const policyEngine = new PolicyEngine({
+          settingsStore,
+          ownExtensionId: "abcdefghijklmnopabcdefghijklmnop",
+        });
+        const approvalStore = new ApprovalStore({
+          storage: makeMemStorage(),
+          now: () => 1_700_000_000_000,
+        });
+        await approvalStore.ensureInit();
+        const deps = {
+          policy: {
+            getDocumentGeneration: () => "1",
+            checkUrlAllowed: () => ({ ok: true, origin: "https://a.example" }),
+          },
+          targetResolver: {
+            isFrameAndAncestorsAllowedById: () => true,
+            getFrameEntry: () => ROOT_FRAME,
+            getChildDocRevision: () => 0,
+            captureAncestorFrameDeps: () => [],
+          },
+          actionTarget: {
+            resolvePointerTarget,
+            revalidatePointerTarget,
+            getFocusedRef: vi.fn(async () => null),
+          },
+          attachmentCoordinator: {
+            getAttachmentGeneration: () => "1",
+          },
+          dialogCoordinator,
+          scheduler,
+        };
+        return {
+          fakeCdp,
+          describeCalls,
+          mouseEvents,
+          revalidatePointerTarget,
+          policyEngine,
+          approvalStore,
+          deps,
+          makeHelpers: (continuation?: { approvalId: string; operationId: string }) => ({
+            heldInputs: new HeldInputTracker(scheduler as never, dialogCoordinator),
+            requester: { clientSessionId: "cs1", connectionId: "c1", session: "s1" },
+            cachedMeta: { url: "https://a.example/page", title: "Demo" },
+            attachmentGeneration: "1",
+            authorityRevision: 0,
+            m4Gate: createM4Gate({
+              profileId: "prof-1",
+              browserSessionId: "bs-1",
+              requester: { clientSessionId: "cs1", connectionId: "c1", session: "s1" },
+              approvalContinuation: continuation ?? null,
+              policyEngine,
+              approvalStore,
+            }),
+          }),
+        };
+      };
+
+      // 1. Allow path: 0 label describeNode calls, and only 2 revalidations (before + after mouseMoved).
+      {
+        const h = await makeHarness("autonomous", "Delete account");
+        const res = await executeClick(
+          makeCtx(h.fakeCdp.port),
+          h.deps as never,
+          { tabId: 1, target: refTarget },
+          lease,
+          h.makeHelpers() as never,
+        );
+        expect(res.value.hitPoint).toEqual({ x: 50, y: 30 });
+        expect(h.describeCalls).toHaveLength(0);
+        expect(h.revalidatePointerTarget).toHaveBeenCalledTimes(2);
+        expect(h.mouseEvents).toEqual(["mouseMoved", "mousePressed", "mouseReleased"]);
+      }
+
+      // 2. Grant creation + consume path: real label shown in UI details, drift caught on consume.
+      {
+        const h = await makeHarness("strict", "Transfer funds");
+        let pendingId = "";
+        let pendingOpId = "";
+        await expect(
+          executeClick(
+            makeCtx(h.fakeCdp.port),
+            h.deps as never,
+            { tabId: 1, target: refTarget },
+            lease,
+            h.makeHelpers() as never,
+          ),
+        ).rejects.toSatisfy((err: unknown) => {
+          if (!(err instanceof PolicyError) || err.protocolError.code !== "APPROVAL_PENDING") return false;
+          const details = err.protocolError.details as { approvalId: string; operationId: string };
+          pendingId = details.approvalId;
+          pendingOpId = details.operationId;
+          return true;
+        });
+        expect(h.describeCalls).toEqual(["Transfer funds"]);
+        const uiDetails = h.approvalStore.getHumanDetails(pendingId);
+        expect(uiDetails?.actionDescription).toBe("Click (left) on Transfer funds");
+
+        await h.approvalStore.approve(pendingId);
+        // Drift label between grant creation and pre-dispatch re-check -> STALE_ELEMENT_REF.
+        let calls = 0;
+        h.fakeCdp.port.sendCommand = vi.fn(async (_t, method, params) => {
+          if (method === "DOM.describeNode") {
+            calls += 1;
+            const value = calls === 1 ? "Transfer funds" : "Close account";
+            h.describeCalls.push(value);
+            return {
+              node: {
+                nodeName: "BUTTON",
+                attributes: [],
+                childNodeCount: 1,
+                children: [{ nodeType: 3, nodeValue: value }],
+              },
+            } as never;
+          }
+          if (method === "Input.dispatchMouseEvent") {
+            h.mouseEvents.push(String(params?.type));
+          }
+          return {} as never;
+        });
+        await expect(
+          executeClick(
+            makeCtx(h.fakeCdp.port),
+            h.deps as never,
+            { tabId: 1, target: refTarget },
+            lease,
+            h.makeHelpers({ approvalId: pendingId, operationId: pendingOpId }) as never,
+          ),
+        ).rejects.toSatisfy(
+          (err: unknown) => err instanceof PolicyError && err.protocolError.code === "STALE_ELEMENT_REF",
+        );
+        expect(h.mouseEvents).toEqual([]);
+      }
+    });
+
+    it("M2-FIX: readRecipientApprovalLabel rejects shadowRoots, mismatched childNodeCount, and multi-fragment text", async () => {
+      const { readRecipientApprovalLabel } = await import("../action-dispatch-labels.js");
+      const recipient: ValidatedRecipient = {
+        tabId: 1,
+        attachmentGeneration: "1",
+        documentGeneration: "1",
+        frameId: "root",
+        sessionId: null,
+        sessionIncarnation: 1,
+        origin: "https://a.example",
+        backendNodeId: 222,
+        childDocRevision: 0,
+        ancestorFrameDeps: [],
+        sensitive: false,
+        tagName: "button",
+      };
+
+      const runCase = async (descNode: Record<string, unknown>, isolatedText: string) => {
+        let isolatedCalled = false;
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.describeNode") return { node: descNode };
+          if (method === "Page.createIsolatedWorld") {
+            isolatedCalled = true;
+            return { executionContextId: 77 };
+          }
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-222" } };
+          if (method === "Runtime.callFunctionOn") return { result: { value: isolatedText } };
+          if (method === "Runtime.releaseObject") return {};
+          return {};
+        });
+        const label = await readRecipientApprovalLabel(makeCtx(fake.port), recipient);
+        return { label, isolatedCalled };
+      };
+
+      // Reject shadowRoots even with single text child and matching count.
+      expect(
+        await runCase(
+          {
+            nodeName: "CUSTOM-BTN",
+            attributes: [],
+            shadowRoots: [{ nodeId: 9, shadowRootType: "open" }],
+            childNodeCount: 1,
+            children: [{ nodeType: 3, nodeValue: "Light" }],
+          },
+          "Shadow Label",
+        ),
+      ).toEqual({ label: "Shadow Label", isolatedCalled: true });
+
+      // Reject undersized childNodeCount (0 !== 1) and oversized childNodeCount (2 !== 1).
+      expect(
+        await runCase(
+          {
+            nodeName: "BUTTON",
+            attributes: [],
+            childNodeCount: 0,
+            children: [{ nodeType: 3, nodeValue: "Short" }],
+          },
+          "Full Label",
+        ),
+      ).toEqual({ label: "Full Label", isolatedCalled: true });
+      expect(
+        await runCase(
+          {
+            nodeName: "BUTTON",
+            attributes: [],
+            childNodeCount: 2,
+            children: [{ nodeType: 3, nodeValue: "Short" }],
+          },
+          "Full Label",
+        ),
+      ).toEqual({ label: "Full Label", isolatedCalled: true });
+
+      // Reject missing childNodeCount.
+      expect(
+        await runCase(
+          {
+            nodeName: "BUTTON",
+            attributes: [],
+            children: [{ nodeType: 3, nodeValue: "Short" }],
+          },
+          "Full Label",
+        ),
+      ).toEqual({ label: "Full Label", isolatedCalled: true });
+
+      // Reject multi-fragment comment-split text ($1<!-- -->000).
+      expect(
+        await runCase(
+          {
+            nodeName: "BUTTON",
+            attributes: [],
+            childNodeCount: 3,
+            children: [
+              { nodeType: 3, nodeValue: "$1" },
+              { nodeType: 8, nodeValue: " " },
+              { nodeType: 3, nodeValue: "000" },
+            ],
+          },
+          "$1000",
+        ),
+      ).toEqual({ label: "$1000", isolatedCalled: true });
+
+      // Shortcut accepted on single text child with exact childNodeCount === 1 and no shadowRoots.
+      expect(
+        await runCase(
+          {
+            nodeName: "BUTTON",
+            attributes: [],
+            childNodeCount: 1,
+            children: [{ nodeType: 3, nodeValue: "Confirm" }],
+          },
+          "Should not run",
+        ),
+      ).toEqual({ label: "Confirm", isolatedCalled: false });
+    });
+  });
 });

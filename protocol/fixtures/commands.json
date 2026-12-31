@@ -1003,5 +1003,106 @@
       },
       "tool": "browser_click"
     }
+  },
+  {
+    "request": {
+      "params": {
+        "active": true,
+        "claim": true,
+        "includeSnapshot": true,
+        "url": "https://example.com/start"
+      },
+      "tool": "browser_tab_open"
+    },
+    "response": {
+      "data": {
+        "lease": {
+          "attachmentGeneration": "1",
+          "browserSessionId": "bsess_01",
+          "documentGeneration": "1",
+          "leaseGeneration": "4",
+          "profileId": "default",
+          "sessionHandle": "sess_01",
+          "tabId": 43
+        },
+        "snapshot": {
+          "attachmentGeneration": "1",
+          "content": {
+            "boundary": "untrusted_tab_open_snap_01",
+            "content": "[@e1] button \"Begin\"",
+            "origin": "https://example.com"
+          },
+          "documentGeneration": "1",
+          "nodeCount": 1,
+          "refs": [],
+          "tabId": 43,
+          "title": "Start",
+          "titleTruncated": false,
+          "truncated": false,
+          "url": "https://example.com/start",
+          "urlTruncated": false
+        },
+        "snapshotSettled": true,
+        "tab": {
+          "active": true,
+          "controlled": true,
+          "leaseGeneration": "4",
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "tabId": 43,
+          "title": "Start",
+          "titleTruncated": false,
+          "url": "https://example.com/start",
+          "urlTruncated": false,
+          "windowId": 1
+        }
+      },
+      "tool": "browser_tab_open"
+    }
+  },
+  {
+    "request": {
+      "params": {
+        "active": true,
+        "claim": true,
+        "includeSnapshot": true,
+        "url": "https://example.com/slow"
+      },
+      "tool": "browser_tab_open"
+    },
+    "response": {
+      "data": {
+        "lease": {
+          "attachmentGeneration": "1",
+          "browserSessionId": "bsess_01",
+          "documentGeneration": "1",
+          "leaseGeneration": "5",
+          "profileId": "default",
+          "sessionHandle": "sess_02",
+          "tabId": 44
+        },
+        "snapshotSkippedReason": "navigation_pending",
+        "tab": {
+          "active": true,
+          "controlled": true,
+          "leaseGeneration": "5",
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "tabId": 44,
+          "title": "Slow",
+          "titleTruncated": false,
+          "url": "https://example.com/slow",
+          "urlTruncated": false,
+          "windowId": 1
+        }
+      },
+      "tool": "browser_tab_open"
+    }
   }
 ]

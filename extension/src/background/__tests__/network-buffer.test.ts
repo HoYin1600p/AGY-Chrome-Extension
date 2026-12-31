@@ -369,4 +369,56 @@ describe("NetworkBuffer", () => {
       expect(utf8ByteLength(call[0])).toBeLessThanOrEqual(128 * 1024);
     }
   });
+
+  it("stops redacting after limit + 1 matching entries while preserving truncated, nextSeq, urlPattern, evicted, and clear", async () => {
+    const redactor = makeRedactor();
+    const buf = createNetworkBuffer({ redactor, storage: makeStorage(), maxEntriesPerTab: 20 });
+    await buf.ensureInit();
+
+    for (let i = 1; i <= 25; i++) {
+      emitRequestCycle(buf, 1, `req-${i}`, {
+        url:
+          i % 2 === 0
+            ? `https://example.com/match/${i}?apiKey=secret`
+            : `https://example.com/other/${i}?apiKey=secret`,
+        status: i % 2 === 0 ? 200 : 404,
+      });
+    }
+    vi.mocked(redactor.redactNetworkEntry).mockClear();
+
+    const page = await buf.read({ tabId: 1, limit: 3 }, LEASE, {});
+    expect(page.entries).toHaveLength(3);
+    expect(page.truncated).toBe(true);
+    expect(page.nextSeq).toBe(page.entries[2]!.seq);
+    expect(vi.mocked(redactor.redactNetworkEntry)).toHaveBeenCalledTimes(4);
+
+    // urlPattern + status filter stops at limit + 1 matches (not scanning all 20 ring entries)
+    vi.mocked(redactor.redactNetworkEntry).mockClear();
+    const filteredPage = await buf.read(
+      { tabId: 1, urlPattern: "/match/", statusMin: 200, statusMax: 299, limit: 2 },
+      LEASE,
+      {},
+    );
+    expect(filteredPage.entries).toHaveLength(2);
+    expect(filteredPage.entries.every((e) => e.url.includes("/match/"))).toBe(true);
+    expect(filteredPage.truncated).toBe(true);
+    expect(filteredPage.nextSeq).toBe(filteredPage.entries[1]!.seq);
+    expect(vi.mocked(redactor.redactNetworkEntry)).toHaveBeenCalledTimes(3);
+
+    // Eviction gap detection still sets truncated=true even when matching <= limit
+    vi.mocked(redactor.redactNetworkEntry).mockClear();
+    const evictedPage = await buf.read({ tabId: 1, sinceSeq: "1", limit: 100 }, LEASE, {});
+    expect(evictedPage.entries).toHaveLength(20);
+    expect(evictedPage.truncated).toBe(true);
+    expect(evictedPage.nextSeq).toBe("25");
+    expect(vi.mocked(redactor.redactNetworkEntry)).toHaveBeenCalledTimes(20);
+
+    // clear: true still empties the buffer after an early-stopped read
+    vi.mocked(redactor.redactNetworkEntry).mockClear();
+    const cleared = await buf.read({ tabId: 1, limit: 2, clear: true }, LEASE, {});
+    expect(cleared.entries).toHaveLength(2);
+    expect(cleared.truncated).toBe(true);
+    expect(vi.mocked(redactor.redactNetworkEntry)).toHaveBeenCalledTimes(3);
+    expect((await buf.read({ tabId: 1 }, LEASE, {})).entries).toHaveLength(0);
+  });
 });

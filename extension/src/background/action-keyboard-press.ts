@@ -18,6 +18,7 @@ import {
   focusAndResolveKeyboardRecipient,
   resolveApprovalTargetAndBinding,
 } from "./action-keyboard-focus.js";
+import { capturePreActionNavState } from "./post-action-nav-follow.js";
 import {
   type KeyChordStep,
   buildKeyChordSequence,
@@ -240,6 +241,16 @@ export async function executePressKey(
     beforeDispatchLabel: "before key dispatch",
   });
 
+  const mods = params.modifiers ?? [];
+  const allowNavigationFollow =
+    params.key === "Enter" ||
+    ((params.key === "ArrowLeft" || params.key === "ArrowRight") &&
+      mods.length === 1 &&
+      mods[0] === "alt");
+  const preActionNavState = allowNavigationFollow
+    ? capturePreActionNavState(deps, ctx.tabId, liveDocGen)
+    : undefined;
+
   const { dialog, dialogOpened } = await dispatchChordSteps({
     ctx,
     deps,
@@ -263,6 +274,9 @@ export async function executePressKey(
     {
       dialogOverride: dialogOpened ? dialog : undefined,
       includeSnapshot: params.includeSnapshot,
+      allowNavigationFollow,
+      preActionNavState,
+      authorityRevision: helpers.authorityRevision,
     },
   );
 

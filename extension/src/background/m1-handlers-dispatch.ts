@@ -1,9 +1,10 @@
 import type { CommandResponse, Envelope } from "../shared/generated/protocol.js";
 import { type LeaseRecord, PolicyError, makeProtocolError } from "./min-policy.js";
 import { handleReadText, handleScreenshot, handleSnapshot } from "./read-handlers.js";
-import { handleTabClaim, handleTabList, handleTabOpen, handleTabRelease } from "./tab-handlers.js";
+import { handleTabClaim, handleTabList, handleTabRelease } from "./tab-handlers.js";
 import { handleDialogCommand, handleStatusCommand } from "./m1-handlers-dialog.js";
 import { handleNavigateCommand } from "./m1-handlers-navigate.js";
+import { handleTabOpenCommand } from "./m1-handlers-tab-open.js";
 import {
   type M1SharedDeps,
   assertLeaseOwnership,
@@ -46,7 +47,7 @@ async function dispatchTabOrReadCommand(
     case "browser_tab_open":
       return {
         tool: "browser_tab_open",
-        data: await handleTabOpen(deps.getTabHandlerDeps(), env, env.command.params, signal),
+        data: await handleTabOpenCommand(deps, env, env.command.params, signal, deadlineAt),
       };
 
     case "browser_tab_claim":

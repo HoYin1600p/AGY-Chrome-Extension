@@ -289,6 +289,7 @@ const actionExecutor = createActionExecutor({
   lifecycleTracker,
   scheduler: tabScheduler,
   isPaused: isEffectivelyPaused,
+  isHandoffBlocked: (tabId) => humanHandoff.isAdmissionBlocked(tabId),
   getM4GateForEnv: (env) => {
     const id = refs.bridge?.getIdentity();
     if (!id) return undefined;

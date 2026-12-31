@@ -90,6 +90,7 @@ export async function readRecipientApprovalLabel(
   let nodeName = redirected ? "" : (recipient.tagName ?? "").toLowerCase();
   const attrMap: Record<string, string> = {};
   let childText = "";
+  let hasCompleteTextOnlyChildren = false;
 
   if (targetNodeId > 0) {
     try {
@@ -97,6 +98,8 @@ export async function readRecipientApprovalLabel(
         node?: {
           nodeName?: string;
           attributes?: string[];
+          childNodeCount?: number;
+          shadowRoots?: unknown[];
           children?: Array<{ nodeType?: number; nodeValue?: string }>;
         };
       }>(
@@ -121,6 +124,20 @@ export async function readRecipientApprovalLabel(
       }
       if (!recipient.sensitive) {
         childText = extractDescribeNodeText(desc?.node);
+        const children = desc?.node?.children;
+        const childCount = desc?.node?.childNodeCount;
+        const hasShadowRoots =
+          Array.isArray(desc?.node?.shadowRoots) && desc.node.shadowRoots.length > 0;
+        // Only shortcut to DOM.describeNode text when the node has no shadow root
+        // and exactly one text child matching childNodeCount (rejecting comment-split
+        // fragments such as $1<!-- -->000 or partial/omitted child arrays).
+        hasCompleteTextOnlyChildren =
+          !hasShadowRoots &&
+          Array.isArray(children) &&
+          children.length === 1 &&
+          children[0]?.nodeType === 3 &&
+          Number.isInteger(childCount) &&
+          childCount === children.length;
       }
     } catch (err) {
       if (ctx.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
@@ -151,6 +168,9 @@ export async function readRecipientApprovalLabel(
         if (val.length > 0) return val.slice(0, 128);
       }
     } else if (nodeName !== "textarea" && nodeName !== "select") {
+      if (childText.length > 0 && hasCompleteTextOnlyChildren) {
+        return childText.slice(0, 128);
+      }
       if (targetNodeId > 0 && recipient.frameId) {
         try {
           const worldRes = await ctx.scopedCdp.sendCommand<{ executionContextId?: number }>(

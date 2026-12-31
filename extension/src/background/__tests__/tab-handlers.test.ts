@@ -3,6 +3,7 @@ import type { Envelope } from "../../shared/generated/protocol.js";
 import type { CdpPort } from "../debugger-transport.js";
 import type { AttachmentCoordinatorPort, ReservedLogicalGeneration } from "../m3-ports.js";
 import { MinPolicy } from "../min-policy.js";
+import { buildTabSummary } from "../tab-handlers-helpers.js";
 import { handleTabClaim, handleTabRelease } from "../tab-handlers.js";
 
 function makeReq(
@@ -314,5 +315,38 @@ describe("tab-handlers M3 integration", () => {
       "1",
     );
     expect(h.deps.onTabReleased).not.toHaveBeenCalled();
+  });
+
+  it("buildTabSummary omits favIconUrl even when tab carries a data URL favicon", () => {
+    const summary = buildTabSummary(
+      {
+        id: 10,
+        index: 0,
+        windowId: 1,
+        highlighted: false,
+        active: true,
+        pinned: false,
+        incognito: false,
+        selected: false,
+        discarded: false,
+        autoDiscardable: true,
+        groupId: -1,
+        frozen: false,
+        lastAccessed: 0,
+        url: "https://example.com/",
+        title: "Example",
+        favIconUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      },
+      {
+        attachment: "detached",
+        execution: "idle",
+        humanAuthority: "active",
+        activeDialogGeneration: null,
+      },
+    );
+    expect("favIconUrl" in summary).toBe(false);
+    expect(summary.favIconUrl).toBeUndefined();
+    expect(summary.url).toBe("https://example.com/");
+    expect(summary.title).toBe("Example");
   });
 });

@@ -14,7 +14,6 @@ import {
 import {
   DEADLINE_RESERVE_MS,
   delayWithAbort,
-  readTabMetadataSafe,
   resolveLiveDocGen,
 } from "./action-dispatch.js";
 import type { CdpPort } from "./debugger-transport.js";
@@ -38,10 +37,13 @@ import {
   makeProtocolError,
 } from "./min-policy.js";
 import type { PostActionSnapshotSettleConfig } from "./post-action-snapshot-settle.js";
+import { readTabWithBoundedAbort } from "./post-action-snapshot-guards.js";
 import type { WebNavigationCommittedEventLike } from "./navigation-wait-types.js";
 import type { TabsApiLike } from "./tab-handlers.js";
+import { getDisplayTabUrl, validateTabUrls } from "./tab-handlers-helpers.js";
 
 export const DEFAULT_POLL_INTERVAL_MS = 100;
+export const WAIT_META_READ_CAP_MS = 500;
 export const DIALOG_INTERRUPTED_SUMMARY = "Wait interrupted: dialog active";
 
 export interface WaitWebNavigationApiLike {
@@ -107,6 +109,7 @@ export interface ActiveWaitContext {
   readonly isLeaseCurrent: () => boolean;
   readonly assertLeaseCurrent: () => void;
   readonly abortWait: (reason: unknown) => void;
+  readonly recordCachedMeta: (meta: { readonly url: string; readonly title: string }) => void;
   readonly makeResult: (
     satisfied: boolean,
     summary: string,
@@ -230,6 +233,62 @@ export function redactTextSnippet(
   return snippet;
 }
 
+export type WaitTabMetaStatus = "verified" | "blocked" | "unavailable";
+
+export interface ValidatedWaitTabMeta {
+  readonly url: string;
+  readonly title: string;
+  readonly status: WaitTabMetaStatus;
+}
+
+export interface WaitMetaReadOptions {
+  readonly signal?: AbortSignal;
+  readonly capMs?: number;
+  readonly deadlineAtMs?: number;
+}
+
+/**
+ * Reads tab metadata with a bounded abort-aware `tabs.get` and validates BOTH
+ * committed `url` and `pendingUrl` against origin policy.
+ * - `"verified"`: tab was read and passed URL policy checks.
+ * - `"blocked"`: tab was read and failed URL policy checks; safe `fallback` is returned.
+ * - `"unavailable"`: `tabsApi` is absent, read timed out/aborted/errored, or returned no tab;
+ *   safe `fallback` is returned.
+ */
+export async function readValidatedWaitTabMeta(
+  deps: Pick<WaitHandlersDeps, "policy" | "tabsApi" | "now">,
+  tabId: number,
+  fallback: { readonly url: string; readonly title: string } = { url: "", title: "" },
+  options?: WaitMetaReadOptions,
+): Promise<ValidatedWaitTabMeta> {
+  if (!deps.tabsApi) {
+    return { url: fallback.url, title: fallback.title, status: "unavailable" };
+  }
+  try {
+    const readRes = await readTabWithBoundedAbort(
+      deps.tabsApi,
+      tabId,
+      options?.signal,
+      options?.capMs ?? WAIT_META_READ_CAP_MS,
+      options?.deadlineAtMs,
+      deps.now,
+    );
+    if (readRes.aborted || !readRes.tab) {
+      return { url: fallback.url, title: fallback.title, status: "unavailable" };
+    }
+    if (!validateTabUrls(deps.policy, readRes.tab, true).ok) {
+      return { url: fallback.url, title: fallback.title, status: "blocked" };
+    }
+    return {
+      url: getDisplayTabUrl(readRes.tab, fallback.url),
+      title: readRes.tab.title ?? fallback.title,
+      status: "verified",
+    };
+  } catch {
+    return { url: fallback.url, title: fallback.title, status: "unavailable" };
+  }
+}
+
 export async function buildWaitDelta(
   deps: WaitHandlersDeps,
   tabId: number,
@@ -245,11 +304,37 @@ export async function buildWaitDelta(
     readonly url: string;
     readonly title: string;
     readonly docGen?: import("../shared/generated/protocol.js").DocumentGeneration;
+    readonly urlTruncated?: boolean;
+    readonly titleTruncated?: boolean;
   },
+  fallbackMeta:
+    | { readonly url: string; readonly title: string }
+    | (() => { readonly url: string; readonly title: string }) = { url: "", title: "" },
+  metaReadOptions?: WaitMetaReadOptions,
 ): Promise<ActionDelta> {
-  const meta = metadataOverride
-    ? { url: metadataOverride.url, title: metadataOverride.title }
-    : await readTabMetadataSafe(deps.tabsApi, tabId, { url: "", title: "" });
+  const resolveFallback = (): { readonly url: string; readonly title: string } =>
+    typeof fallbackMeta === "function" ? fallbackMeta() : fallbackMeta;
+  let meta: {
+    readonly url: string;
+    readonly title: string;
+    readonly urlTruncated?: boolean;
+    readonly titleTruncated?: boolean;
+  };
+  if (metadataOverride) {
+    meta = {
+      url: metadataOverride.url,
+      title: metadataOverride.title,
+      urlTruncated: metadataOverride.urlTruncated,
+      titleTruncated: metadataOverride.titleTruncated,
+    };
+  } else {
+    const readMeta = await readValidatedWaitTabMeta(deps, tabId, { url: "", title: "" }, metaReadOptions);
+    const fallback = resolveFallback();
+    meta =
+      readMeta.status === "verified"
+        ? { url: readMeta.url, title: readMeta.title }
+        : { url: fallback.url, title: fallback.title };
+  }
   const dialog = deps.dialogCoordinator.getDialogInfoForRequester(tabId, requester);
   const runtimeState = deps.scheduler.getRuntimeStateSnapshot(tabId).state;
   const attachmentGeneration = deps.attachmentCoordinator.getAttachmentGeneration(tabId) ?? null;
@@ -259,7 +344,9 @@ export async function buildWaitDelta(
     documentGeneration:
       metadataOverride?.docGen ?? resolveLiveDocGen(deps.policy, tabId, lease.documentGeneration),
     url: meta.url,
+    urlTruncated: meta.urlTruncated,
     title: meta.title,
+    titleTruncated: meta.titleTruncated,
     focusedRef: null,
     runtimeState,
     dialog,

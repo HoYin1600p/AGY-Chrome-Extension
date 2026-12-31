@@ -58,7 +58,7 @@ Optional flags:
   deletes temporary directories, and emits the final JSON pass summary only
   after teardown succeeds.
 
-## Verified Checks (45 checks)
+## Checks (46; Checks 45–46 pending live CfT run)
 
 1. `agy-chrome doctor --json` returns `ok: true` with `warnings: []`.
 2. Native host connects and publishes a live profile descriptor with `profileId` and `browserSessionId`.
@@ -262,3 +262,24 @@ Optional flags:
     `browser_snapshot({ interactiveOnly: true, compact: true })` asserting
     `refs: []`, equal `nodeCount`, and `>55%` payload shrink (syntax-verified
     pending live CfT run when the HKCU NMH registry key is free).
+46. v0.1.4 AX pruning, modal-first fallback, nav auto-follow,
+    `browser_tab_open(includeSnapshot: true)`, and `favIconUrl` omission
+    (syntax-verified pending live CfT run):
+    - **46a:** `/v014-static-text-cap` (non-overflow single paragraph) asserts
+      retained `160`-char `StaticText` truncation (`…` + `truncated: true`) and
+      MCP-wrapped `.raw` payload `<= 10,240 B`; separate overflow fixture
+      `/v014-ax-modal` asserts MCP-wrapped `.raw` payload `<= 10,240 B` and
+      modal-first interactive fallback keeping `Modal Confirm Action` reachable.
+    - **46b:** Click nav auto-follow (`/v014-nav-origin` -> `/v014-nav-dest`),
+      dialog accept nav auto-follow (`/v014-dlg-nav-dest`), slow-nav (`2,500 ms`
+      vs `1,800 ms` cap) degrading cleanly to `navigation_pending` /
+      `deadline_insufficient`, and blocked-origin redirect via
+      `/m4-redirect-to-blocked` returning `snapshotSkippedReason: "blocked_origin"`
+      without leaking the blocked URL in `delta.url`.
+    - **46c:** `browser_tab_open({ claim: false, includeSnapshot: true })`
+      rejected with `INVALID_PARAMS`, and `browser_tab_open({ claim: true,
+      includeSnapshot: true })` returning a compact inline snapshot (`refs: []`)
+      with no `resumeCredential` leaked to MCP callers.
+    - **46d:** `favIconUrl` omitted from `browser_tab_open` and
+      `browser_tab_list` tab summaries even when loading a page with a
+      `data:image/png;base64,...` favicon.

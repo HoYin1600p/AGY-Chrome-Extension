@@ -1,5 +1,6 @@
 import type { WaitOutput } from "../shared/generated/protocol.js";
-import { readTabMetadataSafe } from "./action-dispatch.js";
+import { readTabWithBoundedAbort } from "./post-action-snapshot-guards.js";
+import { getDisplayTabUrl, validateTabUrls } from "./tab-handlers-helpers.js";
 import {
   type ActiveWaitContext,
   DIALOG_INTERRUPTED_SUMMARY,
@@ -124,7 +125,19 @@ export async function waitForUrlCondition(
   ctx: ActiveWaitContext,
   condition: Extract<WaitCondition, { kind: "url" }>,
 ): Promise<WaitOutput> {
-  const { deps, tabId, waitSignal, isLeaseCurrent, abortWait, makeResult } = ctx;
+  const {
+    deps,
+    tabId,
+    signal,
+    waitSignal,
+    wallDeadlineAtMs,
+    isTimedOut,
+    isLeaseCurrent,
+    assertLeaseCurrent,
+    abortWait,
+    recordCachedMeta,
+    makeResult,
+  } = ctx;
   const exact = Boolean(condition.exact);
   let matchedUrl: string | null = null;
   let resolveMatch: ((url: string) => void) | null = null;
@@ -132,8 +145,15 @@ export async function waitForUrlCondition(
     resolveMatch = resolve;
   });
 
+  const isTerminated = (): boolean =>
+    isTimedOut() ||
+    signal.aborted ||
+    waitSignal.aborted ||
+    isDialogInterrupted(ctx) ||
+    ctx.remainingMs() <= 0;
+
   const checkUrl = (url: string | undefined): void => {
-    if (!url || matchedUrl !== null) return;
+    if (!url || matchedUrl !== null || isTerminated()) return;
     if (!isLeaseCurrent()) {
       abortWait(new DOMException("Lease lost", "AbortError"));
       return;
@@ -146,18 +166,64 @@ export async function waitForUrlCondition(
 
   // Subscribe-before-check across tabs.onUpdated, webNavigation, and CDP in-doc nav.
   const unbind = bindUrlListeners(ctx, checkUrl);
+  const initialReadController = new AbortController();
+  const onWaitAbort = (): void => {
+    initialReadController.abort(waitSignal.reason);
+  };
+  if (waitSignal.aborted) {
+    onWaitAbort();
+  } else {
+    waitSignal.addEventListener("abort", onWaitAbort, { once: true });
+  }
   try {
-    const currentMeta = await readTabMetadataSafe(deps.tabsApi, tabId, { url: "", title: "" });
-    checkUrl(currentMeta.url);
+    // Bounded current-URL sample runs asynchronously without delaying listener registration
+    // or blocking transient URL matches observed while tabs.get is pending.
+    if (deps.tabsApi && !isTerminated()) {
+      void readTabWithBoundedAbort(
+        deps.tabsApi,
+        tabId,
+        initialReadController.signal,
+        Math.max(0, ctx.remainingMs()),
+        wallDeadlineAtMs,
+        deps.now,
+      ).then(
+        (readRes) => {
+          if (readRes.aborted || !readRes.tab || isTerminated()) return;
+          if (!isLeaseCurrent()) {
+            abortWait(new DOMException("Lease lost", "AbortError"));
+            return;
+          }
+          const displayUrl = getDisplayTabUrl(readRes.tab, "");
+          if (validateTabUrls(deps.policy, readRes.tab, true).ok) {
+            recordCachedMeta({ url: displayUrl, title: readRes.tab.title ?? "" });
+          }
+          checkUrl(readRes.tab.url);
+        },
+        () => undefined,
+      );
+    }
     if (matchedUrl === null) {
       await awaitMatchOrAbort(matchPromise, waitSignal);
     }
+    // Recheck terminal state before accepting any match after async wait/metadata read.
+    assertLeaseCurrent();
+    if (isDialogInterrupted(ctx)) {
+      return await makeResult(false, DIALOG_INTERRUPTED_SUMMARY);
+    }
+    if (isTimedOut() || matchedUrl === null) {
+      return await makeResult(false, 'Wait condition "url" timed out');
+    }
+    assertNotCancelled(ctx);
+    const safeMatchedUrl =
+      matchedUrl !== null && deps.policy.checkUrlAllowed(matchedUrl).ok ? matchedUrl : null;
     return await makeResult(
       true,
       "URL condition matched",
-      redactMatchedUrl(deps.redactor, matchedUrl),
+      redactMatchedUrl(deps.redactor, safeMatchedUrl),
     );
   } finally {
+    initialReadController.abort();
+    waitSignal.removeEventListener("abort", onWaitAbort);
     unbind();
   }
 }

@@ -17,7 +17,9 @@ import {
   DIALOG_LANE_WAIT_MS,
   INLINE_SNAPSHOT_PLACEHOLDER_ID,
   capturePostActionSnapshot,
+  capturePreActionNavState,
 } from "./post-action-snapshot.js";
+import { readTabWithBoundedAbort } from "./post-action-snapshot-guards.js";
 import { normalizeIncludeSnapshot, validateOptionalBoolean } from "./post-action-snapshot-validate.js";
 import { buildTabSummary, getDisplayTabUrl, validateTabUrls } from "./tab-handlers.js";
 import {
@@ -31,6 +33,8 @@ import {
   makeRequesterContext,
   originFromUrlString,
 } from "./m1-handlers-shared.js";
+
+const DIALOG_META_READ_CAP_MS = 500;
 
 async function resolveDialogOriginPolicy(
   deps: M1SharedDeps,
@@ -125,21 +129,41 @@ async function checkDialogApprovalGate(
 }
 
 async function fetchDialogTabMetadata(
+  policy: M1SharedDeps["policy"],
   tabsApi: M1SharedDeps["tabsApi"],
   tabId: number,
-): Promise<{ url: string; title: string }> {
-  let url = "about:blank";
-  let title = "";
-  if (tabsApi) {
-    try {
-      const tab = await tabsApi.get(tabId);
-      url = getDisplayTabUrl(tab, "about:blank");
-      title = tab.title ?? "";
-    } catch {
-      // Best-effort metadata fetch; never attach debugger.
-    }
+  fallback: { readonly url: string; readonly title: string },
+  signal?: AbortSignal,
+  deadlineAtMs?: number,
+  nowFn?: () => number,
+): Promise<{ readonly url: string; readonly title: string; readonly blocked: boolean }> {
+  if (!tabsApi) {
+    return { ...fallback, blocked: false };
   }
-  return { url, title };
+  try {
+    const readRes = await readTabWithBoundedAbort(
+      tabsApi,
+      tabId,
+      signal,
+      DIALOG_META_READ_CAP_MS,
+      deadlineAtMs,
+      nowFn,
+    );
+    if (readRes.aborted) {
+      return { ...fallback, blocked: false };
+    }
+    if (!readRes.tab || !validateTabUrls(policy, readRes.tab, true).ok) {
+      return { ...fallback, blocked: true };
+    }
+    return {
+      url: getDisplayTabUrl(readRes.tab, fallback.url),
+      title: readRes.tab.title ?? fallback.title,
+      blocked: false,
+    };
+  } catch {
+    // Best-effort metadata fetch; never attach debugger.
+    return { ...fallback, blocked: false };
+  }
 }
 
 export async function handleDialogCommand(
@@ -169,6 +193,23 @@ export async function handleDialogCommand(
   // Context 3: dialog control-lane approval gate (strict mode) while dialog is active.
   await checkDialogApprovalGate(deps, env, params, lease, requester, dialogOriginUrl, signal);
 
+  const wantSnapshot = normalizeIncludeSnapshot(params.includeSnapshot);
+  const allowNavigationFollow = params.action === "accept";
+  const preActionNavState =
+    wantSnapshot && allowNavigationFollow
+      ? capturePreActionNavState(
+          {
+            policy: deps.policy,
+            targetResolver: deps.targetResolver,
+            lifecycleTracker: deps.lifecycleTracker,
+            now: deps.now,
+          },
+          params.tabId,
+          deps.policy.getDocumentGeneration(params.tabId),
+        )
+      : undefined;
+  const authorityRevision = deps.humanHandoff?.getTabAuthorityRevision(params.tabId);
+
   const result = await deps.dialogCoordinator.handleDialog(
     params.tabId,
     params,
@@ -177,7 +218,21 @@ export async function handleDialogCommand(
     signal,
   );
 
-  const { url, title } = await fetchDialogTabMetadata(deps.tabsApi, params.tabId);
+  const effectiveDeadlineAt = deadlineAt ?? deps.now() + deps.navigationTimeoutMs;
+  const approvedFallbackMeta = { url: dialogOriginUrl, title: "" };
+  const fetchedMeta = await fetchDialogTabMetadata(
+    deps.policy,
+    deps.tabsApi,
+    params.tabId,
+    approvedFallbackMeta,
+    signal,
+    effectiveDeadlineAt,
+    deps.now,
+  );
+  let url = fetchedMeta.url;
+  let title = fetchedMeta.title;
+  let urlTruncated: boolean | undefined;
+  let titleTruncated: boolean | undefined;
 
   // Re-check requester authorization after awaiting metadata fetch so follow-up
   // dialog disclosure always matches current lease/origin policy.
@@ -194,11 +249,10 @@ export async function handleDialogCommand(
   let snapshotSettled: boolean | undefined;
   let snapshotSkippedReason: SnapshotSkipReason | undefined;
 
-  if (normalizeIncludeSnapshot(params.includeSnapshot)) {
+  if (wantSnapshot) {
     if (followUpDialog) {
       snapshotSkippedReason = "dialog_active";
     } else if (deps.attachmentCoordinator && deps.dialogCoordinator) {
-      const effectiveDeadlineAt = deadlineAt ?? deps.now() + deps.navigationTimeoutMs;
       const outcome = await capturePostActionSnapshot({
         deps: {
           policy: deps.policy,
@@ -230,6 +284,9 @@ export async function handleDialogCommand(
         runtimeState: buildTabRuntimeState(deps, params.tabId),
         acquireNormalLane: true,
         laneWaitMs: DIALOG_LANE_WAIT_MS,
+        allowNavigationFollow,
+        preActionNavState,
+        authorityRevision,
         estimateCandidateResponse: (candidateDelta) => ({
           v: 1,
           kind: "response",
@@ -251,8 +308,16 @@ export async function handleDialogCommand(
       if ("snapshot" in outcome) {
         snapshot = outcome.snapshot;
         snapshotSettled = outcome.snapshotSettled;
+        url = snapshot.url;
+        urlTruncated = snapshot.urlTruncated;
+        title = snapshot.title;
+        titleTruncated = snapshot.titleTruncated;
       } else {
         snapshotSkippedReason = outcome.snapshotSkippedReason;
+        if (snapshotSkippedReason === "blocked_origin" || fetchedMeta.blocked) {
+          url = approvedFallbackMeta.url;
+          title = approvedFallbackMeta.title;
+        }
       }
       followUpDialog = deps.dialogCoordinator.getDialogInfoForRequester(
         params.tabId,
@@ -270,7 +335,9 @@ export async function handleDialogCommand(
     attachmentGeneration: deps.debuggerTransport.getAttachmentGeneration(params.tabId) ?? null,
     documentGeneration: deps.policy.getDocumentGeneration(params.tabId),
     url,
+    urlTruncated,
     title,
+    titleTruncated,
     focusedRef: null,
     runtimeState: buildTabRuntimeState(deps, params.tabId),
     dialog: followUpDialog,
@@ -350,7 +417,7 @@ export async function handleStatusCommand(
         browserName: "chrome",
         browserSessionId: identity.browserSessionId,
         connected,
-        extensionVersion: identity.extensionVersion ?? "0.1.3",
+        extensionVersion: identity.extensionVersion ?? "0.1.4",
         hostGeneration: hostGeneration ?? "0",
         isDefault: true,
         profileId: identity.profileId,

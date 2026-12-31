@@ -20,6 +20,7 @@ export interface PreparedApprovalTarget {
   readonly preResolvedRecipient: ValidatedRecipient | undefined;
   readonly deferredOffscreen: boolean;
   readonly strictOffscreenBinding: boolean;
+  readonly resolveLazyHumanLabel?: () => Promise<string | undefined>;
 }
 
 /**
@@ -42,6 +43,7 @@ export async function prepareApprovalTarget(
     readonly force: boolean;
     readonly allowLabelHit: boolean;
     readonly overlayTag: string;
+    readonly lazyLabel?: boolean;
   },
 ): Promise<PreparedApprovalTarget> {
   if (
@@ -91,17 +93,29 @@ export async function prepareApprovalTarget(
       preResolvedRecipient.actionableOwnerBackendNodeId ??
       preResolvedRecipient.pinnedBackendNodeId ??
       preResolvedRecipient.backendNodeId;
-    const label = await readRecipientApprovalLabel(
-      ctx,
-      labelTargetNodeId === preResolvedRecipient.backendNodeId
-        ? preResolvedRecipient
-        : {
-            ...preResolvedRecipient,
-            backendNodeId: labelTargetNodeId,
-            tagName: "",
-            inputType: undefined,
-          },
-    );
+    const readLabel = () =>
+      readRecipientApprovalLabel(
+        ctx,
+        labelTargetNodeId === preResolvedRecipient.backendNodeId
+          ? preResolvedRecipient
+          : {
+              ...preResolvedRecipient,
+              backendNodeId: labelTargetNodeId,
+              tagName: "",
+              inputType: undefined,
+            },
+      );
+    if (options.lazyLabel === true && helpers.m4Gate) {
+      const approvedBinding = recipientToApprovalBinding(preResolvedRecipient);
+      return {
+        approvedBinding,
+        preResolvedRecipient,
+        deferredOffscreen: false,
+        strictOffscreenBinding: false,
+        resolveLazyHumanLabel: readLabel,
+      };
+    }
+    const label = await readLabel();
     const approvedBinding = recipientToApprovalBinding(preResolvedRecipient, label);
     return {
       approvedBinding,

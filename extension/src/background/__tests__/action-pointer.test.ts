@@ -993,8 +993,12 @@ describe("action-pointer", () => {
           getApprovalContinuation: () => undefined,
           getRequester: () => ({ clientSessionId: "client-1" }),
           validateContinuationIfPresent: async () => ({ ok: true as const }),
-          checkOrConsume: vi.fn(async (input: { resolvedTargets: ReadonlyArray<{ label?: string }> }) => {
-            capturedLabel = input.resolvedTargets[0]?.label;
+          checkOrConsume: vi.fn(async (input: {
+            resolvedTargets: ReadonlyArray<{ label?: string }>;
+            resolveLazyHumanLabel?: () => Promise<string | undefined>;
+          }) => {
+            capturedLabel =
+              input.resolvedTargets[0]?.label ?? (await input.resolveLazyHumanLabel?.());
             return { ok: true as const };
           }),
         },
@@ -4793,7 +4797,13 @@ describe("action-pointer", () => {
             getApprovalContinuation: () => undefined,
             getRequester: () => ({ clientSessionId: "client-1" }),
             validateContinuationIfPresent: async () => ({ ok: true as const }),
-            checkOrConsume: vi.fn(async () => ({ ok: true as const, approvalConsumed: true })),
+            checkOrConsume: vi.fn(async (input: {
+              resolveLazyHumanLabel?: () => Promise<string | undefined>;
+            }) => ({
+              ok: true as const,
+              approvalConsumed: true,
+              resolvedLazyLabel: await input.resolveLazyHumanLabel?.(),
+            })),
           },
           authorityRevision: 1,
         },
@@ -4850,7 +4860,7 @@ describe("action-pointer", () => {
     expect(okRes.value.hitPoint).toEqual({ x: 50, y: 60 });
   });
 
-  it("M4-R15: hover label changes ('Following'->'Unfollow', icon title removal), fill_form submit text change ('Pay $0'->'Pay $50'), and scrollable <label for> ref succeed across all 3 modes", async () => {
+  it("M4-R15: hover label changes ('Following'->'Unfollow', icon title removal) reject with STALE_ELEMENT_REF in strict mode while fill_form submit text change ('Pay $0'->'Pay $50') and scrollable <label for> ref succeed", async () => {
     const makeMemoryStorage = (): SessionStorageLike => {
       const data = new Map<string, unknown>();
       return {
@@ -4926,8 +4936,13 @@ describe("action-pointer", () => {
             }),
           });
         };
-        if (mode === "strict") await runStrict(approvalStore, run);
-        else await run();
+        if (mode === "strict") {
+          await expect(runStrict(approvalStore, run)).rejects.toMatchObject({
+            protocolError: { code: "STALE_ELEMENT_REF", outcome: "not_started" },
+          });
+        } else {
+          await run();
+        }
       }
 
       // 2. Icon button removes title attribute on mouseMoved hover.
@@ -4966,8 +4981,13 @@ describe("action-pointer", () => {
             }),
           });
         };
-        if (mode === "strict") await runStrict(approvalStore, run);
-        else await run();
+        if (mode === "strict") {
+          await expect(runStrict(approvalStore, run)).rejects.toMatchObject({
+            protocolError: { code: "STALE_ELEMENT_REF", outcome: "not_started" },
+          });
+        } else {
+          await run();
+        }
       }
 
       // 3. fill_form updates submit button text "Pay $0" -> "Pay $50" after filling field.
@@ -5168,5 +5188,289 @@ describe("action-pointer", () => {
       protocolError: { code: "STALE_ELEMENT_REF", outcome: "not_started" },
     });
     expect(h.calls.filter((c) => c.method.startsWith("Input.dispatch"))).toEqual([]);
+  });
+
+  it("M2-FIX: rejects label drift during mouseMoved, modifier keydown, and between double-click presses when approvalConsumed is true", async () => {
+    const makeBinding = (label: string) => ({
+      frameId: "root",
+      sessionId: null,
+      sessionIncarnation: 1,
+      childDocRevision: 0,
+      backendNodeId: 100,
+      ancestorFrameDeps: [],
+      sensitive: false,
+      label,
+      origin: "https://example.com",
+    });
+
+    const cases = [
+      {
+        name: "mouseMoved",
+        driftAtDescribeCall: 2,
+        modifiers: [] as Array<"shift">,
+        clickCount: 1,
+        expectedOutcome: "not_started" as const,
+        expectPressedBeforeError: false,
+      },
+      {
+        name: "modifier keydown",
+        driftAtDescribeCall: 3,
+        modifiers: ["shift"] as Array<"shift">,
+        clickCount: 1,
+        expectedOutcome: "unknown" as const,
+        expectPressedBeforeError: false,
+      },
+      {
+        name: "double-click",
+        driftAtDescribeCall: 3,
+        modifiers: [] as Array<"shift">,
+        clickCount: 2,
+        expectedOutcome: "unknown" as const,
+        expectPressedBeforeError: true,
+      },
+    ];
+
+    for (const tc of cases) {
+      let describeCalls = 0;
+      const h = makeHarness({
+        onSend: (method) => {
+          if (method === "DOM.describeNode") {
+            describeCalls += 1;
+            const value = describeCalls >= tc.driftAtDescribeCall ? "Delete all" : "Save";
+            return {
+              node: {
+                nodeName: "BUTTON",
+                attributes: [],
+                childNodeCount: 1,
+                children: [{ nodeType: 3, nodeValue: value }],
+              },
+            };
+          }
+          return {};
+        },
+      });
+      (h.deps.actionTarget as unknown as Record<string, unknown>).inspectTargetForApproval =
+        vi.fn(async () => makeBinding("Save"));
+      h.actionTarget.resolvePointerTarget = vi.fn(async () => ({
+        ...makeRecipient(50, 60, 100),
+        sessionIncarnation: 1,
+        childDocRevision: 0,
+      }));
+      const consumingGate = {
+        getApprovalContinuation: () => ({ approvalId: "appr_1", operationId: "op_1" }),
+        getRequester: () => ({ clientSessionId: "client-1" }),
+        validateContinuationIfPresent: async () => ({ ok: true as const }),
+        checkOrConsume: vi.fn(async () => ({
+          ok: true as const,
+          approvalConsumed: true,
+          resolvedLazyLabel: "Save",
+        })),
+      };
+
+      await expect(
+        executeClick(
+          h.ctx,
+          h.deps,
+          {
+            tabId: 1,
+            target: { type: "ref", ref: "@e1", expectedAttachmentGeneration: "4" },
+            modifiers: tc.modifiers,
+            clickCount: tc.clickCount,
+          },
+          LEASE,
+          {
+            heldInputs: h.heldInputs,
+            requester: { clientSessionId: "client-1" },
+            cachedMeta: { url: "https://example.com", title: "Demo" },
+            m4Gate: consumingGate,
+            authorityRevision: 1,
+          },
+        ),
+        tc.name,
+      ).rejects.toMatchObject({
+        protocolError: { code: "STALE_ELEMENT_REF", outcome: tc.expectedOutcome },
+      });
+      const pressCount = h.calls.filter((c) => c.params.type === "mousePressed").length;
+      expect(pressCount, tc.name).toBe(tc.expectPressedBeforeError ? 1 : 0);
+    }
+
+    // Autonomous fast path skips label re-reads after focus, mouseMoved, modifiers, and click 1.
+    const autoH = makeHarness();
+    (autoH.deps.actionTarget as unknown as Record<string, unknown>).inspectTargetForApproval =
+      vi.fn(async () => makeBinding("Save"));
+    autoH.actionTarget.resolvePointerTarget = vi.fn(async () => ({
+      ...makeRecipient(50, 60, 100),
+      sessionIncarnation: 1,
+      childDocRevision: 0,
+    }));
+    const allowGate = {
+      getApprovalContinuation: () => undefined,
+      getRequester: () => ({ clientSessionId: "client-1" }),
+      validateContinuationIfPresent: async () => ({ ok: true as const }),
+      checkOrConsume: vi.fn(async () => ({ ok: true as const, approvalConsumed: false })),
+    };
+    await executeClick(
+      autoH.ctx,
+      autoH.deps,
+      {
+        tabId: 1,
+        target: { type: "ref", ref: "@e1", expectedAttachmentGeneration: "4" },
+        modifiers: ["shift"],
+        clickCount: 2,
+      },
+      LEASE,
+      {
+        heldInputs: autoH.heldInputs,
+        requester: { clientSessionId: "client-1" },
+        cachedMeta: { url: "https://example.com", title: "Demo" },
+        m4Gate: allowGate,
+        authorityRevision: 1,
+      },
+    );
+    expect(autoH.calls.some((c) => c.method === "DOM.describeNode")).toBe(false);
+  });
+
+  it("executeClick captures preActionNavState and authorityRevision before performVerifiedClick and auto-follows nav committing during dispatch", async () => {
+    let clock = 1_000;
+    let loaderId = "loader-1";
+    let navRev = 1;
+    let docGen = "2";
+    let navPending = false;
+    let authorityRev = 7;
+    const capturedWaitOpts: Array<{ requireFreshAfter?: number }> = [];
+    const publishSpy = vi.fn(() => true);
+
+    const h = makeHarness({
+      onSend: (method, params) => {
+        if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+          // Simulate fast navigation committing mid-click BEFORE mouseReleased completes!
+          clock = 1_020;
+          loaderId = "loader-2";
+          navRev = 2;
+          docGen = "3";
+          navPending = true;
+        }
+        return {};
+      },
+    });
+    const depsRecord = h.deps as unknown as Record<string, unknown>;
+    depsRecord.now = () => clock;
+    depsRecord.policy = {
+      checkUrlAllowed: () => ({ ok: true as const }),
+      getDocumentGeneration: () => docGen,
+    };
+    depsRecord.attachmentCoordinator = {
+      getAttachmentGeneration: () => "4",
+      getPhysicalAttachId: () => "phys-1",
+    };
+    depsRecord.getTabAuthorityRevision = () => authorityRev;
+    depsRecord.tabsApi = {
+      get: vi.fn(async () => ({
+        id: 1,
+        url: navPending || docGen === "3" ? "https://example.com/dest" : "https://example.com",
+        title: docGen === "3" ? "Dest" : "Demo",
+      })),
+    };
+    depsRecord.snapshotSettleConfig = { maxSettleMs: 0 };
+    (h.deps.targetResolver as unknown as Record<string, unknown>).getTabNavRevision = () => navRev;
+    (h.deps.targetResolver as unknown as Record<string, unknown>).captureSnapshot = vi.fn(
+      async (_t: number, dGen: string) => ({
+        snapshot: {
+          tabId: 1,
+          attachmentGeneration: "4",
+          documentGeneration: dGen,
+          url: "https://example.com/dest",
+          urlTruncated: false,
+          title: "Dest",
+          titleTruncated: false,
+          nodeCount: 1,
+          truncated: false,
+          content: { origin: "https://example.com", boundary: "b", content: '[@e1] link "Home"' },
+          refs: [],
+        },
+        visibleRefs: [],
+        publish: publishSpy,
+      }),
+    );
+    depsRecord.lifecycleTracker = {
+      hasUnresolvedNavigation: () => navPending,
+      getCurrentLoaderId: () => loaderId,
+      waitForLoadState: vi.fn(async (_t: number, _s: string, _sig: AbortSignal, opts?: { requireFreshAfter?: number }) => {
+        capturedWaitOpts.push(opts ?? {});
+        navPending = false;
+        return { satisfied: true, loaderId: "loader-2" };
+      }),
+    };
+
+    const res = await executeClick(
+      h.ctx,
+      h.deps,
+      {
+        tabId: 1,
+        target: { type: "ref", ref: "@e1", expectedAttachmentGeneration: "4" },
+        includeSnapshot: true,
+      },
+      LEASE,
+      {
+        heldInputs: h.heldInputs,
+        requester: { clientSessionId: "client-1" },
+        cachedMeta: { url: "https://example.com", title: "Demo" },
+        authorityRevision: authorityRev,
+      },
+    );
+
+    // Must use pre-click injected clock (1_000), NOT mid/post-dispatch clock (1_020)!
+    expect(capturedWaitOpts).toEqual([{ requireFreshAfter: 1_000 }]);
+    expect(res.delta.snapshot?.documentGeneration).toBe("3");
+    expect(res.delta.url).toBe("https://example.com/dest");
+    expect(publishSpy).toHaveBeenCalledTimes(1);
+
+    // Also verify authorityRevision drift aborts follow with authority_changed!
+    clock = 2_000;
+    loaderId = "loader-3";
+    navRev = 3;
+    docGen = "4";
+    navPending = false;
+    authorityRev = 7;
+    const hAuth = makeHarness({
+      onSend: (method, params) => {
+        if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+          authorityRev = 8;
+        }
+        return {};
+      },
+    });
+    const authDeps = hAuth.deps as unknown as Record<string, unknown>;
+    authDeps.now = () => clock;
+    authDeps.policy = {
+      checkUrlAllowed: () => ({ ok: true as const }),
+      getDocumentGeneration: () => docGen,
+    };
+    authDeps.attachmentCoordinator = {
+      getAttachmentGeneration: () => "4",
+      getPhysicalAttachId: () => "phys-1",
+    };
+    authDeps.getTabAuthorityRevision = () => authorityRev;
+    authDeps.snapshotSettleConfig = { maxSettleMs: 0 };
+    (hAuth.deps.targetResolver as unknown as Record<string, unknown>).getTabNavRevision = () => navRev;
+    (hAuth.deps.targetResolver as unknown as Record<string, unknown>).captureSnapshot = vi.fn();
+
+    const authRes = await executeClick(
+      hAuth.ctx,
+      hAuth.deps,
+      {
+        tabId: 1,
+        target: { type: "ref", ref: "@e1", expectedAttachmentGeneration: "4" },
+        includeSnapshot: true,
+      },
+      { ...LEASE, documentGeneration: "4" },
+      {
+        heldInputs: hAuth.heldInputs,
+        requester: { clientSessionId: "client-1" },
+        cachedMeta: { url: "https://example.com", title: "Demo" },
+        authorityRevision: 7,
+      },
+    );
+    expect(authRes.delta.snapshotSkippedReason).toBe("authority_changed");
   });
 });

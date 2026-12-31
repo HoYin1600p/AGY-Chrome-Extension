@@ -347,4 +347,52 @@ describe("ConsoleBuffer", () => {
     const out = await buf.read({ tabId: 1 }, LEASE, {});
     expect(out.entries.map((e) => e.text.content)).toEqual(["first"]);
   });
+
+  it("stops redacting after limit + 1 matching entries while preserving truncated, nextSeq, evicted, and clear", async () => {
+    const storage = makeStorage();
+    const redactor = makeRedactor();
+    const buf = createConsoleBuffer({ redactor, storage, maxEntriesPerTab: 20 });
+    await buf.ensureInit();
+
+    for (let i = 1; i <= 25; i++) {
+      buf.onCdpEvent(
+        logEvent(1, `entry-${i}`, {
+          type: i % 2 === 0 ? "error" : "info",
+          ts: 1_700_000_000_000 + i,
+        }),
+      );
+    }
+    vi.mocked(redactor.redactUntrusted).mockClear();
+
+    const page = await buf.read({ tabId: 1, limit: 3 }, LEASE, {});
+    expect(page.entries).toHaveLength(3);
+    expect(page.truncated).toBe(true);
+    expect(page.nextSeq).toBe(page.entries[2]!.seq);
+    expect(vi.mocked(redactor.redactUntrusted)).toHaveBeenCalledTimes(4);
+
+    // Filtered read stops at limit + 1 matching error entries
+    vi.mocked(redactor.redactUntrusted).mockClear();
+    const errPage = await buf.read({ tabId: 1, level: "error", limit: 2 }, LEASE, {});
+    expect(errPage.entries).toHaveLength(2);
+    expect(errPage.entries.every((e) => e.level === "error")).toBe(true);
+    expect(errPage.truncated).toBe(true);
+    expect(errPage.nextSeq).toBe(errPage.entries[1]!.seq);
+    expect(vi.mocked(redactor.redactUntrusted)).toHaveBeenCalledTimes(3);
+
+    // Eviction gap detection still sets truncated=true even when matching <= limit
+    vi.mocked(redactor.redactUntrusted).mockClear();
+    const evictedPage = await buf.read({ tabId: 1, sinceSeq: "1", limit: 100 }, LEASE, {});
+    expect(evictedPage.entries).toHaveLength(20);
+    expect(evictedPage.truncated).toBe(true);
+    expect(evictedPage.nextSeq).toBe("25");
+    expect(vi.mocked(redactor.redactUntrusted)).toHaveBeenCalledTimes(20);
+
+    // clear: true still empties the buffer after an early-stopped read
+    vi.mocked(redactor.redactUntrusted).mockClear();
+    const cleared = await buf.read({ tabId: 1, limit: 2, clear: true }, LEASE, {});
+    expect(cleared.entries).toHaveLength(2);
+    expect(cleared.truncated).toBe(true);
+    expect(vi.mocked(redactor.redactUntrusted)).toHaveBeenCalledTimes(3);
+    expect((await buf.read({ tabId: 1 }, LEASE, {})).entries).toHaveLength(0);
+  });
 });

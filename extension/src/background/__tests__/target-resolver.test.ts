@@ -12038,9 +12038,9 @@ describe("TargetResolver", () => {
       viewportHeight: 600,
       pageX: 12,
       pageY: 34,
-      devicePixelRatio: 2,
       zoom: 1.5,
     });
+    expect(fake.commands.filter((c) => c.method === "Runtime.evaluate")).toEqual([]);
     resolver.dispose();
   });
 
@@ -13067,5 +13067,648 @@ describe("TargetResolver", () => {
     expect(predOver.evaluationComplete).toBe(true);
     expect(predOver.matched).toBe(true);
     expect(predOver.matchedSnippet).toBeUndefined();
+  });
+
+  it("M2-OPT1: flattens LayoutTable*, prunes bullet ListMarkers and duplicate StaticText, preserves Abbr/svg/numbered markers", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/table` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/table`, title: "Table" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 2,
+                nodeType: 1,
+                nodeName: "DIV",
+                shadowRoots: [
+                  {
+                    nodeId: 3,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 4,
+                        backendNodeId: 5002,
+                        nodeType: 1,
+                        nodeName: "SPAN",
+                        attributes: ["role", "button"],
+                        children: [{ nodeId: 5, nodeType: 3, nodeValue: "Save" }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              nodeId: "root-ax",
+              role: { value: "RootWebArea" },
+              name: { value: "Table" },
+              childIds: ["lt", "lt-named-svg", "btn", "li-bullet", "li-marker-btn", "li-num", "li-dash", "li-plus", "li-star", "abbr-cell", "svg-cell"],
+            },
+            { nodeId: "lt", role: { value: "LayoutTable" }, name: { value: "" }, childIds: ["ltr"] },
+            { nodeId: "ltr", role: { value: "LayoutTableRow" }, name: { value: "" }, childIds: ["ltc"] },
+            { nodeId: "ltc", role: { value: "LayoutTableCell" }, name: { value: "Flat cell text" }, childIds: ["lt-text"] },
+            { nodeId: "lt-text", role: { value: "StaticText" }, name: { value: "Flat cell text" } },
+            { nodeId: "btn", role: { value: "button" }, name: { value: "Save" }, backendDOMNodeId: 5001, childIds: ["btn-w"] },
+            { nodeId: "btn-w", ignored: true, role: { value: "generic" }, childIds: ["btn-t"] },
+            { nodeId: "btn-t", role: { value: "StaticText" }, name: { value: "Save" }, backendDOMNodeId: 5002 },
+            { nodeId: "li-bullet", role: { value: "listitem" }, name: { value: "Bullet item" }, childIds: ["m-bullet", "t-bullet"] },
+            { nodeId: "m-bullet", role: { value: "ListMarker" }, name: { value: "\u2022" }, childIds: ["m-bullet-st"] },
+            { nodeId: "m-bullet-st", role: { value: "StaticText" }, name: { value: "\u2022 " } },
+            { nodeId: "t-bullet", role: { value: "StaticText" }, name: { value: "Bullet item" } },
+            { nodeId: "li-marker-btn", role: { value: "listitem" }, name: { value: "Action item" }, childIds: ["m-btn-wrap", "t-action"] },
+            { nodeId: "m-btn-wrap", role: { value: "ListMarker" }, name: { value: "\u2022" }, childIds: ["m-inner-btn"] },
+            { nodeId: "m-inner-btn", role: { value: "button" }, name: { value: "Marker Action" }, backendDOMNodeId: 5003 },
+            { nodeId: "t-action", role: { value: "StaticText" }, name: { value: "Action item" } },
+            { nodeId: "lt-named-svg", role: { value: "LayoutTableCell" }, name: { value: "Approved" }, childIds: ["lt-unnamed-svg"] },
+            { nodeId: "lt-unnamed-svg", role: { value: "img" }, name: { value: "" } },
+            { nodeId: "li-num", role: { value: "listitem" }, name: { value: "First" }, childIds: ["m-num", "t-num"] },
+            { nodeId: "m-num", role: { value: "ListMarker" }, name: { value: "1." } },
+            { nodeId: "t-num", role: { value: "StaticText" }, name: { value: "First" } },
+            { nodeId: "li-dash", role: { value: "listitem" }, name: { value: "Dash" }, childIds: ["m-dash"] },
+            { nodeId: "m-dash", role: { value: "ListMarker" }, name: { value: "-" } },
+            { nodeId: "li-plus", role: { value: "listitem" }, name: { value: "Plus" }, childIds: ["m-plus"] },
+            { nodeId: "m-plus", role: { value: "ListMarker" }, name: { value: "+" } },
+            { nodeId: "li-star", role: { value: "listitem" }, name: { value: "Star" }, childIds: ["m-star"] },
+            { nodeId: "m-star", role: { value: "ListMarker" }, name: { value: "*" } },
+            { nodeId: "abbr-cell", role: { value: "cell" }, name: { value: "HTML" }, childIds: ["abbr"] },
+            { nodeId: "abbr", role: { value: "Abbr" }, name: { value: "HyperText Markup Language" } },
+            { nodeId: "svg-cell", role: { value: "cell" }, name: { value: "Approved" }, childIds: ["svg-img"] },
+            { nodeId: "svg-img", role: { value: "img" }, name: { value: "Check" } },
+          ],
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { content: [10, 10, 110, 10, 110, 40, 10, 40], width: 100, height: 30 } };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const { snapshot } = await resolver.captureSnapshot(1430, "1");
+    const text = snapshot.content.content;
+    expect(text).not.toContain('LayoutTable "');
+    expect(text).not.toContain('LayoutTableRow');
+    expect(text).not.toContain('LayoutTableCell "Flat cell text"');
+    expect(text).toContain('LayoutTableCell "Approved"');
+    expect(text).toContain('StaticText "Flat cell text"');
+    expect(text).toContain('[@e1] button "Save"');
+    expect(text).not.toContain('StaticText "Save"');
+    expect(text).not.toContain("[shadow]");
+    expect(text).toContain('listitem "Bullet item"\n  [');
+    expect(text).not.toContain('StaticText "Bullet item"');
+    expect(text).toContain('listitem "Action item"\n    ListMarker "\u2022"\n      [@e4] button "Marker Action"');
+    expect(text).toContain('ListMarker "1."');
+    expect(text).toContain('ListMarker "-"');
+    expect(text).toContain('ListMarker "+"');
+    expect(text).toContain('ListMarker "*"');
+    expect(text).toContain('Abbr "HyperText Markup Language"');
+    expect(text).toContain('img "Check"');
+    resolver.dispose();
+  });
+
+  it("M2-OPT2: caps inline StaticText at 160 chars mask-safely and prioritizes modal/focused nodes on inlineFallbackInteractive", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const longText = `${"a".repeat(156)}SECRET_TOK${"b".repeat(40)}`;
+    const linkCount = 40;
+    let axCalls = 0;
+    let domCalls = 0;
+
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/modal` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/modal`, title: "Modal" } } };
+      }
+      if (method === "DOM.getDocument") {
+        domCalls += 1;
+        return { root: { nodeId: 1, nodeType: 9, nodeName: "#document", children: [] } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        axCalls += 1;
+        const nodes: Array<Record<string, unknown>> = [
+          {
+            nodeId: "root-ax",
+            role: { value: "RootWebArea" },
+            name: { value: "Modal" },
+            childIds: [
+              "long-t",
+              ...Array.from({ length: linkCount }, (_, i) => `lnk-${i}`),
+              "dlg",
+            ],
+          },
+          { nodeId: "long-t", role: { value: "StaticText" }, name: { value: longText } },
+        ];
+        for (let i = 0; i < linkCount; i += 1) {
+          nodes.push({
+            nodeId: `lnk-${i}`,
+            role: { value: "link" },
+            name: { value: `Navigation Link Number ${i} ${"z".repeat(20)}` },
+            backendDOMNodeId: 6000 + i,
+          });
+        }
+        nodes.push(
+          {
+            nodeId: "dlg",
+            role: { value: "dialog" },
+            name: { value: "Confirm Delete" },
+            childIds: ["dlg-btn"],
+          },
+          {
+            nodeId: "dlg-btn",
+            role: { value: "button" },
+            name: { value: "Confirm" },
+            backendDOMNodeId: 6999,
+            properties: [{ name: "focused", value: { value: true } }],
+          },
+        );
+        return { nodes };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({
+      debuggerTransport: fake.port,
+      policy,
+      redactor: {
+        redactText: (s) => s.replace("SECRET_TOK", "[REDACTED]"),
+        redactUntrusted: (c) => c,
+        redactUrl: (u) => u,
+      },
+    });
+
+    // Standalone snapshot without maxStaticTextChars keeps full text.
+    const full = await resolver.captureSnapshot(1431, "1", { compact: true });
+    expect(full.snapshot.content.content).toContain(`[REDACTED]${"b".repeat(40)}`);
+    expect(full.snapshot.truncated).toBe(false);
+
+    // Inline cap triggers mask-safe truncation + truncated: true.
+    const capped = await resolver.captureSnapshot(1431, "1", {
+      compact: true,
+      maxStaticTextChars: 160,
+    });
+    expect(capped.snapshot.truncated).toBe(true);
+    expect(capped.snapshot.content.content).toContain(`${"a".repeat(156)}\u2026`);
+    expect(capped.snapshot.content.content).not.toContain("[RED\u2026");
+
+    // Inline fallback rebuilds from cached AX nodes (zero extra CDP) with dialog first.
+    const preAxCalls = axCalls;
+    const preDomCalls = domCalls;
+    const fallback = await resolver.captureSnapshot(1431, "1", {
+      compact: true,
+      maxStaticTextChars: 160,
+      maxSerializedContentBytes: 500,
+      inlineFallbackInteractive: true,
+    });
+    expect(axCalls - preAxCalls).toBe(1);
+    expect(domCalls - preDomCalls).toBe(1);
+    expect(fallback.snapshot.truncated).toBe(true);
+    const fbContent = fallback.snapshot.content.content;
+    const confirmIdx = fbContent.indexOf('button "Confirm"');
+    const link0Idx = fbContent.indexOf("Navigation Link Number 0");
+    expect(confirmIdx).toBeGreaterThan(-1);
+    expect(confirmIdx).toBeLessThan(link0Idx === -1 ? Number.MAX_SAFE_INTEGER : link0Idx);
+    // Every visibleRef matches an @eN token inside content.content.
+    for (const entry of fallback.visibleRefs) {
+      expect(fbContent).toContain(`[${entry.ref}]`);
+    }
+    const maxPriorRef = Math.max(
+      ...capped.visibleRefs.map((e) => Number.parseInt(e.ref.slice(2), 10)),
+    );
+    const minFallbackRef = Math.min(
+      ...fallback.visibleRefs.map((e) => Number.parseInt(e.ref.slice(2), 10)),
+    );
+    expect(minFallbackRef).toBeGreaterThan(maxPriorRef);
+    resolver.dispose();
+  });
+
+  it("M2-OPT4d: hasPublishedRefsForDoc checks non-empty map and root DOM/AX/meta dispatch concurrently", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const dispatchOrder: string[] = [];
+    let releaseMeta!: () => void;
+    const metaGate = new Promise<void>((r) => {
+      releaseMeta = r;
+    });
+    let domStarted = false;
+    let axStarted = false;
+    let includeButton = false;
+
+    const fake = createFakeCdpPort(async (_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/p` } } };
+      }
+      if (method === "DOM.getDocument") {
+        domStarted = true;
+        dispatchOrder.push("DOM.getDocument");
+        await metaGate;
+        return { root: { nodeId: 1, nodeType: 9, nodeName: "#document", children: [] } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        axStarted = true;
+        dispatchOrder.push("Accessibility.getFullAXTree");
+        await metaGate;
+        return {
+          nodes: includeButton
+            ? [{ nodeId: "b1", role: { value: "button" }, name: { value: "Go" }, backendDOMNodeId: 7001 }]
+            : [{ nodeId: "r1", role: { value: "RootWebArea" }, name: { value: "Empty" } }],
+        };
+      }
+      if (method === "Runtime.evaluate") {
+        dispatchOrder.push("Runtime.evaluate");
+        expect(domStarted).toBe(true);
+        expect(axStarted).toBe(true);
+        releaseMeta();
+        return { result: { value: { url: `${ORIGIN_A}/p`, title: "P" } } };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    expect(resolver.hasPublishedRefsForDoc(1432, "1")).toBe(false);
+
+    // Empty ref map published -> still false.
+    await resolver.captureSnapshot(1432, "1", { compact: true });
+    expect(resolver.hasPublishedRefsForDoc(1432, "1")).toBe(false);
+    expect(dispatchOrder).toEqual(["DOM.getDocument", "Accessibility.getFullAXTree", "Runtime.evaluate"]);
+
+    // Non-empty ref map published -> true.
+    includeButton = true;
+    await resolver.captureSnapshot(1432, "1", { compact: true });
+    expect(resolver.hasPublishedRefsForDoc(1432, "1")).toBe(true);
+    expect(resolver.hasPublishedRefsForDoc(1432, "2")).toBe(false);
+    resolver.dispose();
+  });
+
+  it("M2-OPT6b: refreshRefBoxes runs with bounded concurrency (8), preserves input order, and stops scheduling on abort", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const total = 12;
+    const abortCtrl = new AbortController();
+    let abortOnBox = false;
+    let startedAfterAbort = 0;
+
+    const fake = createFakeCdpPort(async (_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/boxes` } } };
+      }
+      if (method === "DOM.getDocument") {
+        return { root: { nodeId: 1, nodeType: 9, nodeName: "#document", children: [] } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/boxes`, title: "Boxes" } } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: Array.from({ length: total }, (_, i) => ({
+            nodeId: `n-${i}`,
+            role: { value: "button" },
+            name: { value: `Btn ${i}` },
+            backendDOMNodeId: 8000 + i,
+          })),
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        if (abortCtrl.signal.aborted) startedAfterAbort += 1;
+        const bid = Number(params?.backendNodeId ?? 0);
+        const idx = bid - 8000;
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        try {
+          if (abortOnBox && idx === 0) {
+            abortCtrl.abort();
+          }
+          // Reverse completion delay so input index ordering is actively tested.
+          await new Promise((r) => setTimeout(r, (total - idx) * 2));
+          return {
+            model: {
+              content: [idx * 10, 0, idx * 10 + 50, 0, idx * 10 + 50, 20, idx * 10, 20],
+              width: 50,
+              height: 20,
+            },
+          };
+        } finally {
+          inFlight -= 1;
+        }
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const captured = await resolver.captureSnapshot(1433, "1", { compact: true });
+    expect(captured.visibleRefs).toHaveLength(total);
+
+    peakInFlight = 0;
+    const refreshed = await resolver.refreshRefBoxes(1433, "1", captured.visibleRefs);
+    expect(peakInFlight).toBeGreaterThan(1);
+    expect(peakInFlight).toBeLessThanOrEqual(8);
+    expect(refreshed.map((e) => e.ref)).toEqual(captured.visibleRefs.map((e) => e.ref));
+    for (let i = 0; i < total; i += 1) {
+      expect(refreshed[i]?.boundingBox?.x).toBe(i * 10);
+    }
+
+    abortOnBox = true;
+    await expect(
+      resolver.refreshRefBoxes(1433, "1", captured.visibleRefs, abortCtrl.signal),
+    ).rejects.toThrow();
+    expect(startedAfterAbort).toBe(0);
+    resolver.dispose();
+  });
+
+  it("M2-FIX: focused RootWebArea/container, nodeBudgetExhausted, and maxDepth work in inline fallback", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const linkCount = 410;
+    let useFocusedContainer = false;
+
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/many-links` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/many-links`, title: "Links" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return { root: { nodeId: 1, nodeType: 9, nodeName: "#document", children: [] } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        const links = Array.from({ length: linkCount }, (_, i) => ({
+          nodeId: `l-${i}`,
+          role: { value: "link" },
+          name: { value: `L${i}` },
+          backendDOMNodeId: 9000 + i,
+        }));
+        const nodes: Array<Record<string, unknown>> = [
+          {
+            nodeId: "root-ax",
+            role: { value: "RootWebArea" },
+            name: { value: "Links" },
+            properties: [{ name: "focused", value: { value: true } }],
+            childIds: useFocusedContainer ? ["reg", "dlg"] : [...links.map((l) => l.nodeId), "dlg"],
+          },
+          ...(useFocusedContainer
+            ? [
+                {
+                  nodeId: "reg",
+                  role: { value: "region" },
+                  name: { value: "Nav" },
+                  properties: [{ name: "focused", value: { value: true } }],
+                  childIds: links.map((l) => l.nodeId),
+                },
+              ]
+            : []),
+          ...links,
+          {
+            nodeId: "dlg",
+            role: { value: "dialog" },
+            name: { value: "Confirm" },
+            childIds: ["dlg-btn", "deep-wrap"],
+          },
+          {
+            nodeId: "dlg-btn",
+            role: { value: "button" },
+            name: { value: "OK" },
+            backendDOMNodeId: 9999,
+          },
+          {
+            nodeId: "deep-wrap",
+            role: { value: "dialog" },
+            name: { value: "SubDialog" },
+            childIds: ["deep-btn"],
+          },
+          {
+            nodeId: "deep-btn",
+            role: { value: "button" },
+            name: { value: "TooDeep" },
+            backendDOMNodeId: 9998,
+          },
+        ];
+        return { nodes };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+
+    // Case 1: Focused RootWebArea + 410 short links + trailing dialog hits nodeBudgetExhausted (maxNodes: 400).
+    const res1 = await resolver.captureSnapshot(1440, "1", {
+      compact: true,
+      maxNodes: 400,
+      inlineFallbackInteractive: true,
+    });
+    expect(res1.snapshot.truncated).toBe(true);
+    const t1 = res1.snapshot.content.content;
+    expect(t1.indexOf('dialog "Confirm"')).toBeGreaterThan(-1);
+    expect(t1.indexOf('button "OK"')).toBeGreaterThan(-1);
+    expect(t1.indexOf('button "OK"')).toBeLessThan(t1.indexOf('link "L0"'));
+
+    // Case 2: Non-modal focused container does NOT prioritize its 410 descendant links over trailing dialog.
+    useFocusedContainer = true;
+    const res2 = await resolver.captureSnapshot(1440, "1", {
+      compact: true,
+      maxNodes: 400,
+      inlineFallbackInteractive: true,
+    });
+    const t2 = res2.snapshot.content.content;
+    expect(t2.indexOf('dialog "Confirm"')).toBeGreaterThan(-1);
+    expect(t2.indexOf('button "OK"')).toBeLessThan(t2.indexOf('link "L0"'));
+
+    // Case 3: maxDepth enforced in fallback (410 depth-1 links trigger nodeBudgetExhausted;
+    // in fallback: Confirm=0, OK=1, SubDialog=1, TooDeep=2 > maxDepth 1 -> dropped).
+    useFocusedContainer = false;
+    const res3 = await resolver.captureSnapshot(1440, "1", {
+      compact: true,
+      maxNodes: 400,
+      maxDepth: 1,
+      inlineFallbackInteractive: true,
+    });
+    expect(res3.snapshot.truncated).toBe(true);
+    const t3 = res3.snapshot.content.content;
+    expect(t3).toContain('dialog "Confirm"');
+    expect(t3).toContain('button "OK"');
+    expect(t3.indexOf('button "OK"')).toBeLessThan(t3.indexOf('link "L0"'));
+    expect(t3).not.toContain('button "TooDeep"');
+    resolver.dispose();
+  });
+
+  it("M2-FIX: interleaved 2-frame fallback re-emits accurate frame headers across pass switches", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return {
+          frameTree: {
+            frame: { id: "root", url: `${ORIGIN_A}/host` },
+            childFrames: [{ frame: { id: "child-1", parentId: "root", url: `${ORIGIN_A}/embed` } }],
+          },
+        };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/host`, title: "Host" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return { root: { nodeId: 1, nodeType: 9, nodeName: "#document", children: [] } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        if (params?.frameId === "child-1") {
+          return {
+            nodes: [
+              { nodeId: "c-root", role: { value: "RootWebArea" }, name: { value: "Embed" }, childIds: ["c-dlg"] },
+              { nodeId: "c-dlg", role: { value: "dialog" }, name: { value: "Child Dialog" }, childIds: ["c-btn"] },
+              { nodeId: "c-btn", role: { value: "button" }, name: { value: "Child OK" }, backendDOMNodeId: 7101 },
+            ],
+          };
+        }
+        return {
+          nodes: [
+            { nodeId: "r-root", role: { value: "RootWebArea" }, name: { value: "Host" }, childIds: ["r-pad", "r-link", "r-dlg"] },
+            { nodeId: "r-pad", role: { value: "StaticText" }, name: { value: "Overflow filler ".repeat(8) } },
+            { nodeId: "r-link", role: { value: "link" }, name: { value: "Root Link" }, backendDOMNodeId: 7001 },
+            { nodeId: "r-dlg", role: { value: "dialog" }, name: { value: "Root Dialog" }, childIds: ["r-btn"] },
+            { nodeId: "r-btn", role: { value: "button" }, name: { value: "Root OK" }, backendDOMNodeId: 7002 },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1441, "1", {
+      compact: true,
+      maxSerializedContentBytes: 350,
+      inlineFallbackInteractive: true,
+    });
+    expect(res.snapshot.truncated).toBe(true);
+    const outLines = res.snapshot.content.content.split("\n");
+    const rootHeaderCount = outLines.filter((l) => l.includes('# frame "root"')).length;
+    expect(rootHeaderCount).toBe(2);
+    expect(res.snapshot.content.content.indexOf('button "Root OK"')).toBeLessThan(
+      res.snapshot.content.content.indexOf('link "Root Link"'),
+    );
+    let currentFrame: string | null = null;
+    const nodeFrameByLabel = new Map<string, string>();
+    for (const line of outLines) {
+      const m = line.match(/# frame "([^"]+)" origin=(\S+)/);
+      if (m) {
+        currentFrame = m[1]!;
+        expect(m[2]).toBe(ORIGIN_A);
+        continue;
+      }
+      if (line.includes('dialog "Root Dialog"')) nodeFrameByLabel.set("Root Dialog", currentFrame ?? "");
+      if (line.includes('button "Root OK"')) nodeFrameByLabel.set("Root OK", currentFrame ?? "");
+      if (line.includes('dialog "Child Dialog"')) nodeFrameByLabel.set("Child Dialog", currentFrame ?? "");
+      if (line.includes('button "Child OK"')) nodeFrameByLabel.set("Child OK", currentFrame ?? "");
+      if (line.includes('link "Root Link"')) nodeFrameByLabel.set("Root Link", currentFrame ?? "");
+    }
+    expect(nodeFrameByLabel.get("Root Dialog")).toBe("root");
+    expect(nodeFrameByLabel.get("Root OK")).toBe("root");
+    expect(nodeFrameByLabel.get("Child Dialog")).toBe("child-1");
+    expect(nodeFrameByLabel.get("Child OK")).toBe("child-1");
+    expect(nodeFrameByLabel.get("Root Link")).toBe("root");
+    resolver.dispose();
+  });
+
+  it("M2-FIX: retains original bounded snapshot on text-only page hitting byte/node cap with inlineFallbackInteractive", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/article` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/article`, title: "Article" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return { root: { nodeId: 1, nodeType: 9, nodeName: "#document", children: [] } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        const paras = Array.from({ length: 30 }, (_, i) => ({
+          nodeId: `p-${i}`,
+          role: { value: "StaticText" },
+          name: { value: `Paragraph ${i} ${"word ".repeat(15)}` },
+        }));
+        return {
+          nodes: [
+            { nodeId: "root-ax", role: { value: "RootWebArea" }, name: { value: "Article" }, childIds: paras.map((p) => p.nodeId) },
+            ...paras,
+          ],
+        };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+
+    const byteCapped = await resolver.captureSnapshot(1442, "1", {
+      compact: true,
+      maxSerializedContentBytes: 300,
+      inlineFallbackInteractive: true,
+    });
+    expect(byteCapped.snapshot.truncated).toBe(true);
+    expect(byteCapped.snapshot.nodeCount).toBeGreaterThan(0);
+    expect(byteCapped.snapshot.content.content).toContain("Paragraph 0");
+
+    const nodeCapped = await resolver.captureSnapshot(1442, "1", {
+      compact: true,
+      maxNodes: 5,
+      inlineFallbackInteractive: true,
+    });
+    expect(nodeCapped.snapshot.truncated).toBe(true);
+    expect(nodeCapped.snapshot.nodeCount).toBe(5);
+    expect(nodeCapped.snapshot.content.content).toContain("Paragraph 0");
+    resolver.dispose();
+  });
+
+  it("M2-FIX: skips oversized priority status node so trailing dialog still fits without empty frame header", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/status` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/status`, title: "Status" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return { root: { nodeId: 1, nodeType: 9, nodeName: "#document", children: [] } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, name: { value: "Status" }, childIds: ["st", "dlg", "l1"] },
+            { nodeId: "st", role: { value: "status" }, name: { value: "X".repeat(600) } },
+            { nodeId: "dlg", role: { value: "dialog" }, name: { value: "Alert" }, childIds: ["btn"] },
+            { nodeId: "btn", role: { value: "button" }, name: { value: "Dismiss" }, backendDOMNodeId: 7201 },
+            { nodeId: "l1", role: { value: "link" }, name: { value: "Y".repeat(300) }, backendDOMNodeId: 7202 },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1443, "1", {
+      compact: true,
+      maxSerializedContentBytes: 220,
+      inlineFallbackInteractive: true,
+    });
+    expect(res.snapshot.truncated).toBe(true);
+    const content = res.snapshot.content.content;
+    expect(content).not.toContain("X".repeat(100));
+    expect(content).toContain('dialog "Alert"');
+    expect(content).toContain('button "Dismiss"');
+    expect(content.trimEnd().split("\n").pop()).not.toMatch(/^# frame /);
+    resolver.dispose();
   });
 });

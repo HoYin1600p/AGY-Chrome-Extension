@@ -256,6 +256,7 @@ export async function readConsoleBuffer(
       text: redactor.redactUntrusted(entry.text),
       ...(entry.url != null ? { url: redactor.redactUrl(entry.url) } : {}),
     });
+    if (filtered.length > limit) break;
   }
 
   const page = buildReadPage(

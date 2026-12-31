@@ -190,6 +190,10 @@ pub struct BrowserTabOpenParams {
     /// Optional existing window ID in which to open the tab.
     #[serde(default)]
     pub window_id: Option<u32>,
+    /// When `true`, capture a compact inline snapshot after claiming and waiting for initial load.
+    /// Rejected with `INVALID_PARAMS` when combined with `claim: false`.
+    #[serde(default)]
+    pub include_snapshot: Option<bool>,
     /// Optional continuation token resuming a previously approved tab open.
     #[serde(default)]
     pub approval_continuation: Option<ApprovalContinuationParam>,
@@ -540,11 +544,17 @@ pub fn build_tab_open_input(params: &BrowserTabOpenParams) -> Result<TabOpenInpu
             "browser_tab_open requires a non-empty url",
         ));
     }
+    if params.include_snapshot == Some(true) && params.claim == Some(false) {
+        return Err(invalid_params_error(
+            "browser_tab_open includeSnapshot=true cannot be combined with claim=false",
+        ));
+    }
     Ok(TabOpenInput {
         url: params.url.clone(),
         active: params.active,
         claim: params.claim,
         window_id: params.window_id,
+        include_snapshot: normalize_true_flag(params.include_snapshot),
     })
 }
 

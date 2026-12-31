@@ -1244,12 +1244,31 @@ export interface TabListOutput {
 export interface TabOpenInput {
   active?: boolean | null;
   claim?: boolean | null;
+  /**
+   * When `true`, captures a compact inline snapshot after claiming and waiting for initial load.
+   * Rejected with `INVALID_PARAMS` when `claim == Some(false)`.
+   */
+  includeSnapshot?: boolean | null;
   url: string;
   windowId?: number | null;
 }
 
 export interface TabOpenOutput {
   lease?: SessionLeaseInfo | null;
+  /**
+   * Optional compact inline snapshot captured when `includeSnapshot` is `true` and the tab was claimed.
+   * Mutually exclusive with `snapshot_skipped_reason`; all three snapshot fields are absent when unrequested.
+   */
+  snapshot?: SnapshotOutput | null;
+  /**
+   * Whether the DOM quieted within the bounded settle window for `snapshot` (`false` = did not quiet or settle skipped).
+   * Present only when `snapshot` is `Some`.
+   */
+  snapshotSettled?: boolean | null;
+  /**
+   * Reason the requested inline snapshot was skipped. Mutually exclusive with `snapshot` and `snapshot_settled`.
+   */
+  snapshotSkippedReason?: SnapshotSkipReason | null;
   tab: TabSummary;
 }
 

@@ -63,6 +63,7 @@ export interface ActionDispatchDeps {
   readonly lifecycleTracker?: LifecycleTrackerPort;
   readonly scheduler: TabSchedulerPort;
   readonly isPaused?: () => boolean;
+  readonly isHandoffBlocked?: (tabId: number) => boolean;
   readonly isMac?: boolean;
   readonly now?: () => number;
   readonly m4Gate?: M4GatePort;

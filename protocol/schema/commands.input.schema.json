@@ -999,6 +999,13 @@
             "null"
           ]
         },
+        "includeSnapshot": {
+          "description": "When `true`, captures a compact inline snapshot after claiming and waiting for initial load.\nRejected with `INVALID_PARAMS` when `claim == Some(false)`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "url": {
           "type": "string"
         },

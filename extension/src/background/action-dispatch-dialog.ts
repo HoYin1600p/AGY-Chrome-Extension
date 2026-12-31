@@ -2,6 +2,7 @@ import type {
   ActionDelta,
   DialogInfo,
   ElementRef,
+  SnapshotSkipReason,
 } from "../shared/generated/protocol.js";
 import { buildActionDelta } from "./action-delta.js";
 import { extractDialogActiveInfo } from "./action-dispatch-guards.js";
@@ -18,11 +19,22 @@ import type {
   RequesterContext,
 } from "./m3-ports.js";
 import type { LeaseRecord } from "./min-policy.js";
+import type { PreActionNavState } from "./post-action-nav-follow.js";
 import {
   captureOptionalPostActionSnapshotFields,
   resolvePostActionRuntimeState,
 } from "./post-action-snapshot.js";
+import { readTabWithBoundedAbort } from "./post-action-snapshot-guards.js";
 import { normalizeIncludeSnapshot } from "./post-action-snapshot-validate.js";
+import { getDisplayTabUrl, validateTabUrls } from "./tab-handlers-helpers.js";
+
+const SKIP_META_READ_CAP_MS = 500;
+
+const SKIP_FOCUSED_REF_REASONS: ReadonlySet<SnapshotSkipReason> = new Set([
+  "blocked_origin",
+  "authority_changed",
+  "navigation_pending",
+]);
 
 /**
  * Executes a decisive mutating command with the dialog completion witness:
@@ -164,9 +176,15 @@ export async function buildPostActionDelta(
     zeroDeltaScroll?: boolean;
     includeSnapshot?: boolean | null;
     skipSnapshotSettle?: boolean;
+    allowNavigationFollow?: boolean;
+    preActionNavState?: PreActionNavState;
+    authorityRevision?: number;
   } = {},
 ): Promise<ActionDelta> {
-  const meta = await readTabMetadataSafe(deps.tabsApi, ctx.tabId, cachedMeta, ctx.trackRawOperation);
+  const includeSnapshotEnabled = normalizeIncludeSnapshot(options.includeSnapshot);
+  const preMeta: CachedTabMeta = includeSnapshotEnabled
+    ? cachedMeta
+    : await readTabMetadataSafe(deps.tabsApi, ctx.tabId, cachedMeta, ctx.trackRawOperation);
   // Always re-gate dialog disclosure through requester authorization and concrete physical attachment match.
   const expectedPhysId = ctx.physicalAttachId;
   const hasConcretePhysicalId =
@@ -216,9 +234,11 @@ export async function buildPostActionDelta(
       hasDialog,
     );
 
+  const effectivePreNavState = options.preActionNavState;
+
   const preDialog = resolveDialog();
   const snapshotFields = await captureOptionalPostActionSnapshotFields(
-    normalizeIncludeSnapshot(options.includeSnapshot),
+    includeSnapshotEnabled,
     {
       deps: {
         policy: deps.policy,
@@ -229,6 +249,7 @@ export async function buildPostActionDelta(
         lifecycleTracker: deps.lifecycleTracker,
         scheduler: deps.scheduler,
         isPaused: deps.isPaused,
+        isHandoffBlocked: deps.isHandoffBlocked,
         getTabAuthorityRevision: deps.getTabAuthorityRevision,
         now: deps.now,
         redactor: deps.redactor,
@@ -239,26 +260,85 @@ export async function buildPostActionDelta(
       deadlineAtMs: ctx.deadlineAtMs,
       signal: ctx.signal,
       summary,
-      url: meta.url,
-      title: meta.title,
+      url: preMeta.url,
+      title: preMeta.title,
       runtimeState: computeRuntimeState(
         preDialog !== null || deps.dialogCoordinator.hasActiveDialog(ctx.tabId),
       ),
       skipSnapshotSettle: options.skipSnapshotSettle,
+      allowNavigationFollow: options.allowNavigationFollow,
+      preActionNavState: effectivePreNavState,
+      authorityRevision: options.authorityRevision,
       ctx,
       scriptedSelectFallback: options.scriptedSelectFallback,
       zeroDeltaScroll: options.zeroDeltaScroll,
     },
   );
 
+  // Sync outer metadata from the captured snapshot, or validate the refreshed tab
+  // against URL policy (both committed and pending URLs) for EVERY skip reason so
+  // blocked destination URLs/titles are never leaked and getFocusedRef is skipped.
+  const nowFn = deps.now ?? Date.now;
+  let finalUrl = preMeta.url;
+  let finalUrlTruncated: boolean | undefined;
+  let finalTitle = preMeta.title;
+  let finalTitleTruncated: boolean | undefined;
+  let metaBlocked = false;
+  if (snapshotFields.snapshot) {
+    finalUrl = snapshotFields.snapshot.url;
+    finalUrlTruncated = snapshotFields.snapshot.urlTruncated;
+    finalTitle = snapshotFields.snapshot.title;
+    finalTitleTruncated = snapshotFields.snapshot.titleTruncated;
+  } else if (includeSnapshotEnabled) {
+    if (snapshotFields.snapshotSkippedReason === "blocked_origin") {
+      metaBlocked = true;
+    } else if (deps.tabsApi) {
+      try {
+        const readRes = await readTabWithBoundedAbort(
+          deps.tabsApi,
+          ctx.tabId,
+          ctx.signal,
+          SKIP_META_READ_CAP_MS,
+          ctx.deadlineAtMs,
+          nowFn,
+        );
+        if (readRes.aborted || !readRes.tab) {
+          // Unverified metadata on timeout/abort/missing tab: fall back to approved
+          // pre-action cachedMeta and suppress focusedRef without registering lane work.
+          metaBlocked = true;
+          finalUrl = cachedMeta.url;
+          finalTitle = cachedMeta.title;
+        } else if (validateTabUrls(deps.policy, readRes.tab, true).ok) {
+          finalUrl = getDisplayTabUrl(readRes.tab, cachedMeta.url);
+          finalTitle = readRes.tab.title ?? cachedMeta.title;
+        } else {
+          metaBlocked = true;
+          finalUrl = cachedMeta.url;
+          finalTitle = cachedMeta.title;
+        }
+      } catch {
+        // Unverified metadata on read failure: fall back to cachedMeta and suppress focusedRef.
+        metaBlocked = true;
+        finalUrl = cachedMeta.url;
+        finalTitle = cachedMeta.title;
+      }
+    }
+  }
+
   // Re-read dialog, docGen, and attachmentGeneration after optional snapshot capture
   // so `focusedRef` resolves against freshly published refs and metadata stays live.
   const dialog = resolveDialog();
   const hasDialog = dialog !== null || deps.dialogCoordinator.hasActiveDialog(ctx.tabId);
   const liveDocGen = resolveLiveDocGen(deps.policy, ctx.tabId, lease.documentGeneration);
+  const deadlineExpired = ctx.deadlineAtMs - nowFn() <= 0;
+  const skipFocusedRef =
+    metaBlocked ||
+    deadlineExpired ||
+    (snapshotFields.snapshotSkippedReason !== undefined &&
+      SKIP_FOCUSED_REF_REASONS.has(snapshotFields.snapshotSkippedReason));
 
   let focusedRef: ElementRef | null = null;
-  if (!hasDialog && !ctx.isTerminated()) {
+  if (!hasDialog && !ctx.isTerminated() && !skipFocusedRef) {
     try {
       focusedRef = await deps.actionTarget.getFocusedRef(
         ctx.tabId,
@@ -280,8 +360,10 @@ export async function buildPostActionDelta(
   return buildActionDelta({
     attachmentGeneration,
     documentGeneration: liveDocGen,
-    url: meta.url,
-    title: meta.title,
+    url: finalUrl,
+    urlTruncated: finalUrlTruncated,
+    title: finalTitle,
+    titleTruncated: finalTitleTruncated,
     focusedRef,
     runtimeState,
     dialog,

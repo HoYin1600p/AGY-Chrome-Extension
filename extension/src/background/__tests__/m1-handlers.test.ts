@@ -15,7 +15,7 @@ import type {
   WebNavigationCommittedDetails,
   WebNavigationErrorDetails,
 } from "../navigation-wait.js";
-import { MinPolicy } from "../min-policy.js";
+import { MinPolicy, PolicyError, makeProtocolError } from "../min-policy.js";
 import { createTabScheduler } from "../tab-scheduler.js";
 
 const OWN_EXT_ID = "abcdefghijklmnopabcdefghijklmnop";
@@ -3207,5 +3207,899 @@ describe("M1Handlers", () => {
         waitTimeout.body.error.code === "TIMEOUT" &&
         waitTimeout.body.error.retryable === true,
     ).toBe(true);
+  });
+});
+
+describe("OPT-5 browser_tab_open includeSnapshot", () => {
+  function makeOpt5Fixture(
+    initialTabOverrides: Partial<chrome.tabs.Tab> = {},
+    opts: {
+      withWebNav?: boolean;
+      withScheduler?: boolean;
+      now?: () => number;
+    } = {},
+  ) {
+    const { policy, cdp, tabsApi, tabGroupsApi, tabs, updatedListeners } = makeFixture({
+      withOnUpdated: true,
+    });
+    const removedListeners = new Set<(tabId: number, removeInfo: chrome.tabs.OnRemovedInfo) => void>();
+    tabsApi.onRemoved = {
+      addListener: (cb) => removedListeners.add(cb),
+      removeListener: (cb) => removedListeners.delete(cb),
+    };
+    const beforeNavListeners = new Set<(details: { tabId: number; frameId: number; url?: string }) => void>();
+    const committedListeners = new Set<(details: { tabId: number; frameId: number; url?: string }) => void>();
+    const errorListeners = new Set<(details: { tabId: number; frameId: number; error: string; url?: string }) => void>();
+    const webNavigationApi = opts.withWebNav
+      ? {
+          onBeforeNavigate: {
+            addListener: (cb: (details: { tabId: number; frameId: number; url?: string }) => void) =>
+              beforeNavListeners.add(cb),
+            removeListener: (cb: (details: { tabId: number; frameId: number; url?: string }) => void) =>
+              beforeNavListeners.delete(cb),
+          },
+          onCommitted: {
+            addListener: (cb: (details: { tabId: number; frameId: number; url?: string }) => void) =>
+              committedListeners.add(cb),
+            removeListener: (cb: (details: { tabId: number; frameId: number; url?: string }) => void) =>
+              committedListeners.delete(cb),
+          },
+          onErrorOccurred: {
+            addListener: (cb: (details: { tabId: number; frameId: number; error: string; url?: string }) => void) =>
+              errorListeners.add(cb),
+            removeListener: (cb: (details: { tabId: number; frameId: number; error: string; url?: string }) => void) =>
+              errorListeners.delete(cb),
+          },
+        }
+      : undefined;
+
+    let paused = false;
+    let handoffBlocked = false;
+    let authorityRev = 1;
+    const humanHandoff = {
+      isAdmissionBlocked: vi.fn(() => handoffBlocked),
+      isOperationAllowedDuringHandoff: vi.fn(() => !handoffBlocked),
+      getTabState: vi.fn(() => (handoffBlocked ? "waiting_for_human" : "none")),
+      getTabAuthorityRevision: vi.fn(() => authorityRev),
+      requestHuman: vi.fn(),
+    };
+
+    const origCreate = tabsApi.create as unknown as (props: chrome.tabs.CreateProperties) => Promise<chrome.tabs.Tab>;
+    tabsApi.create = vi.fn(async (props) => {
+      const created = await origCreate(props);
+      const patched = { ...created, ...initialTabOverrides };
+      tabs.set(patched.id!, patched);
+      return { ...patched };
+    });
+
+    const attachmentCoordinator = {
+      getReadiness: vi.fn(() => "fully_prepared" as const),
+      getPhysicalAttachId: vi.fn(() => "phys-opt5"),
+      getAttachmentGeneration: vi.fn(() => "7"),
+      attachOnly: vi.fn(async () => ({ physicalAttachId: "phys-opt5", attachmentGeneration: "7" })),
+      ensureDialogObservable: vi.fn(async () => ({ physicalAttachId: "phys-opt5", attachmentGeneration: "7" })),
+      ensureFullyPrepared: vi.fn(async (tabId: number) => {
+        cdp.attached.set(tabId, "7");
+        await policy.updateAttachmentGeneration(tabId, "7");
+        return { physicalAttachId: "phys-opt5", attachmentGeneration: "7" };
+      }),
+      reserveLogicalGeneration: vi.fn(async () => undefined),
+      commitLogicalGeneration: vi.fn(() => true),
+      abortReservedGeneration: vi.fn(),
+      detachTab: vi.fn(async () => true),
+      emergencyDetachAll: vi.fn(async () => {}),
+      registerUser: vi.fn((tabId: number, kind: string) => ({
+        id: `tok-${kind}`,
+        tabId,
+        kind: kind as "read",
+        physicalAttachId: "phys-opt5",
+        release: vi.fn(),
+      })),
+      countOtherUsers: vi.fn(() => 0),
+      isRecoveryEligible: vi.fn(() => true),
+      reconcileAttachment: vi.fn(),
+      markUnprepared: vi.fn(),
+      onPhysicalDetach: vi.fn(),
+    };
+    const dialogCoordinator = {
+      hasActiveDialog: vi.fn(() => false),
+      getActiveDialog: vi.fn(() => undefined),
+      getDialogInfoForRequester: vi.fn(() => null),
+      listActiveDialogsForRequester: vi.fn(() => []),
+      subscribeDialogOpening: vi.fn(() => () => {}),
+      handleDialog: vi.fn(),
+      waitForDialogState: vi.fn(),
+      onPhysicalAttach: vi.fn(),
+      onPhysicalDetach: vi.fn(),
+      adoptPersistedDialog: vi.fn(async () => undefined),
+    };
+    const targetResolver = {
+      captureSnapshot: vi.fn(
+        async (
+          tabId: number,
+          docGen: string,
+          _opts?: { maxSerializedContentBytes?: number },
+        ) => {
+          const live = tabs.get(tabId);
+          const snapUrl = live?.url || "https://example.com/";
+          const snapTitle = live?.title ?? "Example";
+          return {
+            snapshot: {
+              tabId,
+              attachmentGeneration: "7",
+              documentGeneration: docGen,
+              url: snapUrl,
+              urlTruncated: false,
+              title: snapTitle,
+              titleTruncated: false,
+              nodeCount: 1,
+              truncated: false,
+              content: { origin: "https://example.com", boundary: "b", content: '[@e1] button "Go"' },
+              refs: [],
+            },
+            visibleRefs: [],
+            publish: () => true,
+          };
+        },
+      ),
+      getTabNavRevision: vi.fn(() => 1),
+      hasFrameTree: vi.fn(() => true),
+      onTabDetached: vi.fn(),
+      onDocumentNavigated: vi.fn(),
+    };
+
+    const tabScheduler = opts.withScheduler
+      ? {
+          runNormalLane: vi.fn(
+            async (
+              tabId: number,
+              _lease: unknown,
+              _deadlineAt: number,
+              signal: AbortSignal,
+              fn: (ctx: unknown) => Promise<unknown>,
+            ) =>
+              fn({
+                tabId,
+                scopedCdp: cdp,
+                signal,
+                getAttachmentGeneration: () => cdp.getAttachmentGeneration(tabId) ?? "7",
+                assertActive: () => {},
+                isTerminated: () => false,
+              }),
+          ),
+          getRuntimeStateSnapshot: vi.fn((tabId: number) => ({
+            execution: "idle" as "idle" | "executing",
+            state: {
+              attachment: cdp.isAttached(tabId) ? ("attached" as const) : ("detached" as const),
+              execution: "idle" as "idle" | "executing",
+              humanAuthority: paused ? ("paused" as const) : ("active" as const),
+              activeDialogGeneration: null,
+            },
+          })),
+        }
+      : undefined;
+
+    const handlers = new M1Handlers({
+      policy,
+      debuggerTransport: cdp,
+      targetResolver: targetResolver as never,
+      attachmentCoordinator: attachmentCoordinator as never,
+      dialogCoordinator: dialogCoordinator as never,
+      tabScheduler: tabScheduler as never,
+      humanHandoff: humanHandoff as never,
+      tabsApi,
+      tabGroupsApi,
+      webNavigationApi: webNavigationApi as never,
+      isPaused: () => paused,
+      now: opts.now,
+      getIdentity: () => ({
+        profileId: "prof_1",
+        browserSessionId: "bs_1",
+        instanceId: "inst_1",
+        extensionVersion: "0.1.4",
+      }),
+      getHostGeneration: () => "3",
+      isConnected: () => true,
+      navigationTimeoutMs: 5_000,
+      snapshotSettleConfig: { maxSettleMs: 0 },
+    });
+
+    const expectAllListenersCleaned = () => {
+      expect(updatedListeners.size).toBe(0);
+      expect(removedListeners.size).toBe(0);
+      expect(beforeNavListeners.size).toBe(0);
+      expect(committedListeners.size).toBe(0);
+      expect(errorListeners.size).toBe(0);
+    };
+
+    return {
+      policy,
+      cdp,
+      tabsApi,
+      tabs,
+      updatedListeners,
+      removedListeners,
+      beforeNavListeners,
+      committedListeners,
+      errorListeners,
+      attachmentCoordinator,
+      targetResolver,
+      tabScheduler,
+      humanHandoff,
+      handlers,
+      setPaused: (v: boolean) => {
+        paused = v;
+      },
+      setHandoffBlocked: (v: boolean) => {
+        handoffBlocked = v;
+        authorityRev += 1;
+      },
+      expectAllListenersCleaned,
+    };
+  }
+
+  function expectTabOpenOk(res: Awaited<ReturnType<M1Handlers["handleEnvelope"]>>) {
+    expect(res?.kind).toBe("response");
+    if (res?.kind !== "response") throw new Error("expected response");
+    expect(res.body.status).toBe("ok");
+    if (res.body.status !== "ok") throw new Error("expected ok body");
+    expect(res.body.result.tool).toBe("browser_tab_open");
+    if (res.body.result.tool !== "browser_tab_open") throw new Error("expected browser_tab_open");
+    return res.body.result.data;
+  }
+
+  it("rejects claim: false && includeSnapshot: true with INVALID_PARAMS before creating any tab", async () => {
+    const { handlers, tabsApi } = makeOpt5Fixture();
+    const res = await handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_bad",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/", claim: false, includeSnapshot: true },
+      },
+    });
+    expect(
+      res?.kind === "response" &&
+        res.body.status === "error" &&
+        res.body.error.code === "INVALID_PARAMS" &&
+        res.body.error.outcome === "not_started",
+    ).toBe(true);
+    expect(tabsApi.create).not.toHaveBeenCalled();
+  });
+
+  it("captures already-complete and still-loading tabs, refreshes tab summary, and preserves resumeCredential on wire", async () => {
+    // Already complete
+    const completeFix = makeOpt5Fixture({ status: "complete", url: "https://example.com/", title: "Example" });
+    const r1 = await completeFix.handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_complete",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/", includeSnapshot: true },
+      },
+    });
+    const d1 = expectTabOpenOk(r1);
+    const stored1 = completeFix.policy.getLeaseForTab(100)!;
+    expect(d1.lease?.attachmentGeneration).toBe("7");
+    expect(d1.lease?.resumeCredential).toBe(stored1.resumeCredential);
+    expect(d1.tab.runtimeState.attachment).toBe("attached");
+    expect(d1.tab.url).toBe("https://example.com/");
+    expect(d1.tab.title).toBe("Example");
+    expect(d1.snapshot?.refs).toEqual([]);
+    expect(d1.snapshotSettled).toBe(false);
+    expect(d1.snapshotSkippedReason).toBeUndefined();
+    completeFix.expectAllListenersCleaned();
+
+    // Committed but still loading -> waits for onUpdated status: "complete"
+    const loadFix = makeOpt5Fixture({ status: "loading", url: "https://example.com/", title: "" });
+    const pending = loadFix.handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_loading",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/", includeSnapshot: true },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const tab = loadFix.tabs.get(100)!;
+    const loaded = { ...tab, status: "complete" as const, title: "Loaded" };
+    loadFix.tabs.set(100, loaded);
+    for (const cb of loadFix.updatedListeners) {
+      cb(100, { status: "complete" }, loaded);
+    }
+    const d2 = expectTabOpenOk(await pending);
+    const stored2 = loadFix.policy.getLeaseForTab(100)!;
+    expect(d2.lease?.attachmentGeneration).toBe("7");
+    expect(d2.lease?.resumeCredential).toBe(stored2.resumeCredential);
+    expect(d2.snapshot?.url).toBe("https://example.com/");
+    expect(d2.snapshot?.title).toBe("Loaded");
+    expect(d2.tab.runtimeState.attachment).toBe("attached");
+    expect(d2.tab.url).toBe("https://example.com/");
+    expect(d2.tab.title).toBe("Loaded");
+    loadFix.expectAllListenersCleaned();
+  });
+
+  it("does not treat status undefined/unloaded with pendingUrl as loaded and handles about:blank", async () => {
+    const undefFix = makeOpt5Fixture({
+      status: undefined,
+      url: "",
+      pendingUrl: "https://example.com/",
+      title: "",
+    });
+    const pending = undefFix.handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_undef",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/", includeSnapshot: true },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(undefFix.attachmentCoordinator.ensureFullyPrepared).not.toHaveBeenCalled();
+
+    // Still unloaded with pendingUrl -> still must not attach
+    const unloaded = { ...undefFix.tabs.get(100)!, status: "unloaded" as const, url: "", pendingUrl: "https://example.com/" };
+    undefFix.tabs.set(100, unloaded);
+    for (const cb of undefFix.updatedListeners) {
+      cb(100, { status: "unloaded" }, unloaded);
+    }
+    await new Promise((r) => setTimeout(r, 15));
+    expect(undefFix.attachmentCoordinator.ensureFullyPrepared).not.toHaveBeenCalled();
+
+    // Now complete with committed url and no pendingUrl
+    const complete = { ...unloaded, status: "complete" as const, url: "https://example.com/", pendingUrl: undefined, title: "Ready" };
+    undefFix.tabs.set(100, complete);
+    for (const cb of undefFix.updatedListeners) {
+      cb(100, { status: "complete" }, complete);
+    }
+    const d = expectTabOpenOk(await pending);
+    expect(d.snapshot?.title).toBe("Ready");
+    expect(d.tab.title).toBe("Ready");
+    undefFix.expectAllListenersCleaned();
+
+    // about:blank target with status: "complete" and url: "about:blank" succeeds immediately
+    const blankFix = makeOpt5Fixture({ status: "complete", url: "about:blank", title: "" });
+    const dBlank = expectTabOpenOk(
+      await blankFix.handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "opt5_blank",
+        clientSessionId: "cs_1",
+        connectionId: "conn_1",
+        deadlineMs: 5_000,
+        command: {
+          tool: "browser_tab_open",
+          params: { url: "about:blank", includeSnapshot: true },
+        },
+      }),
+    );
+    expect(dBlank.snapshot?.url).toBe("about:blank");
+    expect(dBlank.tab.runtimeState.attachment).toBe("attached");
+    blankFix.expectAllListenersCleaned();
+  });
+
+  it("sanitizes blocked_origin metadata, preserves original owner credential on displaced lease, and maps errors safely", async () => {
+    // Blocked tab returned directly from tabs.create
+    const blockedFix = makeOpt5Fixture({ status: "complete", url: "chrome://settings/", title: "Settings" });
+    const dBlocked = expectTabOpenOk(
+      await blockedFix.handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "opt5_blocked",
+        clientSessionId: "cs_1",
+        connectionId: "conn_1",
+        deadlineMs: 5_000,
+        command: {
+          tool: "browser_tab_open",
+          params: { url: "https://example.com/", includeSnapshot: true },
+        },
+      }),
+    );
+    expect(blockedFix.attachmentCoordinator.ensureFullyPrepared).not.toHaveBeenCalled();
+    expect(dBlocked.snapshotSkippedReason).toBe("blocked_origin");
+    expect(dBlocked.tab.url).toBe("about:blank");
+    expect(dBlocked.tab.title).toBe("");
+    expect(JSON.stringify(dBlocked.tab)).not.toContain("chrome://settings");
+    expect(JSON.stringify(dBlocked.tab)).not.toContain("Settings");
+    expect(dBlocked.lease?.resumeCredential).toBe(blockedFix.policy.getLeaseForTab(100)!.resumeCredential);
+    blockedFix.expectAllListenersCleaned();
+
+    // Allowed initial tab that redirects to blocked origin during load
+    const redirBlockedFix = makeOpt5Fixture({ status: "loading", url: "https://example.com/", title: "Example" });
+    const pendingRedir = redirBlockedFix.handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_blocked_redir",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/", includeSnapshot: true },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const blockedTab = { ...redirBlockedFix.tabs.get(100)!, status: "complete" as const, url: "chrome://settings/", title: "Settings" };
+    redirBlockedFix.tabs.set(100, blockedTab);
+    for (const cb of redirBlockedFix.updatedListeners) {
+      cb(100, { status: "complete" }, blockedTab);
+    }
+    const dRedirBlocked = expectTabOpenOk(await pendingRedir);
+    expect(redirBlockedFix.attachmentCoordinator.ensureFullyPrepared).not.toHaveBeenCalled();
+    expect(dRedirBlocked.snapshotSkippedReason).toBe("blocked_origin");
+    expect(dRedirBlocked.tab.url).toBe("about:blank");
+    expect(dRedirBlocked.tab.title).toBe("");
+    redirBlockedFix.expectAllListenersCleaned();
+
+    // Displaced lease during preparation: must preserve ORIGINAL owner's credential, never displaced owner's
+    const dispFix = makeOpt5Fixture({ status: "complete", url: "https://example.com/", title: "Example" });
+    let originalCred: string | undefined;
+    let otherCred: string | undefined;
+    dispFix.attachmentCoordinator.ensureFullyPrepared.mockImplementationOnce(async (tabId: number) => {
+      originalCred = dispFix.policy.getLeaseForTab(tabId)?.resumeCredential;
+      const displaced = await dispFix.policy.swapLeaseForTakeover({
+        tabId,
+        session: "sess_other",
+        ownerConnectionId: "conn_other",
+        clientSessionId: "cs_other",
+      });
+      otherCred = displaced.lease.resumeCredential;
+      return { physicalAttachId: "phys-opt5", attachmentGeneration: "7" };
+    });
+    const dDisp = expectTabOpenOk(
+      await dispFix.handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "opt5_disp",
+        clientSessionId: "cs_1",
+        connectionId: "conn_1",
+        deadlineMs: 5_000,
+        command: {
+          tool: "browser_tab_open",
+          params: { url: "https://example.com/", includeSnapshot: true },
+        },
+      }),
+    );
+    expect(dDisp.snapshotSkippedReason).toBe("authority_changed");
+    expect(originalCred).toBeTruthy();
+    expect(otherCred).toBeTruthy();
+    expect(otherCred).not.toBe(originalCred);
+    expect(dDisp.lease?.resumeCredential).toBe(originalCred);
+    expect(dDisp.lease?.sessionHandle).not.toBe("sess_other");
+    dispFix.expectAllListenersCleaned();
+
+    // ensureFullyPrepared throws -> still returns { tab, lease, snapshotSkippedReason: "capture_failed" }
+    const errFix = makeOpt5Fixture({ status: "complete", url: "https://example.com/", title: "Example" });
+    errFix.attachmentCoordinator.ensureFullyPrepared.mockRejectedValueOnce(new Error("attach exploded"));
+    const dErr = expectTabOpenOk(
+      await errFix.handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "opt5_err",
+        clientSessionId: "cs_1",
+        connectionId: "conn_1",
+        deadlineMs: 5_000,
+        command: {
+          tool: "browser_tab_open",
+          params: { url: "https://example.com/", includeSnapshot: true },
+        },
+      }),
+    );
+    expect(dErr.tab.tabId).toBe(100);
+    expect(dErr.lease?.leaseGeneration).toBeDefined();
+    expect(dErr.lease?.resumeCredential).toBe(errFix.policy.getLeaseForTab(100)!.resumeCredential);
+    expect(dErr.snapshotSkippedReason).toBe("capture_failed");
+    errFix.expectAllListenersCleaned();
+
+    // PolicyError("TIMEOUT") from ensureFullyPrepared maps to deadline_insufficient (never TIMEOUT error)
+    const toErrFix = makeOpt5Fixture({ status: "complete", url: "https://example.com/", title: "Example" });
+    toErrFix.attachmentCoordinator.ensureFullyPrepared.mockRejectedValueOnce(
+      new PolicyError(makeProtocolError("TIMEOUT", "attach timed out", "not_started", true)),
+    );
+    const dToErr = expectTabOpenOk(
+      await toErrFix.handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "opt5_to_err",
+        clientSessionId: "cs_1",
+        connectionId: "conn_1",
+        deadlineMs: 5_000,
+        command: {
+          tool: "browser_tab_open",
+          params: { url: "https://example.com/", includeSnapshot: true },
+        },
+      }),
+    );
+    expect(dToErr.snapshotSkippedReason).toBe("deadline_insufficient");
+    expect(dToErr.lease?.resumeCredential).toBe(toErrFix.policy.getLeaseForTab(100)!.resumeCredential);
+    toErrFix.expectAllListenersCleaned();
+  });
+
+  it("caps enrichment wait with reply headroom when a page never completes and cleans up listeners", async () => {
+    vi.useFakeTimers();
+    try {
+      const fix = makeOpt5Fixture(
+        { status: "loading", url: "", pendingUrl: "https://example.com/", title: "" },
+        { withWebNav: true, now: () => Date.now() },
+      );
+      const pending = fix.handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "opt5_never_loads",
+        clientSessionId: "cs_1",
+        connectionId: "conn_1",
+        deadlineMs: 30_000,
+        command: {
+          tool: "browser_tab_open",
+          params: { url: "https://example.com/", includeSnapshot: true },
+        },
+      });
+      // Advance just past TAB_OPEN_INITIAL_LOAD_MAX_MS (2_000 ms), far before 30_000 ms deadline.
+      await vi.advanceTimersByTimeAsync(2_050);
+      const d = expectTabOpenOk(await pending);
+      expect(d.snapshotSkippedReason).toBe("deadline_insufficient");
+      expect(d.lease?.resumeCredential).toBe(fix.policy.getLeaseForTab(100)!.resumeCredential);
+      expect(fix.attachmentCoordinator.ensureFullyPrepared).not.toHaveBeenCalled();
+      fix.expectAllListenersCleaned();
+
+      // Tight outer deadline (1_000 ms - 500 ms reserve < 750 ms min) skips immediately without attaching
+      const tightFix = makeOpt5Fixture({ status: "complete", url: "https://example.com/", title: "Example" });
+      const dTight = expectTabOpenOk(
+        await tightFix.handlers.handleEnvelope({
+          v: 1,
+          kind: "request",
+          id: "opt5_tight",
+          clientSessionId: "cs_1",
+          connectionId: "conn_1",
+          deadlineMs: 1_000,
+          command: {
+            tool: "browser_tab_open",
+            params: { url: "https://example.com/", includeSnapshot: true },
+          },
+        }),
+      );
+      expect(dTight.snapshotSkippedReason).toBe("deadline_insufficient");
+      expect(tightFix.attachmentCoordinator.ensureFullyPrepared).not.toHaveBeenCalled();
+      tightFix.expectAllListenersCleaned();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles pre-commit ERR_ABORTED (download/204), webNavigation errors, tab close, and pause/handoff mid-wait", async () => {
+    // Download/204 pre-commit net::ERR_ABORTED with no replacement pendingUrl finishes early
+    const dlFix = makeOpt5Fixture(
+      { status: "loading", url: "", pendingUrl: "https://example.com/file.zip", title: "" },
+      { withWebNav: true },
+    );
+    const pDl = dlFix.handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_dl",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/file.zip", includeSnapshot: true },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    dlFix.tabs.set(100, { ...dlFix.tabs.get(100)!, status: "complete", url: "about:blank", pendingUrl: undefined });
+    for (const cb of dlFix.errorListeners) {
+      cb({ tabId: 100, frameId: 0, error: "net::ERR_ABORTED" });
+    }
+    const dDl = expectTabOpenOk(await pDl);
+    expect(dDl.snapshotSkippedReason).toBe("capture_failed");
+    dlFix.expectAllListenersCleaned();
+
+    // Non-ERR_ABORTED webNavigation.onErrorOccurred finishes early
+    const navErrFix = makeOpt5Fixture(
+      { status: "loading", url: "", pendingUrl: "https://example.com/", title: "" },
+      { withWebNav: true },
+    );
+    const pNavErr = navErrFix.handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_nav_err",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/", includeSnapshot: true },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    for (const cb of navErrFix.errorListeners) {
+      cb({ tabId: 100, frameId: 0, error: "net::ERR_CONNECTION_REFUSED" });
+    }
+    const dNavErr = expectTabOpenOk(await pNavErr);
+    expect(dNavErr.snapshotSkippedReason).toBe("capture_failed");
+    navErrFix.expectAllListenersCleaned();
+
+    // Tab closed mid-wait (tabs.onRemoved)
+    const rmFix = makeOpt5Fixture(
+      { status: "loading", url: "", pendingUrl: "https://example.com/", title: "" },
+      { withWebNav: true },
+    );
+    const pRm = rmFix.handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_rm",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/", includeSnapshot: true },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    for (const cb of rmFix.removedListeners) {
+      cb(100, { windowId: 1, isWindowClosing: false });
+    }
+    const dRm = expectTabOpenOk(await pRm);
+    expect(dRm.snapshotSkippedReason).toBe("capture_failed");
+    rmFix.expectAllListenersCleaned();
+
+    // Pause/handoff mid-wait
+    const handoffFix = makeOpt5Fixture(
+      { status: "loading", url: "", pendingUrl: "https://example.com/", title: "" },
+      { withWebNav: true },
+    );
+    const pHandoff = handoffFix.handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "opt5_handoff",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_tab_open",
+        params: { url: "https://example.com/", includeSnapshot: true },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    handoffFix.setHandoffBlocked(true);
+    const dHandoff = expectTabOpenOk(await pHandoff);
+    expect(dHandoff.snapshotSkippedReason).toBe("authority_changed");
+    handoffFix.expectAllListenersCleaned();
+  });
+
+  it("uses tabScheduler.runNormalLane with capped enrichDeadlineAt and rechecks readiness after lane acquisition", async () => {
+    const clock = 1_000;
+    const schedFix = makeOpt5Fixture(
+      { status: "complete", url: "https://example.com/", title: "Scheduled" },
+      { withScheduler: true, now: () => clock },
+    );
+    const dSched = expectTabOpenOk(
+      await schedFix.handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "opt5_sched",
+        clientSessionId: "cs_1",
+        connectionId: "conn_1",
+        deadlineMs: 10_000,
+        command: {
+          tool: "browser_tab_open",
+          params: { url: "https://example.com/", includeSnapshot: true },
+        },
+      }),
+    );
+    expect(schedFix.tabScheduler?.runNormalLane).toHaveBeenCalledTimes(1);
+    const passedDeadline = schedFix.tabScheduler!.runNormalLane.mock.calls[0]![2] as number;
+    expect(passedDeadline).toBeLessThanOrEqual(clock + 4_000);
+    expect(passedDeadline).toBeLessThan(clock + 10_000);
+    expect(dSched.snapshot?.title).toBe("Scheduled");
+    expect(dSched.tab.runtimeState.attachment).toBe("attached");
+    expect(dSched.lease?.resumeCredential).toBe(schedFix.policy.getLeaseForTab(100)!.resumeCredential);
+    schedFix.expectAllListenersCleaned();
+
+    // Tab begins navigating again while waiting for lane -> navigation_pending without attaching
+    const driftFix = makeOpt5Fixture(
+      { status: "complete", url: "https://example.com/", title: "Initial" },
+      { withScheduler: true, now: () => clock },
+    );
+    driftFix.tabScheduler!.runNormalLane.mockImplementationOnce(
+      async (tabId, _lease, _dl, signal, fn) => {
+        driftFix.tabs.set(tabId, {
+          ...driftFix.tabs.get(tabId)!,
+          status: "loading",
+          pendingUrl: "https://example.com/next",
+        });
+        return fn({
+          tabId,
+          scopedCdp: driftFix.cdp,
+          signal,
+          getAttachmentGeneration: () => "7",
+          assertActive: () => {},
+          isTerminated: () => false,
+        });
+      },
+    );
+    const dDrift = expectTabOpenOk(
+      await driftFix.handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "opt5_sched_drift",
+        clientSessionId: "cs_1",
+        connectionId: "conn_1",
+        deadlineMs: 10_000,
+        command: {
+          tool: "browser_tab_open",
+          params: { url: "https://example.com/", includeSnapshot: true },
+        },
+      }),
+    );
+    expect(driftFix.attachmentCoordinator.ensureFullyPrepared).not.toHaveBeenCalled();
+    expect(dDrift.snapshotSkippedReason).toBe("navigation_pending");
+    driftFix.expectAllListenersCleaned();
+  });
+
+  it("accounts for refreshed snapshot emoji title growth in MCP byte budget and refreshes runtimeState after lane completion", async () => {
+    const clock = 2_000;
+    const growEmojiTitle = "😀".repeat(600);
+    const overflowEmojiTitle = "😀".repeat(1_500);
+    const measureMcpBytes = (data: unknown): number => {
+      const inner = JSON.stringify({
+        v: 1,
+        kind: "response",
+        id: "00000000-0000-4000-8000-000000000000",
+        body: { status: "ok", result: { tool: "browser_tab_open", data } },
+      });
+      return new TextEncoder().encode(
+        JSON.stringify({ content: [{ type: "text", text: inner }], isError: false }),
+      ).length;
+    };
+
+    // Case 1: Moderate emoji title (600 chars = 2,400 B each in tab + snapshot) grows between initial
+    // sampling (title: "") and snapshot serialization. First capture overflows because content ignores
+    // tab.title growth; recapture shrinks content to fit -> final MCP-wrapped response <= 10,240 B.
+    const growFix = makeOpt5Fixture(
+      { status: "complete", url: "https://example.com/", title: "" },
+      { withScheduler: true, now: () => clock },
+    );
+    let executing = false;
+    let sawExecuting = false;
+    growFix.tabScheduler!.runNormalLane.mockImplementationOnce(
+      async (tabId, _lease, _dl, signal, fn) => {
+        executing = true;
+        try {
+          return await fn({
+            tabId,
+            scopedCdp: growFix.cdp,
+            signal,
+            getAttachmentGeneration: () => growFix.cdp.getAttachmentGeneration(tabId) ?? "7",
+            assertActive: () => {},
+            isTerminated: () => false,
+          });
+        } finally {
+          executing = false;
+        }
+      },
+    );
+    growFix.tabScheduler!.getRuntimeStateSnapshot.mockImplementation((tabId: number) => {
+      if (executing) sawExecuting = true;
+      return {
+        execution: executing ? ("executing" as const) : ("idle" as const),
+        state: {
+          attachment: growFix.cdp.isAttached(tabId) ? ("attached" as const) : ("detached" as const),
+          execution: executing ? ("executing" as const) : ("idle" as const),
+          humanAuthority: "active" as const,
+          activeDialogGeneration: null,
+        },
+      };
+    });
+    growFix.targetResolver.captureSnapshot.mockImplementation(
+      async (
+        tabId: number,
+        docGen: string,
+        opts?: { maxSerializedContentBytes?: number },
+      ) => {
+        const cap = opts?.maxSerializedContentBytes ?? 1_000;
+        const contentStr = "a".repeat(Math.max(100, cap));
+        return {
+          snapshot: {
+            tabId,
+            attachmentGeneration: "7",
+            documentGeneration: docGen,
+            url: "https://example.com/",
+            urlTruncated: false,
+            title: growEmojiTitle,
+            titleTruncated: false,
+            nodeCount: 1,
+            truncated: true,
+            content: { origin: "https://example.com", boundary: "b", content: contentStr },
+            refs: [],
+          },
+          visibleRefs: [],
+          publish: () => true,
+        };
+      },
+    );
+
+    const dGrow = expectTabOpenOk(
+      await growFix.handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "opt5_emoji_grow",
+        clientSessionId: "cs_1",
+        connectionId: "conn_1",
+        deadlineMs: 10_000,
+        command: {
+          tool: "browser_tab_open",
+          params: { url: "https://example.com/", includeSnapshot: true },
+        },
+      }),
+    );
+    expect(sawExecuting).toBe(true);
+    expect(dGrow.tab.runtimeState.execution).toBe("idle");
+    expect(dGrow.snapshot).toBeDefined();
+    expect(dGrow.tab.title).toBe(dGrow.snapshot!.title);
+    const { resumeCredential: _rc, ...leaseWithoutCred } = dGrow.lease!;
+    const wrappedBytes = measureMcpBytes({ ...dGrow, lease: leaseWithoutCred });
+    expect(wrappedBytes).toBeLessThanOrEqual(10_240);
+    growFix.expectAllListenersCleaned();
+
+    // Case 2: Snapshot with 1,500 emoji title (6,000 B each in tab + snapshot) exceeds 10,240 B
+    // even with empty content -> skipped as output_budget_exceeded and runtimeState is idle.
+    const overflowFix = makeOpt5Fixture(
+      { status: "complete", url: "https://example.com/", title: "" },
+      { withScheduler: true, now: () => clock },
+    );
+    overflowFix.targetResolver.captureSnapshot.mockImplementation(
+      async (tabId: number, docGen: string) => ({
+        snapshot: {
+          tabId,
+          attachmentGeneration: "7",
+          documentGeneration: docGen,
+          url: "https://example.com/",
+          urlTruncated: false,
+          title: overflowEmojiTitle,
+          titleTruncated: false,
+          nodeCount: 1,
+          truncated: false,
+          content: { origin: "https://example.com", boundary: "b", content: "x".repeat(4_000) },
+          refs: [],
+        },
+        visibleRefs: [],
+        publish: () => true,
+      }),
+    );
+    const dOverflow = expectTabOpenOk(
+      await overflowFix.handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "opt5_emoji_overflow",
+        clientSessionId: "cs_1",
+        connectionId: "conn_1",
+        deadlineMs: 10_000,
+        command: {
+          tool: "browser_tab_open",
+          params: { url: "https://example.com/", includeSnapshot: true },
+        },
+      }),
+    );
+    expect(dOverflow.snapshot).toBeUndefined();
+    expect(dOverflow.snapshotSkippedReason).toBe("output_budget_exceeded");
+    expect(dOverflow.tab.runtimeState.execution).toBe("idle");
+    overflowFix.expectAllListenersCleaned();
   });
 });

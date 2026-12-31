@@ -186,7 +186,7 @@ function makeWaitHarness(options?: {
   };
 
   const waitHandlers = createWaitHandlers({
-    policy: {} as never,
+    policy: { checkUrlAllowed: () => ({ ok: true }) } as never,
     cdp: cdp as never,
     tabsApi: tabsApi as never,
     targetResolver: targetResolver as never,
@@ -330,7 +330,7 @@ describe("wait-handlers", () => {
       })),
     };
     const wh = createWaitHandlers({
-      policy: {} as never,
+      policy: { checkUrlAllowed: () => ({ ok: true }) } as never,
       cdp: { onEvent: () => () => {} } as never,
       tabsApi: { get: vi.fn().mockResolvedValue({ url: "https://example.com", title: "T" }) } as never,
       targetResolver: h.targetResolver as never,
@@ -639,7 +639,10 @@ describe("wait-handlers", () => {
       }),
     };
     const wh = (await import("../wait-handlers.js")).createWaitHandlers({
-      policy: { getDocumentGeneration: () => liveDocGen } as never,
+      policy: {
+        getDocumentGeneration: () => liveDocGen,
+        checkUrlAllowed: () => ({ ok: true }),
+      } as never,
       cdp: { onEvent: () => () => {} } as never,
       tabsApi: { get: vi.fn().mockResolvedValue({ url: "https://example.com", title: "T" }) } as never,
       targetResolver: customTargetResolver as never,
@@ -683,6 +686,7 @@ describe("wait-handlers", () => {
       makeOwnershipToken: vi.fn(() => token),
       isLeaseCurrent: vi.fn(() => leaseActive),
       getDocumentGeneration: vi.fn(() => "9"),
+      checkUrlAllowed: vi.fn(() => ({ ok: true })),
     };
     const wh = (await import("../wait-handlers.js")).createWaitHandlers({
       policy: policy as never,
@@ -775,6 +779,7 @@ describe("wait-handlers", () => {
         makeOwnershipToken: () => ({ tabId: 6, session: "s", connectionId: "c", leaseGeneration: "1" }),
         isLeaseCurrent: () => true,
         getDocumentGeneration: () => liveDocGen,
+        checkUrlAllowed: () => ({ ok: true }),
       } as never,
       cdp: { onEvent: () => () => {} } as never,
       tabsApi: { get: vi.fn().mockResolvedValue({ url: "https://example.com", title: "T" }) } as never,
@@ -818,6 +823,7 @@ describe("wait-handlers", () => {
         makeOwnershipToken: () => ({ tabId: 6, session: "s", connectionId: "c", leaseGeneration: "1" }),
         isLeaseCurrent: () => true,
         getDocumentGeneration: () => "3",
+        checkUrlAllowed: () => ({ ok: true }),
       } as never,
       cdp: { onEvent: () => () => {} } as never,
       tabsApi: {
@@ -881,6 +887,7 @@ describe("wait-handlers", () => {
         makeOwnershipToken: () => ({ tabId: 6, session: "s", connectionId: "c", leaseGeneration: "1" }),
         isLeaseCurrent: () => true,
         getDocumentGeneration: () => "3",
+        checkUrlAllowed: () => ({ ok: true }),
       } as never,
       cdp: { onEvent: () => () => {} } as never,
       tabsApi: {
@@ -1222,5 +1229,946 @@ describe("wait-handlers", () => {
     await expect(waitPromise).rejects.toMatchObject({
       protocolError: { code: "CANCELLED", outcome: "not_started" },
     });
+  });
+
+  it("blocks leaked URL, title, focusedRef, and matchedValue on blocked redirects during URL and load_state waits", async () => {
+    const blockedCheck = (url: string) =>
+      url.startsWith("chrome://") || url.startsWith("https://blocked.example")
+        ? {
+            ok: false as const,
+            error: {
+              code: "PROTECTED_ORIGIN" as const,
+              message: "Blocked",
+              outcome: "not_started" as const,
+              retryable: false,
+            },
+          }
+        : { ok: true as const };
+
+    // (a) Satisfied URL wait matching a blocked URL (chrome://settings/passwords)
+    {
+      let currentTab: chrome.tabs.Tab = {
+        id: 6,
+        url: "https://example.com/start",
+        title: "Safe Start",
+      } as chrome.tabs.Tab;
+      const h = makeWaitHarness();
+      const captureSnapshot = vi.fn();
+      const wh = createWaitHandlers({
+        policy: {
+          checkUrlAllowed: blockedCheck,
+          getDocumentGeneration: () => "3",
+        } as never,
+        cdp: { onEvent: () => () => {} } as never,
+        tabsApi: {
+          get: vi.fn(async () => currentTab),
+          onUpdated: {
+            addListener: (cb: (t: number, c: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void) => {
+              setTimeout(() => {
+                currentTab = {
+                  id: 6,
+                  url: "chrome://settings/passwords",
+                  title: "Passwords Secret",
+                } as chrome.tabs.Tab;
+                cb(6, { url: currentTab.url }, currentTab);
+              }, 10);
+            },
+            removeListener: () => {},
+          },
+        } as never,
+        targetResolver: { ...h.targetResolver, captureSnapshot } as never,
+        actionTarget: h.actionTarget as never,
+        attachmentCoordinator: h.attachmentCoordinator as never,
+        dialogCoordinator: h.dialogCoordinator as never,
+        lifecycleTracker: h.lifecycleTracker as never,
+        scheduler: {
+          getExecutionState: () => "idle",
+          getRuntimeStateSnapshot: () => ({
+            execution: "idle",
+            activeDialogGeneration: null,
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+          runNormalLane: vi.fn(),
+        } as never,
+        pollIntervalMs: 5,
+      });
+
+      const res = await wh.wait(
+        ENV,
+        {
+          tabId: 6,
+          condition: { kind: "url", pattern: "passwords" },
+          timeoutMs: 1000,
+          includeSnapshot: true,
+        },
+        LEASE,
+        Date.now() + 30_000,
+        new AbortController().signal,
+      );
+      expect(res.satisfied).toBe(true);
+      expect(res.matchedValue).toBeNull();
+      expect(res.delta?.url).toBe("https://example.com/start");
+      expect(res.delta?.title).toBe("Safe Start");
+      expect(res.delta && "focusedRef" in res.delta).toBe(false);
+      expect(res.delta?.snapshot).toBeUndefined();
+      expect(res.delta?.snapshotSkippedReason).toBe("blocked_origin");
+      expect(captureSnapshot).not.toHaveBeenCalled();
+      const serialized = JSON.stringify(res);
+      expect(serialized).not.toContain("chrome://settings");
+      expect(serialized).not.toContain("Passwords Secret");
+    }
+
+    // (b) Satisfied load_state wait where tab has a blocked pendingUrl redirect
+    {
+      let currentTab: chrome.tabs.Tab = {
+        id: 6,
+        url: "https://example.com/start",
+        title: "Safe Start",
+      } as chrome.tabs.Tab;
+      const h = makeWaitHarness({
+        waitLoad: async () => {
+          currentTab = {
+            id: 6,
+            url: "https://example.com/ok",
+            pendingUrl: "chrome://settings/private",
+            title: "Private Settings",
+          } as chrome.tabs.Tab;
+          return { satisfied: true, loaderId: "loader-1" };
+        },
+      });
+      const captureSnapshot = vi.fn();
+      const wh = createWaitHandlers({
+        policy: {
+          checkUrlAllowed: blockedCheck,
+          getDocumentGeneration: () => "3",
+        } as never,
+        cdp: { onEvent: () => () => {} } as never,
+        tabsApi: {
+          get: vi.fn(async () => currentTab),
+        } as never,
+        targetResolver: { ...h.targetResolver, captureSnapshot } as never,
+        actionTarget: h.actionTarget as never,
+        attachmentCoordinator: h.attachmentCoordinator as never,
+        dialogCoordinator: h.dialogCoordinator as never,
+        lifecycleTracker: h.lifecycleTracker as never,
+        scheduler: {
+          getExecutionState: () => "idle",
+          getRuntimeStateSnapshot: () => ({
+            execution: "idle",
+            activeDialogGeneration: null,
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+          runNormalLane: vi.fn(),
+        } as never,
+        pollIntervalMs: 5,
+      });
+
+      // Without includeSnapshot
+      currentTab = {
+        id: 6,
+        url: "https://example.com/start",
+        title: "Safe Start",
+      } as chrome.tabs.Tab;
+      const resNoSnap = await wh.wait(
+        ENV,
+        {
+          tabId: 6,
+          condition: { kind: "load_state", state: "load" },
+          timeoutMs: 1000,
+          includeSnapshot: false,
+        },
+        LEASE,
+        Date.now() + 30_000,
+        new AbortController().signal,
+      );
+      expect(resNoSnap.satisfied).toBe(true);
+      expect(resNoSnap.delta?.url).toBe("https://example.com/start");
+      expect(resNoSnap.delta?.title).toBe("Safe Start");
+      expect(resNoSnap.delta && "focusedRef" in resNoSnap.delta).toBe(false);
+      expect(JSON.stringify(resNoSnap)).not.toContain("chrome://settings");
+      expect(JSON.stringify(resNoSnap)).not.toContain("Private Settings");
+
+      // With includeSnapshot
+      currentTab = {
+        id: 6,
+        url: "https://example.com/start",
+        title: "Safe Start",
+      } as chrome.tabs.Tab;
+      const resSnap = await wh.wait(
+        ENV,
+        {
+          tabId: 6,
+          condition: { kind: "load_state", state: "load" },
+          timeoutMs: 1000,
+          includeSnapshot: true,
+        },
+        LEASE,
+        Date.now() + 30_000,
+        new AbortController().signal,
+      );
+      expect(resSnap.satisfied).toBe(true);
+      expect(resSnap.delta?.url).toBe("https://example.com/start");
+      expect(resSnap.delta?.title).toBe("Safe Start");
+      expect(resSnap.delta && "focusedRef" in resSnap.delta).toBe(false);
+      expect(resSnap.delta?.snapshot).toBeUndefined();
+      expect(resSnap.delta?.snapshotSkippedReason).toBe("blocked_origin");
+      expect(captureSnapshot).not.toHaveBeenCalled();
+      expect(JSON.stringify(resSnap)).not.toContain("chrome://settings");
+      expect(JSON.stringify(resSnap)).not.toContain("Private Settings");
+    }
+  });
+
+  it("retains transient URL match observed while initial metadata tabs.get is still deferred", async () => {
+    const tabResolvers: Array<(tab: chrome.tabs.Tab) => void> = [];
+    const h = makeWaitHarness();
+    const tabUpdatedListeners = new Set<
+      (t: number, c: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void
+    >();
+    const wh = createWaitHandlers({
+      policy: {
+        checkUrlAllowed: () => ({ ok: true }),
+        getDocumentGeneration: () => "3",
+      } as never,
+      cdp: { onEvent: () => () => {} } as never,
+      tabsApi: {
+        get: vi.fn(
+          () =>
+            new Promise<chrome.tabs.Tab>((resolve) => {
+              tabResolvers.push(resolve);
+            }),
+        ),
+        onUpdated: {
+          addListener: (cb: (t: number, c: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void) => {
+            tabUpdatedListeners.add(cb);
+          },
+          removeListener: (cb: (t: number, c: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void) => {
+            tabUpdatedListeners.delete(cb);
+          },
+        },
+      } as never,
+      targetResolver: h.targetResolver as never,
+      actionTarget: h.actionTarget as never,
+      attachmentCoordinator: h.attachmentCoordinator as never,
+      dialogCoordinator: h.dialogCoordinator as never,
+      lifecycleTracker: h.lifecycleTracker as never,
+      scheduler: {
+        getExecutionState: () => "idle",
+        getRuntimeStateSnapshot: () => ({
+          execution: "idle",
+          activeDialogGeneration: null,
+          state: {
+            attachment: "attached",
+            execution: "idle",
+            humanAuthority: "active",
+            activeDialogGeneration: null,
+          },
+        }),
+      } as never,
+      pollIntervalMs: 5,
+    });
+
+    const waitPromise = wh.wait(
+      ENV,
+      { tabId: 6, condition: { kind: "url", pattern: "/transient" }, timeoutMs: 2000 },
+      LEASE,
+      Date.now() + 30_000,
+      new AbortController().signal,
+    );
+
+    // Emit transient URL match and immediately navigate away BEFORE initial tabs.get resolves.
+    for (const cb of tabUpdatedListeners) {
+      cb(6, { url: "https://example.com/transient" }, { url: "https://example.com/transient" } as chrome.tabs.Tab);
+      cb(6, { url: "https://example.com/away" }, { url: "https://example.com/away" } as chrome.tabs.Tab);
+    }
+
+    const res = await waitPromise;
+    expect(res.satisfied).toBe(true);
+    expect(res.matchedValue?.content).toBe("https://example.com/transient");
+    expect(tabUpdatedListeners.size).toBe(0);
+    // Settle both deferred reads independently after wait finished; must not throw or leak.
+    for (const resolveTab of tabResolvers) {
+      resolveTab({ id: 6, url: "https://example.com/start", title: "Start" } as chrome.tabs.Tab);
+    }
+  });
+
+  it("cancels promptly when initial metadata request never resolves, releases token, and removes dialog listener", async () => {
+    vi.useFakeTimers();
+    try {
+      const dialogListeners = new Set<() => void>();
+      const releaseToken = vi.fn();
+      const wh = createWaitHandlers({
+        policy: { checkUrlAllowed: () => ({ ok: true }) } as never,
+        cdp: { onEvent: () => () => {} } as never,
+        tabsApi: {
+          get: vi.fn(() => new Promise<chrome.tabs.Tab>(() => {})),
+          onUpdated: { addListener: () => {}, removeListener: () => {} },
+        } as never,
+        targetResolver: { getRootFrameId: () => "root" } as never,
+        actionTarget: {} as never,
+        attachmentCoordinator: {
+          registerUser: vi.fn(() => ({
+            id: "u1",
+            tabId: 6,
+            kind: "wait" as const,
+            physicalAttachId: "phys-6",
+            release: releaseToken,
+          })),
+          getAttachmentGeneration: () => "7",
+        } as never,
+        dialogCoordinator: {
+          hasActiveDialog: () => false,
+          subscribeDialogOpening: (_t: number, cb: () => void) => {
+            dialogListeners.add(cb);
+            return () => {
+              dialogListeners.delete(cb);
+            };
+          },
+          getDialogInfoForRequester: () => null,
+        } as never,
+        lifecycleTracker: {} as never,
+        scheduler: {
+          getExecutionState: () => "idle",
+          getRuntimeStateSnapshot: () => ({
+            execution: "idle",
+            activeDialogGeneration: null,
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+        } as never,
+        now: () => Date.now(),
+      });
+
+      const ac = new AbortController();
+      const waitPromise = wh.wait(
+        ENV,
+        { tabId: 6, condition: { kind: "url", pattern: "/never" }, timeoutMs: 5000 },
+        LEASE,
+        Date.now() + 30_000,
+        ac.signal,
+      );
+      expect(dialogListeners.size).toBe(1);
+      ac.abort(new DOMException("cancelled", "AbortError"));
+      await expect(waitPromise).rejects.toMatchObject({
+        protocolError: { code: "CANCELLED", outcome: "not_started" },
+      });
+      expect(releaseToken).toHaveBeenCalledTimes(1);
+      expect(dialogListeners.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns satisfied:false without late success when initial metadata request outlives condition timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveInitialTab!: (tab: chrome.tabs.Tab) => void;
+      const h = makeWaitHarness();
+      const wh = createWaitHandlers({
+        policy: { checkUrlAllowed: () => ({ ok: true }) } as never,
+        cdp: { onEvent: () => () => {} } as never,
+        tabsApi: {
+          get: vi.fn(
+            () =>
+              new Promise<chrome.tabs.Tab>((resolve) => {
+                resolveInitialTab = resolve;
+              }),
+          ),
+          onUpdated: { addListener: () => {}, removeListener: () => {} },
+        } as never,
+        targetResolver: h.targetResolver as never,
+        actionTarget: h.actionTarget as never,
+        attachmentCoordinator: h.attachmentCoordinator as never,
+        dialogCoordinator: h.dialogCoordinator as never,
+        lifecycleTracker: h.lifecycleTracker as never,
+        scheduler: {
+          getExecutionState: () => "idle",
+          getRuntimeStateSnapshot: () => ({
+            execution: "idle",
+            activeDialogGeneration: null,
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+        } as never,
+        now: () => Date.now(),
+        perfNow: () => Date.now(),
+      });
+
+      let settled = false;
+      const waitPromise = wh
+        .wait(
+          ENV,
+          { tabId: 6, condition: { kind: "url", pattern: "/late-match" }, timeoutMs: 60 },
+          LEASE,
+          Date.now() + 30_000,
+          new AbortController().signal,
+        )
+        .then((res) => {
+          settled = true;
+          return res;
+        });
+
+      await vi.advanceTimersByTimeAsync(60);
+      resolveInitialTab({
+        id: 6,
+        url: "https://example.com/late-match",
+        title: "Late",
+      } as chrome.tabs.Tab);
+      const res = await waitPromise;
+      expect(settled).toBe(true);
+      expect(res.satisfied).toBe(false);
+      expect(res.matchedValue).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("interrupts promptly when a dialog opens during a hanging initial metadata read", async () => {
+    vi.useFakeTimers();
+    try {
+      let dialogOpen = false;
+      const dialogListeners = new Set<() => void>();
+      const releaseToken = vi.fn();
+      const wh = createWaitHandlers({
+        policy: { checkUrlAllowed: () => ({ ok: true }) } as never,
+        cdp: { onEvent: () => () => {} } as never,
+        tabsApi: {
+          get: vi.fn(() => new Promise<chrome.tabs.Tab>(() => {})),
+          onUpdated: { addListener: () => {}, removeListener: () => {} },
+        } as never,
+        targetResolver: { getRootFrameId: () => "root" } as never,
+        actionTarget: {} as never,
+        attachmentCoordinator: {
+          registerUser: vi.fn(() => ({
+            id: "u1",
+            tabId: 6,
+            kind: "wait" as const,
+            physicalAttachId: "phys-6",
+            release: releaseToken,
+          })),
+          getAttachmentGeneration: () => "7",
+        } as never,
+        dialogCoordinator: {
+          hasActiveDialog: () => dialogOpen,
+          subscribeDialogOpening: (_t: number, cb: () => void) => {
+            dialogListeners.add(cb);
+            return () => {
+              dialogListeners.delete(cb);
+            };
+          },
+          getDialogInfoForRequester: () =>
+            dialogOpen
+              ? {
+                  dialogGeneration: "11",
+                  dialogType: "alert" as const,
+                  hasBrowserHandler: false,
+                  message: {
+                    origin: "https://example.com",
+                    boundary: "agy-untrusted-3333333333333333",
+                    content: "alert!",
+                  },
+                  url: "https://example.com",
+                }
+              : null,
+        } as never,
+        lifecycleTracker: {} as never,
+        scheduler: {
+          getExecutionState: () => "idle",
+          getRuntimeStateSnapshot: () => ({
+            execution: "idle",
+            activeDialogGeneration: dialogOpen ? "11" : null,
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: dialogOpen ? "11" : null,
+            },
+          }),
+        } as never,
+        now: () => Date.now(),
+      });
+
+      const waitPromise = wh.wait(
+        ENV,
+        { tabId: 6, condition: { kind: "url", pattern: "/never" }, timeoutMs: 5000 },
+        LEASE,
+        Date.now() + 30_000,
+        new AbortController().signal,
+      );
+
+      dialogOpen = true;
+      for (const cb of dialogListeners) cb();
+      // Must resolve immediately without advancing to the 500ms metadata cap.
+      const res = await waitPromise;
+      expect(res.satisfied).toBe(false);
+      expect(res.delta?.dialog?.dialogGeneration).toBe("11");
+      expect(releaseToken).toHaveBeenCalledTimes(1);
+      expect(dialogListeners.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds hanging result metadata read after condition satisfaction and falls back to cachedMeta", async () => {
+    vi.useFakeTimers();
+    try {
+      let getCount = 0;
+      const h = makeWaitHarness();
+      const wh = createWaitHandlers({
+        policy: { checkUrlAllowed: () => ({ ok: true }) } as never,
+        cdp: { onEvent: () => () => {} } as never,
+        tabsApi: {
+          get: vi.fn(() => {
+            getCount += 1;
+            if (getCount === 1) {
+              return Promise.resolve({
+                id: 6,
+                url: "https://example.com/start",
+                title: "Safe Start",
+              } as chrome.tabs.Tab);
+            }
+            return new Promise<chrome.tabs.Tab>(() => {});
+          }),
+        } as never,
+        targetResolver: h.targetResolver as never,
+        actionTarget: h.actionTarget as never,
+        attachmentCoordinator: h.attachmentCoordinator as never,
+        dialogCoordinator: h.dialogCoordinator as never,
+        lifecycleTracker: h.lifecycleTracker as never,
+        scheduler: {
+          getExecutionState: () => "idle",
+          getRuntimeStateSnapshot: () => ({
+            execution: "idle",
+            activeDialogGeneration: null,
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+        } as never,
+        now: () => Date.now(),
+        perfNow: () => Date.now(),
+      });
+
+      let settled = false;
+      const waitPromise = wh
+        .wait(
+          ENV,
+          { tabId: 6, condition: { kind: "load_state", state: "load" }, timeoutMs: 5000 },
+          LEASE,
+          Date.now() + 30_000,
+          new AbortController().signal,
+        )
+        .then((res) => {
+          settled = true;
+          return res;
+        });
+
+      await vi.advanceTimersByTimeAsync(400);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      const res = await waitPromise;
+      expect(settled).toBe(true);
+      expect(res.satisfied).toBe(true);
+      expect(res.delta?.url).toBe("https://example.com/start");
+      expect(res.delta?.title).toBe("Safe Start");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("swallows detached metadata promise rejections after abort with zero unhandled rejections", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let rejectTab!: (err: Error) => void;
+      const h = makeWaitHarness();
+      const wh = createWaitHandlers({
+        policy: { checkUrlAllowed: () => ({ ok: true }) } as never,
+        cdp: { onEvent: () => () => {} } as never,
+        tabsApi: {
+          get: vi.fn(
+            () =>
+              new Promise<chrome.tabs.Tab>((_resolve, reject) => {
+                rejectTab = reject;
+              }),
+          ),
+          onUpdated: { addListener: () => {}, removeListener: () => {} },
+        } as never,
+        targetResolver: h.targetResolver as never,
+        actionTarget: h.actionTarget as never,
+        attachmentCoordinator: h.attachmentCoordinator as never,
+        dialogCoordinator: h.dialogCoordinator as never,
+        lifecycleTracker: h.lifecycleTracker as never,
+        scheduler: {
+          getExecutionState: () => "idle",
+          getRuntimeStateSnapshot: () => ({
+            execution: "idle",
+            activeDialogGeneration: null,
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+        } as never,
+      });
+
+      const ac = new AbortController();
+      const waitPromise = wh.wait(
+        ENV,
+        { tabId: 6, condition: { kind: "url", pattern: "/never" }, timeoutMs: 5000 },
+        LEASE,
+        Date.now() + 30_000,
+        ac.signal,
+      );
+      ac.abort(new DOMException("cancelled", "AbortError"));
+      await expect(waitPromise).rejects.toMatchObject({
+        protocolError: { code: "CANCELLED" },
+      });
+
+      // Reject the detached promise AFTER abort and flush microtasks/event loop.
+      rejectTab(new Error("late detached tabs.get failure"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("reports fresh validated URL/title after timeout redirect and falls back safely on blocked origin", async () => {
+    let currentTab: chrome.tabs.Tab = {
+      id: 6,
+      url: "https://example.com/start",
+      title: "Start",
+    } as chrome.tabs.Tab;
+    const h = makeWaitHarness();
+    const wh = createWaitHandlers({
+      policy: {
+        checkUrlAllowed: (url: string) =>
+          url.startsWith("chrome://")
+            ? { ok: false, error: { code: "ORIGIN_BLOCKED" } }
+            : { ok: true },
+        getDocumentGeneration: () => "9",
+      } as never,
+      cdp: { onEvent: () => () => {} } as never,
+      tabsApi: {
+        get: vi.fn(async () => currentTab),
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+      } as never,
+      targetResolver: h.targetResolver as never,
+      actionTarget: h.actionTarget as never,
+      attachmentCoordinator: h.attachmentCoordinator as never,
+      dialogCoordinator: h.dialogCoordinator as never,
+      lifecycleTracker: h.lifecycleTracker as never,
+      scheduler: {
+        getExecutionState: () => "idle",
+        getRuntimeStateSnapshot: () => ({
+          execution: "idle",
+          activeDialogGeneration: null,
+          state: {
+            attachment: "attached",
+            execution: "idle",
+            humanAuthority: "active",
+            activeDialogGeneration: null,
+          },
+        }),
+      } as never,
+      pollIntervalMs: 5,
+    });
+
+    const pRedirect = wh.wait(
+      ENV,
+      { tabId: 6, condition: { kind: "url", pattern: "/done" }, timeoutMs: 40 },
+      LEASE,
+      Date.now() + 30_000,
+      new AbortController().signal,
+    );
+    currentTab = { id: 6, url: "https://example.com/login", title: "Login" } as chrome.tabs.Tab;
+    const rRedirect = await pRedirect;
+    expect(rRedirect.satisfied).toBe(false);
+    expect(rRedirect.delta?.url).toBe("https://example.com/login");
+    expect(rRedirect.delta?.title).toBe("Login");
+
+    currentTab = { id: 6, url: "https://example.com/start", title: "Start" } as chrome.tabs.Tab;
+    const pBlocked = wh.wait(
+      ENV,
+      { tabId: 6, condition: { kind: "url", pattern: "/done" }, timeoutMs: 40 },
+      LEASE,
+      Date.now() + 30_000,
+      new AbortController().signal,
+    );
+    currentTab = { id: 6, url: "chrome://settings/passwords", title: "Passwords" } as chrome.tabs.Tab;
+    const rBlocked = await pBlocked;
+    expect(rBlocked.satisfied).toBe(false);
+    expect(rBlocked.delta?.url).toBe("https://example.com/start");
+    expect(rBlocked.delta?.title).toBe("Start");
+  });
+
+  it("does not satisfy URL wait on uncommitted pendingUrl until navigation commits", async () => {
+    const h = makeWaitHarness();
+    const tabUpdatedListeners = new Set<
+      (t: number, c: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void
+    >();
+    const wh = createWaitHandlers({
+      policy: {
+        checkUrlAllowed: () => ({ ok: true }),
+        getDocumentGeneration: () => "3",
+      } as never,
+      cdp: { onEvent: () => () => {} } as never,
+      tabsApi: {
+        get: vi.fn(
+          async () =>
+            ({
+              id: 6,
+              url: "",
+              pendingUrl: "https://example.com/target",
+              title: "",
+            }) as chrome.tabs.Tab,
+        ),
+        onUpdated: {
+          addListener: (cb: (t: number, c: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void) => {
+            tabUpdatedListeners.add(cb);
+          },
+          removeListener: (cb: (t: number, c: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void) => {
+            tabUpdatedListeners.delete(cb);
+          },
+        },
+      } as never,
+      targetResolver: h.targetResolver as never,
+      actionTarget: h.actionTarget as never,
+      attachmentCoordinator: h.attachmentCoordinator as never,
+      dialogCoordinator: h.dialogCoordinator as never,
+      lifecycleTracker: h.lifecycleTracker as never,
+      scheduler: {
+        getExecutionState: () => "idle",
+        getRuntimeStateSnapshot: () => ({
+          execution: "idle",
+          activeDialogGeneration: null,
+          state: {
+            attachment: "attached",
+            execution: "idle",
+            humanAuthority: "active",
+            activeDialogGeneration: null,
+          },
+        }),
+      } as never,
+      pollIntervalMs: 5,
+    });
+
+    const res = await wh.wait(
+      ENV,
+      { tabId: 6, condition: { kind: "url", pattern: "/target" }, timeoutMs: 40 },
+      LEASE,
+      Date.now() + 30_000,
+      new AbortController().signal,
+    );
+    expect(res.satisfied).toBe(false);
+    expect(tabUpdatedListeners.size).toBe(0);
+  });
+
+  it("uses full wait budget (not 500 ms cap) for initial stationary URL condition read", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = makeWaitHarness();
+      const wh = createWaitHandlers({
+        policy: {
+          checkUrlAllowed: () => ({ ok: true }),
+          getDocumentGeneration: () => "3",
+        } as never,
+        cdp: { onEvent: () => () => {} } as never,
+        tabsApi: {
+          get: (() => {
+            let calls = 0;
+            return vi.fn(() => {
+              calls += 1;
+              if (calls === 1) {
+                return new Promise<chrome.tabs.Tab>((resolve) => {
+                  setTimeout(
+                    () =>
+                      resolve({
+                        id: 6,
+                        url: "https://example.com/already-here",
+                        title: "Already",
+                      } as chrome.tabs.Tab),
+                    600,
+                  );
+                });
+              }
+              return Promise.resolve({
+                id: 6,
+                url: "https://example.com/already-here",
+                title: "Already",
+              } as chrome.tabs.Tab);
+            });
+          })(),
+          onUpdated: { addListener: () => {}, removeListener: () => {} },
+        } as never,
+        targetResolver: h.targetResolver as never,
+        actionTarget: h.actionTarget as never,
+        attachmentCoordinator: h.attachmentCoordinator as never,
+        dialogCoordinator: h.dialogCoordinator as never,
+        lifecycleTracker: h.lifecycleTracker as never,
+        scheduler: {
+          getExecutionState: () => "idle",
+          getRuntimeStateSnapshot: () => ({
+            execution: "idle",
+            activeDialogGeneration: null,
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+        } as never,
+        pollIntervalMs: 5,
+      });
+
+      const p = wh.wait(
+        ENV,
+        { tabId: 6, condition: { kind: "url", pattern: "/already-here" }, timeoutMs: 900 },
+        LEASE,
+        Date.now() + 30_000,
+        new AbortController().signal,
+      );
+      await vi.advanceTimersByTimeAsync(650);
+      const res = await p;
+      expect(res.satisfied).toBe(true);
+      expect(res.matchedValue?.content).toBe("https://example.com/already-here");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects late URL event after monotonic deadline expires before timer callback fires", async () => {
+    let perfMs = 1_000;
+    const h = makeWaitHarness();
+    const tabUpdatedListeners = new Set<
+      (t: number, c: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void
+    >();
+    const wh = createWaitHandlers({
+      policy: {
+        checkUrlAllowed: () => ({ ok: true }),
+        getDocumentGeneration: () => "3",
+      } as never,
+      cdp: { onEvent: () => () => {} } as never,
+      tabsApi: {
+        get: vi.fn(async () => ({ id: 6, url: "https://example.com/start", title: "Start" }) as chrome.tabs.Tab),
+        onUpdated: {
+          addListener: (cb: (t: number, c: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void) => {
+            tabUpdatedListeners.add(cb);
+          },
+          removeListener: (cb: (t: number, c: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void) => {
+            tabUpdatedListeners.delete(cb);
+          },
+        },
+      } as never,
+      targetResolver: h.targetResolver as never,
+      actionTarget: h.actionTarget as never,
+      attachmentCoordinator: h.attachmentCoordinator as never,
+      dialogCoordinator: h.dialogCoordinator as never,
+      lifecycleTracker: h.lifecycleTracker as never,
+      scheduler: {
+        getExecutionState: () => "idle",
+        getRuntimeStateSnapshot: () => ({
+          execution: "idle",
+          activeDialogGeneration: null,
+          state: {
+            attachment: "attached",
+            execution: "idle",
+            humanAuthority: "active",
+            activeDialogGeneration: null,
+          },
+        }),
+      } as never,
+      now: () => 50_000,
+      perfNow: () => perfMs,
+      pollIntervalMs: 5,
+    });
+
+    const p = wh.wait(
+      ENV,
+      { tabId: 6, condition: { kind: "url", pattern: "/late" }, timeoutMs: 60 },
+      LEASE,
+      80_000,
+      new AbortController().signal,
+    );
+    perfMs = 1_065; // past 60 ms monotonic deadline, before setTimeout callback runs
+    for (const cb of tabUpdatedListeners) {
+      cb(6, { url: "https://example.com/late" }, { url: "https://example.com/late" } as chrome.tabs.Tab);
+    }
+    const res = await p;
+    expect(res.satisfied).toBe(false);
+    expect(tabUpdatedListeners.size).toBe(0);
+  });
+
+  it("returns immediately on already-active dialog even when tabs.get hangs forever", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = makeWaitHarness();
+      h.dialogCoordinator.hasActiveDialog.mockReturnValue(true);
+      const wh = createWaitHandlers({
+        policy: { checkUrlAllowed: () => ({ ok: true }) } as never,
+        cdp: { onEvent: () => () => {} } as never,
+        tabsApi: {
+          get: vi.fn(() => new Promise<chrome.tabs.Tab>(() => {})),
+          onUpdated: { addListener: () => {}, removeListener: () => {} },
+        } as never,
+        targetResolver: h.targetResolver as never,
+        actionTarget: h.actionTarget as never,
+        attachmentCoordinator: h.attachmentCoordinator as never,
+        dialogCoordinator: h.dialogCoordinator as never,
+        lifecycleTracker: h.lifecycleTracker as never,
+        scheduler: {
+          getExecutionState: () => "idle",
+          getRuntimeStateSnapshot: () => ({
+            execution: "idle",
+            activeDialogGeneration: "1",
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: "1",
+            },
+          }),
+        } as never,
+      });
+
+      const res = await wh.wait(
+        ENV,
+        { tabId: 6, condition: { kind: "url", pattern: "/done" }, timeoutMs: 5000 },
+        LEASE,
+        Date.now() + 30_000,
+        new AbortController().signal,
+      );
+      expect(res.satisfied).toBe(false);
+      expect(res.delta?.summary).toContain("dialog");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

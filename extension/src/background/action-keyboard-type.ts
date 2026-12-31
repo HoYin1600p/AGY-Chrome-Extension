@@ -28,6 +28,10 @@ import {
   focusAndResolveKeyboardRecipient,
   resolveApprovalTargetAndBinding,
 } from "./action-keyboard-focus.js";
+import {
+  type PreActionNavState,
+  capturePreActionNavState,
+} from "./post-action-nav-follow.js";
 import { buildKeyChordSequence } from "./key-definitions.js";
 import type {
   ExpectedExplicitAriaLabel,
@@ -567,8 +571,10 @@ export async function executeType(
 
   let dialog = inserted.dialog;
   let dialogOpened = inserted.dialogOpened;
+  let preActionNavState: PreActionNavState | undefined;
 
   if (submit && !dialogOpened) {
+    preActionNavState = capturePreActionNavState(deps, ctx.tabId, liveDocGen);
     const submitted = await submitTypeWithEnter({
       ctx,
       deps,
@@ -604,6 +610,9 @@ export async function executeType(
     {
       dialogOverride: dialogOpened ? dialog : undefined,
       includeSnapshot: params.includeSnapshot,
+      allowNavigationFollow: submit,
+      preActionNavState,
+      authorityRevision: helpers.authorityRevision,
     },
   );
 

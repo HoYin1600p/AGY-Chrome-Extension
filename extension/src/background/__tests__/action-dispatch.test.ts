@@ -2149,6 +2149,82 @@ describe("HeldInputTracker & dialog witness", () => {
     expect(redirected).toBeUndefined();
   });
 
+  it("M2-FIX: runActionM4Gate forwards resolveLazyHumanLabel directly on multi-target inputs", async () => {
+    const { runActionM4Gate } = await import("../action-dispatch-approval.js");
+    const checkOrConsume = vi.fn(async (input: { resolveLazyHumanLabel?: () => Promise<string | undefined> }) => {
+      expect(input.resolveLazyHumanLabel).toBeTypeOf("function");
+      return {
+        ok: false as const,
+        error: makeProtocolError(
+          "INTERNAL_ERROR",
+          "resolveLazyHumanLabel requires exactly one resolved target.",
+          "not_started",
+          false,
+        ),
+      };
+    });
+    const ctx = {
+      tabId: 1,
+      physicalAttachId: "phys-1",
+      getAttachmentGeneration: () => "1",
+      scopedCdp: { sendCommand: vi.fn(), onEvent: vi.fn(() => () => {}) } as never,
+      signal: new AbortController().signal,
+      progress: createInitialProgress(),
+      deadlineAtMs: Date.now() + 30_000,
+      trackRawOperation: async (_l: string, fn: () => Promise<unknown>) => fn(),
+      isTerminated: () => false,
+      assertActive: () => {},
+      registerCleanup: vi.fn(),
+      unregisterCleanup: vi.fn(),
+    } as unknown as OperationContext;
+    const deps = {
+      policy: { getDocumentGeneration: () => "2" },
+      attachmentCoordinator: { getAttachmentGeneration: () => "1" },
+    } as never;
+    const lease = {
+      session: "sess-1",
+      ownerConnectionId: "conn-1",
+      clientSessionId: "client-1",
+      tabId: 1,
+      leaseGeneration: "1",
+      attachmentGeneration: "1",
+      documentGeneration: "2",
+      resumeCredential: "a".repeat(64),
+    };
+    const target = {
+      frameId: "root",
+      sessionId: null,
+      sessionIncarnation: 1,
+      childDocRevision: 0,
+      backendNodeId: 10,
+      ancestorFrameDeps: [],
+      sensitive: false,
+      origin: "https://a.example",
+    };
+
+    await expect(
+      runActionM4Gate(ctx, deps, lease, {
+        heldInputs: {} as never,
+        requester: { clientSessionId: "client-1" },
+        cachedMeta: { url: "https://a.example", title: "Demo" },
+        m4Gate: {
+          getApprovalContinuation: () => undefined,
+          getRequester: () => ({ clientSessionId: "client-1" }),
+          validateContinuationIfPresent: async () => ({ ok: true as const }),
+          checkOrConsume,
+        },
+      }, {
+        commandName: "browser_pointer",
+        params: {},
+        resolvedTargets: [target, { ...target, backendNodeId: 11 }],
+        summary: "Drag",
+        actionDescription: "Drag",
+        resolveLazyHumanLabel: async () => "Nope",
+      }),
+    ).rejects.toMatchObject({ protocolError: { code: "INTERNAL_ERROR" } });
+    expect(checkOrConsume).toHaveBeenCalledTimes(1);
+  });
+
   it("M4-R14: buildPostActionDelta passes ctx as 5th cleanupHost argument to getFocusedRef", async () => {
     const { buildPostActionDelta } = await import("../action-dispatch.js");
     const getFocusedRef = vi.fn().mockResolvedValue("@e1");
@@ -2450,5 +2526,340 @@ describe("HeldInputTracker & dialog witness", () => {
     expect(binding.label).toBe("Link");
     expect(binding.associatedControlAbsent).toBeUndefined();
     expect(describedIds.every((id) => id === 200)).toBe(true);
+  });
+
+  it("bounds hanging tabs.get on post-action skip path and falls back to cachedMeta without lane tracking", async () => {
+    vi.useFakeTimers();
+    try {
+      const { buildPostActionDelta } = await import("../action-dispatch.js");
+      const { MinPolicy } = await import("../min-policy.js");
+      const policy = new MinPolicy({
+        storage: { get: async () => ({}), set: async () => {} },
+        ownExtensionId: "abcdefghijklmnopabcdefghijklmnop",
+      });
+      const lease = await policy.createLease({
+        session: "sess-1",
+        tabId: 1,
+        clientSessionId: "client-1",
+        ownerConnectionId: "conn-1",
+        attachmentGeneration: "1",
+        documentGeneration: "1",
+      });
+      const trackRawOperation = vi.fn(async (_l: string, fn: () => Promise<unknown>) => fn());
+      const getFocusedRef = vi.fn().mockResolvedValue("@e1");
+      const tabsGet = vi.fn(() => new Promise<chrome.tabs.Tab>(() => {}));
+      const controller = new AbortController();
+      const now = Date.now();
+      const ctx = {
+        tabId: 1,
+        physicalAttachId: "phys-1",
+        getAttachmentGeneration: () => "1",
+        scopedCdp: { sendCommand: vi.fn(), onEvent: vi.fn(() => () => {}) } as never,
+        signal: controller.signal,
+        progress: {
+          ...createInitialProgress(),
+          phase: "confirmed" as const,
+          mutatingDispatched: true,
+          decisiveDispatched: true,
+          confirmed: true,
+        },
+        deadlineAtMs: now + 5_000,
+        trackRawOperation,
+        isTerminated: () => false,
+        assertActive: () => {},
+        registerCleanup: vi.fn(),
+        unregisterCleanup: vi.fn(),
+      } as unknown as OperationContext;
+      const deps = {
+        policy,
+        tabsApi: { get: tabsGet },
+        targetResolver: {
+          captureSnapshot: vi.fn(),
+          getTabNavRevision: vi.fn(() => 0),
+        },
+        actionTarget: { getFocusedRef },
+        attachmentCoordinator: {
+          getAttachmentGeneration: () => "1",
+          getPhysicalAttachId: () => "phys-1",
+        },
+        dialogCoordinator: {
+          hasActiveDialog: () => false,
+          getActiveDialog: () => undefined,
+          getDialogInfoForRequester: () => null,
+          subscribeDialogOpening: () => () => {},
+        },
+        scheduler: {
+          getRuntimeStateSnapshot: () => ({
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+        },
+        isPaused: () => true,
+        now: () => Date.now(),
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      } as never;
+
+      let settled = false;
+      const deltaPromise = buildPostActionDelta(
+        deps,
+        ctx,
+        lease,
+        { clientSessionId: "client-1" },
+        { url: "https://safe.example/start", title: "Safe Start" },
+        "Clicked (left)",
+        { includeSnapshot: true },
+      ).then((d) => {
+        settled = true;
+        return d;
+      });
+
+      await vi.advanceTimersByTimeAsync(400);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      const delta = await deltaPromise;
+
+      expect(settled).toBe(true);
+      expect(delta.snapshotSkippedReason).toBe("authority_changed");
+      expect(delta.url).toBe("https://safe.example/start");
+      expect(delta.title).toBe("Safe Start");
+      expect(trackRawOperation).not.toHaveBeenCalled();
+      expect(getFocusedRef).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("caps skip-path tabs.get to remaining deadline reserve when less than 500ms and aborts promptly", async () => {
+    vi.useFakeTimers();
+    try {
+      const { buildPostActionDelta } = await import("../action-dispatch.js");
+      const { MinPolicy } = await import("../min-policy.js");
+      const policy = new MinPolicy({
+        storage: { get: async () => ({}), set: async () => {} },
+        ownExtensionId: "abcdefghijklmnopabcdefghijklmnop",
+      });
+      const lease = await policy.createLease({
+        session: "sess-1",
+        tabId: 1,
+        clientSessionId: "client-1",
+        ownerConnectionId: "conn-1",
+        attachmentGeneration: "1",
+        documentGeneration: "1",
+      });
+      const tabsGet = vi.fn(() => new Promise<chrome.tabs.Tab>(() => {}));
+      const baseNow = Date.now();
+      const ctx = {
+        tabId: 1,
+        physicalAttachId: "phys-1",
+        getAttachmentGeneration: () => "1",
+        scopedCdp: { sendCommand: vi.fn(), onEvent: vi.fn(() => () => {}) } as never,
+        signal: new AbortController().signal,
+        progress: {
+          ...createInitialProgress(),
+          phase: "confirmed" as const,
+          mutatingDispatched: true,
+          decisiveDispatched: true,
+          confirmed: true,
+        },
+        deadlineAtMs: baseNow + 150,
+        trackRawOperation: vi.fn(async (_l: string, fn: () => Promise<unknown>) => fn()),
+        isTerminated: () => false,
+        assertActive: () => {},
+        registerCleanup: vi.fn(),
+        unregisterCleanup: vi.fn(),
+      } as unknown as OperationContext;
+      const deps = {
+        policy,
+        tabsApi: { get: tabsGet },
+        targetResolver: {
+          captureSnapshot: vi.fn(),
+          getTabNavRevision: vi.fn(() => 0),
+        },
+        actionTarget: { getFocusedRef: vi.fn().mockResolvedValue(null) },
+        attachmentCoordinator: {
+          getAttachmentGeneration: () => "1",
+          getPhysicalAttachId: () => "phys-1",
+        },
+        dialogCoordinator: {
+          hasActiveDialog: () => false,
+          getActiveDialog: () => undefined,
+          getDialogInfoForRequester: () => null,
+          subscribeDialogOpening: () => () => {},
+        },
+        scheduler: {
+          getRuntimeStateSnapshot: () => ({
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+        },
+        now: () => Date.now(),
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      } as never;
+
+      let settled = false;
+      const deltaPromise = buildPostActionDelta(
+        deps,
+        ctx,
+        lease,
+        { clientSessionId: "client-1" },
+        { url: "https://safe.example/tight", title: "Tight" },
+        "Clicked (left)",
+        { includeSnapshot: true },
+      ).then((d) => {
+        settled = true;
+        return d;
+      });
+
+      await vi.advanceTimersByTimeAsync(150);
+      const delta = await deltaPromise;
+      expect(settled).toBe(true);
+      expect(delta.snapshotSkippedReason).toBe("deadline_insufficient");
+      expect(delta.url).toBe("https://safe.example/tight");
+      expect(delta.title).toBe("Tight");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("suppresses getFocusedRef when skip-path metadata verification times out even with published refs and remaining deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const { buildPostActionDelta } = await import("../action-dispatch.js");
+      const { MinPolicy } = await import("../min-policy.js");
+      const policy = new MinPolicy({
+        storage: { get: async () => ({}), set: async () => {} },
+        ownExtensionId: "abcdefghijklmnopabcdefghijklmnop",
+      });
+      const lease = await policy.createLease({
+        session: "sess-1",
+        tabId: 1,
+        clientSessionId: "client-1",
+        ownerConnectionId: "conn-1",
+        attachmentGeneration: "1",
+        documentGeneration: "1",
+      });
+      const getFocusedRef = vi.fn().mockResolvedValue("@e1");
+      const baseNow = Date.now();
+      let getCalls = 0;
+      const ctx = {
+        tabId: 1,
+        physicalAttachId: "phys-1",
+        getAttachmentGeneration: () => "1",
+        scopedCdp: { sendCommand: vi.fn(), onEvent: vi.fn(() => () => {}) } as never,
+        signal: new AbortController().signal,
+        progress: {
+          ...createInitialProgress(),
+          phase: "confirmed" as const,
+          mutatingDispatched: true,
+          decisiveDispatched: true,
+          confirmed: true,
+        },
+        deadlineAtMs: baseNow + 10_000,
+        trackRawOperation: vi.fn(async (_l: string, fn: () => Promise<unknown>) => fn()),
+        isTerminated: () => false,
+        assertActive: () => {},
+        registerCleanup: vi.fn(),
+        unregisterCleanup: vi.fn(),
+      } as unknown as OperationContext;
+      const deps = {
+        policy,
+        // Succeed for the capture authority-fence read(s), then hang on the skip-path metadata read.
+        tabsApi: {
+          get: vi.fn(() => {
+            getCalls += 1;
+            if (getCalls <= 2) {
+              return Promise.resolve({
+                id: 1,
+                url: "https://safe.example/page",
+                title: "Page",
+              } as chrome.tabs.Tab);
+            }
+            return new Promise<chrome.tabs.Tab>(() => {});
+          }),
+        },
+        targetResolver: {
+          captureSnapshot: vi.fn(async () => ({
+            snapshot: {
+              tabId: 1,
+              attachmentGeneration: "1",
+              documentGeneration: "1",
+              url: "https://safe.example/page",
+              urlTruncated: false,
+              title: "Page",
+              titleTruncated: false,
+              nodeCount: 1,
+              truncated: false,
+              content: {
+                origin: "https://safe.example",
+                boundary: "agy-untrusted-0123456789abcdef",
+                content: "x".repeat(12_000),
+              },
+              refs: [{ ref: "@e1", role: "button", name: "Ok" }],
+            },
+            visibleRefs: ["@e1"],
+            publish: () => true,
+          })),
+          getTabNavRevision: vi.fn(() => 0),
+        },
+        actionTarget: { getFocusedRef },
+        attachmentCoordinator: {
+          getAttachmentGeneration: () => "1",
+          getPhysicalAttachId: () => "phys-1",
+        },
+        dialogCoordinator: {
+          hasActiveDialog: () => false,
+          getActiveDialog: () => undefined,
+          getDialogInfoForRequester: () => null,
+          subscribeDialogOpening: () => () => {},
+        },
+        scheduler: {
+          getRuntimeStateSnapshot: () => ({
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+        },
+        now: () => Date.now(),
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      } as never;
+
+      let settled = false;
+      const deltaPromise = buildPostActionDelta(
+        deps,
+        ctx,
+        lease,
+        { clientSessionId: "client-1" },
+        { url: "https://safe.example/start", title: "Safe Start" },
+        "Clicked (left)",
+        { includeSnapshot: true },
+      ).then((d) => {
+        settled = true;
+        return d;
+      });
+
+      await vi.advanceTimersByTimeAsync(400);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      const delta = await deltaPromise;
+
+      expect(settled).toBe(true);
+      expect(delta.snapshotSkippedReason).toBe("output_budget_exceeded");
+      expect(delta.url).toBe("https://safe.example/start");
+      expect(delta.title).toBe("Safe Start");
+      expect(getFocusedRef).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

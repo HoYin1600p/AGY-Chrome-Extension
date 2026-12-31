@@ -1,6 +1,6 @@
 {
   "name": "agy-chrome-extension",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "Cross-platform Chrome MV3 extension + Rust native host & MCP server for Antigravity.",
   "license": "MIT",

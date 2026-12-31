@@ -7,6 +7,7 @@ import type {
 } from "../../shared/generated/protocol.js";
 import { buildPostActionDelta } from "../action-dispatch-dialog.js";
 import type { CdpEventListener, CdpPort, StorageSessionLike } from "../debugger-transport.js";
+import { createLifecycleTracker } from "../lifecycle-tracker.js";
 import { handleDialogCommand } from "../m1-handlers-dialog.js";
 import { handleNavigateCommand } from "../m1-handlers-navigate.js";
 import type { M1SharedDeps } from "../m1-handlers-shared.js";
@@ -20,10 +21,12 @@ import type {
 } from "../m3-ports.js";
 import { MinPolicy, PolicyError } from "../min-policy.js";
 import {
-  INLINE_ACTION_MAX_RESPONSE_BYTES,
   INLINE_SNAPSHOT_MAX_NODES,
+  INLINE_SNAPSHOT_PLACEHOLDER_ID,
+  INLINE_SPILL_CUTOFF_BYTES,
   capturePostActionSnapshot,
 } from "../post-action-snapshot.js";
+import { buildActionDelta } from "../action-delta.js";
 import { waitForDomQuiet } from "../post-action-snapshot-settle.js";
 import { handleSnapshot } from "../read-handlers.js";
 import { prepareScreenshotAnnotations } from "../read-handlers-screenshot-prep.js";
@@ -733,7 +736,7 @@ describe("M2 Triple Review #2 regression tests", () => {
     cdp.setAttached(10, "1");
     const publishSpy = vi.fn(() => true);
 
-    const largeMatch = "x".repeat(INLINE_ACTION_MAX_RESPONSE_BYTES - 500);
+    const largeMatch = "x".repeat(40_960 - 500);
     const waitHandlers = createWaitHandlers({
       policy,
       cdp: cdp.port,
@@ -1439,5 +1442,1161 @@ describe("M2 Triple Review #2 regression tests", () => {
     expect(publishSpy).toHaveBeenCalledTimes(1);
     expect(callsAtPublish).toBeGreaterThan(0);
     expect(tabsGet.mock.calls.length).toBe(callsAtPublish);
+  });
+});
+
+describe("OPT-3 safe navigation auto-follow", () => {
+  it("follows a fresh top-frame navigation in 1 call and preserves urlTruncated/titleTruncated on ActionDelta", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({ result: { value: { settled: true } } }));
+    cdp.setAttached(10, "1");
+
+    let navPending = true;
+    let loaderId = "loader-1";
+    let navRev = 1;
+    const preDocGen = policy.getDocumentGeneration(10);
+
+    const publishSpy = vi.fn(() => true);
+    const captureSpy = vi.fn(async (_tabId: number, docGen: string) => ({
+      snapshot: makeSnapshot({
+        documentGeneration: docGen,
+        url: `${ORIGIN_A}/next`,
+        urlTruncated: true,
+        title: "Next Page",
+        titleTruncated: true,
+      }),
+      visibleRefs: [],
+      publish: publishSpy,
+    }));
+
+    const lifecycleTracker = {
+      hasUnresolvedNavigation: vi.fn(() => navPending),
+      getCurrentLoaderId: vi.fn(() => loaderId),
+      waitForLoadState: vi.fn(async () => {
+        await policy.bumpDocumentGeneration(10);
+        loaderId = "loader-2";
+        navRev = 2;
+        navPending = false;
+        return { satisfied: true, loaderId: "loader-2" };
+      }),
+    };
+
+    const delta = await buildPostActionDelta(
+      {
+        policy,
+        tabsApi: {
+          get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/next`, title: "Next Page" })),
+        } as unknown as NonNullable<Parameters<typeof buildPostActionDelta>[0]["tabsApi"]>,
+        targetResolver: {
+          captureSnapshot: captureSpy,
+          getTabNavRevision: vi.fn(() => navRev),
+        } as unknown as ActionTargetResolverPort,
+        actionTarget: {
+          getFocusedRef: vi.fn(async () => "@e1"),
+        } as unknown as Parameters<typeof buildPostActionDelta>[0]["actionTarget"],
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        lifecycleTracker: lifecycleTracker as unknown as Parameters<typeof buildPostActionDelta>[0]["lifecycleTracker"],
+        scheduler: {
+          getRuntimeStateSnapshot: vi.fn(() => ({ state: IDLE_STATE })),
+        } as unknown as Parameters<typeof buildPostActionDelta>[0]["scheduler"],
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      makeOperationContext(10, cdp.port, Date.now() + 5_000),
+      lease,
+      { clientSessionId: "client-1" },
+      { url: `${ORIGIN_A}/start`, title: "Start" },
+      "Clicked (left)",
+      {
+        includeSnapshot: true,
+        allowNavigationFollow: true,
+        preActionNavState: {
+          loaderId: "loader-1",
+          docGen: preDocGen,
+          navRev: 1,
+          dispatchTs: Date.now(),
+        },
+      },
+    );
+
+    expect(lifecycleTracker.waitForLoadState).toHaveBeenCalledTimes(1);
+    expect(delta.snapshot?.url).toBe(`${ORIGIN_A}/next`);
+    expect(delta.url).toBe(`${ORIGIN_A}/next`);
+    expect(delta.urlTruncated).toBe(true);
+    expect(delta.title).toBe("Next Page");
+    expect(delta.titleTruncated).toBe(true);
+    expect(publishSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects stale pre-dispatch load milestones and slow >1.8s loads as navigation_pending", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({ result: { value: { settled: true } } }));
+    cdp.setAttached(10, "1");
+    const preDocGen = policy.getDocumentGeneration(10);
+    const captureSpy = vi.fn(async () => ({ snapshot: makeSnapshot(), visibleRefs: [], publish: () => true }));
+
+    // Stale load milestone (same loaderId, docGen, navRev) -> navigation_pending
+    const staleRes = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        targetResolver: { captureSnapshot: captureSpy, getTabNavRevision: () => 1 },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        lifecycleTracker: {
+          hasUnresolvedNavigation: () => true,
+          getCurrentLoaderId: () => "loader-1",
+          waitForLoadState: vi.fn(async () => ({ satisfied: true, loaderId: "loader-1" })),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["lifecycleTracker"]>,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: Date.now() + 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/start`,
+      title: "Start",
+      runtimeState: IDLE_STATE,
+      allowNavigationFollow: true,
+      preActionNavState: { loaderId: "loader-1", docGen: preDocGen, navRev: 1, dispatchTs: Date.now() },
+    });
+    expect(staleRes).toEqual({ snapshotSkippedReason: "navigation_pending" });
+    expect(captureSpy).not.toHaveBeenCalled();
+
+    // Slow >1.8s load -> aborts around 1,800ms with navigation_pending
+    const start = Date.now();
+    const slowRes = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        targetResolver: { captureSnapshot: captureSpy, getTabNavRevision: () => 1 },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        lifecycleTracker: {
+          hasUnresolvedNavigation: () => true,
+          getCurrentLoaderId: () => "loader-1",
+          waitForLoadState: vi.fn(
+            (_tabId: number, _state: string, signal: AbortSignal) =>
+              new Promise((resolve) => {
+                signal.addEventListener("abort", () => resolve({ satisfied: false, loaderId: "loader-1" }), { once: true });
+              }),
+          ),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["lifecycleTracker"]>,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: Date.now() + 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/start`,
+      title: "Start",
+      runtimeState: IDLE_STATE,
+      allowNavigationFollow: true,
+      preActionNavState: { loaderId: "loader-1", docGen: preDocGen, navRev: 1, dispatchTs: Date.now() },
+    });
+    expect(slowRes).toEqual({ snapshotSkippedReason: "navigation_pending" });
+    expect(Date.now() - start).toBeLessThan(2_600);
+  });
+
+  it("falls back to capturing the idle page on download/204 aborted navigation", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({ result: { value: { settled: true } } }));
+    cdp.setAttached(10, "1");
+    const preDocGen = policy.getDocumentGeneration(10);
+    let navPending = true;
+    const publishSpy = vi.fn(() => true);
+
+    const res = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        targetResolver: {
+          captureSnapshot: vi.fn(async () => ({
+            snapshot: makeSnapshot({ documentGeneration: preDocGen }),
+            visibleRefs: [],
+            publish: publishSpy,
+          })),
+          getTabNavRevision: () => 1,
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        lifecycleTracker: {
+          hasUnresolvedNavigation: () => navPending,
+          getCurrentLoaderId: () => "loader-1",
+          waitForLoadState: vi.fn(async () => {
+            navPending = false;
+            return { satisfied: false, loaderId: "loader-1" };
+          }),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["lifecycleTracker"]>,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: Date.now() + 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/page`,
+      title: "Page",
+      runtimeState: IDLE_STATE,
+      allowNavigationFollow: true,
+      preActionNavState: { loaderId: "loader-1", docGen: preDocGen, navRev: 1, dispatchTs: Date.now() },
+    });
+
+    expect("snapshot" in res).toBe(true);
+    expect(publishSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns idle_fallback and recaptures when fresh load satisfies with no unresolved nav and unchanged docGen", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({ result: { value: { settled: true } } }));
+    cdp.setAttached(10, "1");
+    const preDocGen = policy.getDocumentGeneration(10);
+    let navPending = true;
+    const publishSpy = vi.fn(() => true);
+    const captureSpy = vi.fn(async () => ({
+      snapshot: makeSnapshot({ documentGeneration: preDocGen }),
+      visibleRefs: [],
+      publish: publishSpy,
+    }));
+
+    const res = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        targetResolver: {
+          captureSnapshot: captureSpy,
+          getTabNavRevision: () => 1,
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        lifecycleTracker: {
+          hasUnresolvedNavigation: () => navPending,
+          getCurrentLoaderId: () => "loader-1",
+          waitForLoadState: vi.fn(async () => {
+            navPending = false;
+            return { satisfied: true, loaderId: "loader-1" };
+          }),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["lifecycleTracker"]>,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: Date.now() + 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/page`,
+      title: "Page",
+      runtimeState: IDLE_STATE,
+      allowNavigationFollow: true,
+      preActionNavState: { loaderId: "loader-1", docGen: preDocGen, navRev: 1, dispatchTs: Date.now() },
+    });
+
+    expect("snapshot" in res).toBe(true);
+    expect(captureSpy).toHaveBeenCalledTimes(1);
+    expect(publishSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("exits immediately on handoff/pause and onload dialog during follow", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({}));
+    cdp.setAttached(10, "1");
+    const preDocGen = policy.getDocumentGeneration(10);
+
+    // Pause during follow
+    let paused = false;
+    const t0 = Date.now();
+    const pauseRes = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        targetResolver: { captureSnapshot: vi.fn(), getTabNavRevision: () => 1 },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        isPaused: () => paused,
+        lifecycleTracker: {
+          hasUnresolvedNavigation: () => true,
+          getCurrentLoaderId: () => "loader-1",
+          waitForLoadState: vi.fn((_t, _s, signal: AbortSignal) => {
+            setTimeout(() => {
+              paused = true;
+            }, 15);
+            return new Promise((resolve) => {
+              signal.addEventListener("abort", () => resolve({ satisfied: false, loaderId: "loader-1" }), { once: true });
+            });
+          }),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["lifecycleTracker"]>,
+        cdp: cdp.port,
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: Date.now() + 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/`,
+      title: "T",
+      runtimeState: IDLE_STATE,
+      allowNavigationFollow: true,
+      preActionNavState: { loaderId: "loader-1", docGen: preDocGen, navRev: 1, dispatchTs: Date.now() },
+    });
+    expect(pauseRes).toEqual({ snapshotSkippedReason: "authority_changed" });
+    expect(Date.now() - t0).toBeLessThan(800);
+    paused = false;
+
+    // onload dialog during follow
+    const t1 = Date.now();
+    const dlgRes = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        targetResolver: { captureSnapshot: vi.fn(), getTabNavRevision: () => 1 },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        lifecycleTracker: {
+          hasUnresolvedNavigation: () => true,
+          getCurrentLoaderId: () => "loader-1",
+          waitForLoadState: vi.fn((_t, _s, signal: AbortSignal) => {
+            setTimeout(() => {
+              dialogs.fireOpening({
+                dialogGeneration: "9",
+                dialogType: "alert",
+                hasBrowserHandler: false,
+                message: { origin: ORIGIN_A, boundary: "b", content: "onload" },
+                url: ORIGIN_A,
+              });
+            }, 15);
+            return new Promise((resolve) => {
+              signal.addEventListener("abort", () => resolve({ satisfied: false, loaderId: "loader-1" }), { once: true });
+            });
+          }),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["lifecycleTracker"]>,
+        cdp: cdp.port,
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: Date.now() + 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/`,
+      title: "T",
+      runtimeState: IDLE_STATE,
+      allowNavigationFollow: true,
+      preActionNavState: { loaderId: "loader-1", docGen: preDocGen, navRev: 1, dispatchTs: Date.now() },
+    });
+    expect(dlgRes).toEqual({ snapshotSkippedReason: "dialog_active" });
+    expect(Date.now() - t1).toBeLessThan(800);
+  });
+
+  it("never leaks blocked destination url/title on blocked_origin and skips getFocusedRef", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({}));
+    cdp.setAttached(10, "1");
+    const getFocusedRef = vi.fn(async () => "@e1");
+    const tabsGet = vi.fn(async () => ({
+      id: 10,
+      url: "chrome://settings/passwords",
+      title: "Secret Chrome Settings",
+    }));
+
+    const delta = await buildPostActionDelta(
+      {
+        policy,
+        tabsApi: { get: tabsGet } as unknown as NonNullable<Parameters<typeof buildPostActionDelta>[0]["tabsApi"]>,
+        targetResolver: {
+          captureSnapshot: vi.fn(),
+          getTabNavRevision: vi.fn(() => 0),
+        } as unknown as ActionTargetResolverPort,
+        actionTarget: { getFocusedRef } as unknown as Parameters<typeof buildPostActionDelta>[0]["actionTarget"],
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        scheduler: {
+          getRuntimeStateSnapshot: vi.fn(() => ({ state: IDLE_STATE })),
+        } as unknown as Parameters<typeof buildPostActionDelta>[0]["scheduler"],
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      makeOperationContext(10, cdp.port, Date.now() + 5_000),
+      lease,
+      { clientSessionId: "client-1" },
+      { url: `${ORIGIN_A}/allowed`, title: "Allowed Start" },
+      "Clicked (left)",
+      { includeSnapshot: true, allowNavigationFollow: true },
+    );
+
+    expect(delta.snapshotSkippedReason).toBe("blocked_origin");
+    expect(delta.url).toBe(`${ORIGIN_A}/allowed`);
+    expect(delta.title).toBe("Allowed Start");
+    expect(getFocusedRef).not.toHaveBeenCalled();
+  });
+
+  it("auto-follows navigation triggered by browser_dialog accept", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({ result: { value: { settled: true } } }));
+    cdp.setAttached(10, "1");
+    const scheduler = createTabScheduler({
+      cdp: cdp.port,
+      attachmentCoordinator: attach,
+      dialogCoordinator: dialogs.coordinator,
+      isPaused: () => false,
+      isLeaseCurrent: () => true,
+      getDocumentGeneration: (id) => policy.getDocumentGeneration(id),
+    });
+
+    dialogs.setActive({
+      dialogGeneration: "1",
+      dialogType: "confirm",
+      hasBrowserHandler: false,
+      message: { origin: ORIGIN_A, boundary: "b", content: "Leave page?" },
+      url: `${ORIGIN_A}/form`,
+    });
+    let navPending = false;
+    let loaderId = "loader-1";
+    let navRev = 1;
+    (dialogs.coordinator.handleDialog as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+      dialogs.setActive(null);
+      navPending = true;
+      return { tabId: 10, dialogGeneration: "1", handled: true, accepted: true, followUpDialog: null };
+    });
+
+    const dialogDeps = {
+      policy,
+      debuggerTransport: cdp.port,
+      targetResolver: {
+        captureSnapshot: vi.fn(async (_t: number, docGen: string) => ({
+          snapshot: makeSnapshot({
+            documentGeneration: docGen,
+            url: `${ORIGIN_A}/after-accept`,
+            urlTruncated: true,
+            title: "After Accept",
+            titleTruncated: true,
+          }),
+          visibleRefs: [],
+          publish: () => true,
+        })),
+        getTabNavRevision: vi.fn(() => navRev),
+        hasFrameTree: vi.fn(() => true),
+      },
+      attachmentCoordinator: attach,
+      dialogCoordinator: dialogs.coordinator,
+      lifecycleTracker: {
+        hasUnresolvedNavigation: () => navPending,
+        getCurrentLoaderId: () => loaderId,
+        waitForLoadState: vi.fn(async () => {
+          await policy.bumpDocumentGeneration(10);
+          loaderId = "loader-2";
+          navRev = 2;
+          navPending = false;
+          return { satisfied: true, loaderId: "loader-2" };
+        }),
+      },
+      tabScheduler: scheduler,
+      tabsApi: { get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/after-accept`, title: "After Accept" })) },
+      isEffectivelyPaused: () => false,
+      navigationTimeoutMs: 5_000,
+      snapshotSettleConfig: { maxSettleMs: 0 },
+      now: () => Date.now(),
+    } as unknown as M1SharedDeps;
+
+    const env = {
+      v: 1,
+      kind: "request",
+      id: "d-follow",
+      clientSessionId: "client-1",
+      connectionId: "conn-1",
+      session: lease.session,
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_dialog",
+        params: { tabId: 10, dialogGeneration: "1", action: "accept", includeSnapshot: true },
+      },
+    } as Extract<Envelope, { kind: "request" }>;
+
+    const res = await handleDialogCommand(
+      dialogDeps,
+      env,
+      { tabId: 10, dialogGeneration: "1", action: "accept", includeSnapshot: true },
+      new AbortController().signal,
+      Date.now() + 5_000,
+    );
+    expect(res.delta.snapshot?.url).toBe(`${ORIGIN_A}/after-accept`);
+    expect(res.delta.urlTruncated).toBe(true);
+    expect(res.delta.titleTruncated).toBe(true);
+  });
+
+  it("real createLifecycleTracker: Page.frameStoppedLoading-only 204/download falls back fast to idle", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({ result: { value: { settled: true } } }));
+    cdp.setAttached(10, "1");
+
+    let clock = 1_000;
+    const tracker = createLifecycleTracker({ cdp: cdp.port, now: () => clock });
+    tracker.setTopFrameId(10, "top-1");
+    // Prior committed & loaded document at t=1_000
+    cdp.emitEvent({ tabId: 10 }, "Page.frameNavigated", {
+      frame: { id: "top-1", loaderId: "loader-1" },
+    });
+    cdp.emitEvent({ tabId: 10 }, "Page.lifecycleEvent", {
+      frameId: "top-1",
+      loaderId: "loader-1",
+      name: "load",
+    });
+
+    clock = 1_500;
+    const preDocGen = policy.getDocumentGeneration(10);
+    // Download / 204 nav starts at t=1_500, then Chrome sends ONLY Page.frameStoppedLoading (no onErrorOccurred)
+    cdp.emitEvent({ tabId: 10 }, "Page.frameStartedLoading", { frameId: "top-1" });
+    setTimeout(() => {
+      clock = 1_520;
+      cdp.emitEvent({ tabId: 10 }, "Page.frameStoppedLoading", { frameId: "top-1" });
+    }, 20);
+
+    const publishSpy = vi.fn(() => true);
+    const t0 = Date.now();
+    const res = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        targetResolver: {
+          captureSnapshot: vi.fn(async () => ({
+            snapshot: makeSnapshot({ documentGeneration: preDocGen }),
+            visibleRefs: [],
+            publish: publishSpy,
+          })),
+          getTabNavRevision: () => 1,
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        lifecycleTracker: tracker,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: Date.now() + 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/page`,
+      title: "Page",
+      runtimeState: IDLE_STATE,
+      allowNavigationFollow: true,
+      preActionNavState: { loaderId: "loader-1", docGen: preDocGen, navRev: 1, dispatchTs: 1_500 },
+    });
+    tracker.dispose();
+
+    expect("snapshot" in res).toBe(true);
+    expect(publishSpy).toHaveBeenCalledTimes(1);
+    expect(Date.now() - t0).toBeLessThan(800);
+  });
+
+  it("real createLifecycleTracker: ignores mismatched ERR_ABORTED and follows commit-before-delta", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({ result: { value: { settled: true } } }));
+    cdp.setAttached(10, "1");
+
+    let beforeNavListener: ((d: { tabId: number; frameId: number; url: string }) => void) | undefined;
+    let errorListener: ((d: { tabId: number; frameId: number; url?: string; error: string }) => void) | undefined;
+    const tracker = createLifecycleTracker({
+      cdp: cdp.port,
+      webNavigation: {
+        onBeforeNavigate: {
+          addListener: (fn) => {
+            beforeNavListener = fn;
+          },
+          removeListener: () => {},
+        },
+        onErrorOccurred: {
+          addListener: (fn) => {
+            errorListener = fn;
+          },
+          removeListener: () => {},
+        },
+      },
+    });
+    tracker.setTopFrameId(10, "top-1");
+    cdp.emitEvent({ tabId: 10 }, "Page.frameNavigated", {
+      frame: { id: "top-1", loaderId: "loader-1" },
+    });
+    cdp.emitEvent({ tabId: 10 }, "Page.lifecycleEvent", {
+      frameId: "top-1",
+      loaderId: "loader-1",
+      name: "load",
+    });
+
+    const preDocGen = policy.getDocumentGeneration(10);
+    const dispatchTs = Date.now();
+    // Simulate navigation committing BEFORE capturePostActionSnapshot starts (commit-before-delta)
+    beforeNavListener?.({ tabId: 10, frameId: 0, url: `${ORIGIN_A}/next` });
+    cdp.emitEvent({ tabId: 10 }, "Page.frameStartedLoading", { frameId: "top-1" });
+    // Mismatched ERR_ABORTED for a different URL must NOT cancel the pending navigation
+    errorListener?.({
+      tabId: 10,
+      frameId: 0,
+      url: `${ORIGIN_A}/unrelated-prefetch`,
+      error: "net::ERR_ABORTED",
+    });
+    expect(tracker.hasUnresolvedNavigation(10)).toBe(true);
+
+    let navRev = 1;
+    // Commit loader-2 before load arrives
+    await policy.bumpDocumentGeneration(10);
+    navRev = 2;
+    cdp.emitEvent({ tabId: 10 }, "Page.frameNavigated", {
+      frame: { id: "top-1", loaderId: "loader-2" },
+    });
+    setTimeout(() => {
+      cdp.emitEvent({ tabId: 10 }, "Page.lifecycleEvent", {
+        frameId: "top-1",
+        loaderId: "loader-2",
+        name: "load",
+      });
+    }, 25);
+
+    const nextDocGen = policy.getDocumentGeneration(10);
+    const publishSpy = vi.fn(() => true);
+    const res = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        targetResolver: {
+          captureSnapshot: vi.fn(async (_t, docGen) => ({
+            snapshot: makeSnapshot({ documentGeneration: docGen, url: `${ORIGIN_A}/next`, title: "Next" }),
+            visibleRefs: [],
+            publish: publishSpy,
+          })),
+          getTabNavRevision: () => navRev,
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        lifecycleTracker: tracker,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: Date.now() + 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/page`,
+      title: "Page",
+      runtimeState: IDLE_STATE,
+      allowNavigationFollow: true,
+      preActionNavState: { loaderId: "loader-1", docGen: preDocGen, navRev: 1, dispatchTs },
+    });
+    tracker.dispose();
+
+    expect("snapshot" in res).toBe(true);
+    if ("snapshot" in res) {
+      expect(res.snapshot.documentGeneration).toBe(nextDocGen);
+      expect(res.snapshot.url).toBe(`${ORIGIN_A}/next`);
+    }
+    expect(publishSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts hanging post-follow tabs.get within deadline with no publication", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({ result: { value: { settled: true } } }));
+    cdp.setAttached(10, "1");
+    const preDocGen = policy.getDocumentGeneration(10);
+    let navPending = true;
+    let tabsCalls = 0;
+    const publishSpy = vi.fn(() => true);
+
+    const t0 = Date.now();
+    const res = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        tabsApi: {
+          get: vi.fn(() => {
+            tabsCalls += 1;
+            if (tabsCalls === 1) {
+              return Promise.resolve({ id: 10, url: `${ORIGIN_A}/start`, title: "Start" });
+            }
+            // Post-follow tabs.get hangs forever
+            return new Promise(() => {});
+          }),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+        targetResolver: {
+          captureSnapshot: vi.fn(async () => ({
+            snapshot: makeSnapshot(),
+            visibleRefs: [],
+            publish: publishSpy,
+          })),
+          getTabNavRevision: () => 1,
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        lifecycleTracker: {
+          hasUnresolvedNavigation: () => navPending,
+          getCurrentLoaderId: () => "loader-1",
+          waitForLoadState: vi.fn(async () => {
+            navPending = false;
+            return { satisfied: false, loaderId: "loader-1" };
+          }),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["lifecycleTracker"]>,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: Date.now() + 900,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/start`,
+      title: "Start",
+      runtimeState: IDLE_STATE,
+      allowNavigationFollow: true,
+      preActionNavState: { loaderId: "loader-1", docGen: preDocGen, navRev: 1, dispatchTs: Date.now() },
+    });
+
+    expect(res).toEqual({ snapshotSkippedReason: "deadline_insufficient" });
+    expect(Date.now() - t0).toBeLessThan(1_200);
+    expect(publishSpy).not.toHaveBeenCalled();
+  });
+
+  it("never leaks blocked redirect metadata or calls getFocusedRef across ALL skip reasons", async () => {
+    const cases: Array<{
+      name: string;
+      expectedReason: string;
+      setup: (opts: {
+        policy: MinPolicy;
+        dialogs: ReturnType<typeof makeDialogCoordinator>;
+        setPaused: (v: boolean) => void;
+        setNavPending: (v: boolean) => void;
+        setDeadlineDelta: (ms: number) => void;
+      }) => void;
+    }> = [
+      {
+        name: "navigation_pending",
+        expectedReason: "navigation_pending",
+        setup: ({ setNavPending }) => setNavPending(true),
+      },
+      {
+        name: "deadline_insufficient",
+        expectedReason: "deadline_insufficient",
+        setup: ({ setDeadlineDelta }) => setDeadlineDelta(100),
+      },
+      {
+        name: "dialog_active",
+        expectedReason: "dialog_active",
+        setup: ({ dialogs }) =>
+          dialogs.setActive({
+            dialogGeneration: "5",
+            dialogType: "alert",
+            hasBrowserHandler: false,
+            message: { origin: ORIGIN_A, boundary: "b", content: "dlg" },
+            url: ORIGIN_A,
+          }),
+      },
+      {
+        name: "authority_changed",
+        expectedReason: "authority_changed",
+        setup: ({ setPaused }) => setPaused(true),
+      },
+    ];
+
+    for (const tc of cases) {
+      const { policy, lease } = await makePolicyAndLease(10);
+      const dialogs = makeDialogCoordinator();
+      const attach = makeAttachmentCoordinator();
+      const cdp = makeFakeCdpPort(async () => ({}));
+      cdp.setAttached(10, "1");
+      let paused = false;
+      let navPending = false;
+      let deadlineDelta = 5_000;
+      tc.setup({
+        policy,
+        dialogs,
+        setPaused: (v) => {
+          paused = v;
+        },
+        setNavPending: (v) => {
+          navPending = v;
+        },
+        setDeadlineDelta: (ms) => {
+          deadlineDelta = ms;
+        },
+      });
+      const getFocusedRef = vi.fn(async () => "@e1");
+      let tabsGetCalls = 0;
+      const tabsGet = vi.fn(async () => {
+        tabsGetCalls += 1;
+        // For navigation_pending, simulate the redirect to a blocked pendingUrl
+        // happening right as the skip-path metadata refresh runs (after pre-check).
+        if (tc.name === "navigation_pending" && tabsGetCalls === 1) {
+          return {
+            id: 10,
+            url: `${ORIGIN_A}/allowed`,
+            title: "Allowed Start",
+          };
+        }
+        return {
+          id: 10,
+          url: "",
+          pendingUrl: "chrome://settings/passwords",
+          title: "Blocked Chrome Settings",
+        };
+      });
+
+      const delta = await buildPostActionDelta(
+        {
+          policy,
+          tabsApi: { get: tabsGet } as unknown as NonNullable<Parameters<typeof buildPostActionDelta>[0]["tabsApi"]>,
+          targetResolver: {
+            captureSnapshot: vi.fn(),
+            getTabNavRevision: vi.fn(() => 0),
+          } as unknown as ActionTargetResolverPort,
+          actionTarget: { getFocusedRef } as unknown as Parameters<typeof buildPostActionDelta>[0]["actionTarget"],
+          attachmentCoordinator: attach,
+          dialogCoordinator: dialogs.coordinator,
+          lifecycleTracker: {
+            hasUnresolvedNavigation: () => navPending,
+            getCurrentLoaderId: () => "loader-1",
+            waitForLoadState: vi.fn(async () => ({ satisfied: false, loaderId: "loader-1" })),
+          } as unknown as NonNullable<Parameters<typeof buildPostActionDelta>[0]["lifecycleTracker"]>,
+          scheduler: {
+            getRuntimeStateSnapshot: vi.fn(() => ({ state: IDLE_STATE })),
+          } as unknown as Parameters<typeof buildPostActionDelta>[0]["scheduler"],
+          isPaused: () => paused,
+          snapshotSettleConfig: { maxSettleMs: 0 },
+        },
+        makeOperationContext(10, cdp.port, Date.now() + deadlineDelta),
+        lease,
+        { clientSessionId: "client-1" },
+        { url: `${ORIGIN_A}/allowed`, title: "Allowed Start" },
+        "Clicked (left)",
+        { includeSnapshot: true },
+      );
+
+      expect(delta.snapshotSkippedReason, tc.name).toBe(tc.expectedReason);
+      expect(delta.url, tc.name).toBe(`${ORIGIN_A}/allowed`);
+      expect(delta.title, tc.name).toBe("Allowed Start");
+      expect(getFocusedRef, tc.name).not.toHaveBeenCalled();
+    }
+  });
+
+  it("bounds hanging tabs.get inside handleDialogCommand to min(500ms, remainingReserve) and falls back cleanly", async () => {
+    vi.useFakeTimers();
+    try {
+      const { policy, lease } = await makePolicyAndLease(10);
+      const dialogs = makeDialogCoordinator();
+      const attach = makeAttachmentCoordinator();
+      const cdp = makeFakeCdpPort(async () => ({}));
+      cdp.setAttached(10, "1");
+      const scheduler = createTabScheduler({
+        cdp: cdp.port,
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        isPaused: () => false,
+        isLeaseCurrent: () => true,
+        getDocumentGeneration: (id) => policy.getDocumentGeneration(id),
+      });
+
+      const sharedDeps = {
+        policy,
+        debuggerTransport: cdp.port,
+        targetResolver: {
+          captureSnapshot: vi.fn(),
+          getTabNavRevision: vi.fn(() => 0),
+          hasFrameTree: vi.fn(() => true),
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        tabScheduler: scheduler,
+        tabsApi: { get: vi.fn(() => new Promise<chrome.tabs.Tab>(() => {})) },
+        isEffectivelyPaused: () => false,
+        navigationTimeoutMs: 5_000,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+        now: () => Date.now(),
+      } as unknown as M1SharedDeps;
+
+      const makeDialogEnv = (id: string) =>
+        ({
+          v: 1,
+          kind: "request",
+          id,
+          clientSessionId: "client-1",
+          connectionId: "conn-1",
+          session: lease.session,
+          deadlineMs: 5_000,
+          command: {
+            tool: "browser_dialog",
+            params: { tabId: 10, dialogGeneration: "1", action: "dismiss", includeSnapshot: false },
+          },
+        }) as Extract<Envelope, { kind: "request" }>;
+
+      // Case 1: Plenty of deadline -> capped at 500ms.
+      dialogs.setActive({
+        dialogGeneration: "1",
+        dialogType: "alert",
+        hasBrowserHandler: false,
+        message: { origin: ORIGIN_A, boundary: "b", content: "dlg1" },
+        url: ORIGIN_A,
+      });
+      let done1 = false;
+      const p1 = handleDialogCommand(
+        sharedDeps,
+        makeDialogEnv("d-hang-500"),
+        { tabId: 10, dialogGeneration: "1", action: "dismiss", includeSnapshot: false },
+        new AbortController().signal,
+        Date.now() + 5_000,
+      ).then((r) => {
+        done1 = true;
+        return r;
+      });
+      await vi.advanceTimersByTimeAsync(400);
+      expect(done1).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      const res1 = await p1;
+      expect(done1).toBe(true);
+      expect(res1.handled).toBe(true);
+      expect(res1.delta.url).toBe("about:blank");
+      expect(res1.delta.title).toBe("");
+
+      // Case 2: Tight deadline (120ms) -> capped at 120ms.
+      dialogs.setActive({
+        dialogGeneration: "2",
+        dialogType: "alert",
+        hasBrowserHandler: false,
+        message: { origin: ORIGIN_A, boundary: "b", content: "dlg2" },
+        url: ORIGIN_A,
+      });
+      let done2 = false;
+      const p2 = handleDialogCommand(
+        sharedDeps,
+        makeDialogEnv("d-hang-120"),
+        { tabId: 10, dialogGeneration: "2", action: "dismiss", includeSnapshot: false },
+        new AbortController().signal,
+        Date.now() + 120,
+      ).then((r) => {
+        done2 = true;
+        return r;
+      });
+      await vi.advanceTimersByTimeAsync(119);
+      expect(done2).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const res2 = await p2;
+      expect(done2).toBe(true);
+      expect(res2.handled).toBe(true);
+      expect(res2.delta.url).toBe("about:blank");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("accepts exact 10,240 B and retries/skips at 10,241 B at the estimator's MCP-wrapper cutoff (including 256 B margin)", async () => {
+    const encoder = new TextEncoder();
+    const focusedRefMarginBytes = 256;
+    const measureMcpWrappedWithMargin = (contentText: string): number => {
+      const snap = makeSnapshot({
+        content: {
+          origin: ORIGIN_A,
+          boundary: "agy-untrusted-0123456789abcdef",
+          content: contentText,
+        },
+      });
+      const candidateDelta = buildActionDelta({
+        attachmentGeneration: "1",
+        documentGeneration: "1",
+        url: snap.url,
+        urlTruncated: snap.urlTruncated,
+        title: snap.title,
+        titleTruncated: snap.titleTruncated,
+        focusedRef: null,
+        runtimeState: IDLE_STATE,
+        dialog: null,
+        summary: "Clicked (left)",
+        snapshot: snap,
+        snapshotSettled: false,
+      });
+      const envelope = {
+        v: 1,
+        kind: "response",
+        id: INLINE_SNAPSHOT_PLACEHOLDER_ID,
+        body: {
+          status: "ok",
+          result: { tool: "browser_action", data: { tabId: 10, delta: candidateDelta } },
+        },
+      };
+      const innerJson = JSON.stringify(envelope);
+      const mcpRawBytes = encoder.encode(
+        JSON.stringify({
+          content: [{ type: "text", text: innerJson }],
+          isError: false,
+        }),
+      ).byteLength;
+      return mcpRawBytes + focusedRefMarginBytes;
+    };
+
+    const emptyBytes = measureMcpWrappedWithMargin("");
+    const exactLen = INLINE_SPILL_CUTOFF_BYTES - emptyBytes;
+    expect(exactLen).toBeGreaterThan(0);
+    const exactContent = "a".repeat(exactLen);
+    const overContent = "a".repeat(exactLen + 1);
+    expect(measureMcpWrappedWithMargin(exactContent)).toBe(10_240);
+    expect(measureMcpWrappedWithMargin(overContent)).toBe(10_241);
+
+    const runScenario = async (returnedContents: string[]) => {
+      const { policy, lease } = await makePolicyAndLease(10);
+      const dialogs = makeDialogCoordinator();
+      const attach = makeAttachmentCoordinator();
+      const cdp = makeFakeCdpPort(async () => ({}));
+      cdp.setAttached(10, "1");
+      let callIdx = 0;
+      const publish = vi.fn(() => true);
+      const captureSnapshot = vi.fn(async () => {
+        const text = returnedContents[Math.min(callIdx, returnedContents.length - 1)]!;
+        callIdx += 1;
+        return {
+          snapshot: makeSnapshot({
+            content: {
+              origin: ORIGIN_A,
+              boundary: "agy-untrusted-0123456789abcdef",
+              content: text,
+            },
+          }),
+          visibleRefs: [],
+          publish,
+        };
+      });
+      const outcome = await capturePostActionSnapshot({
+        deps: {
+          policy,
+          tabsApi: {
+            get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/page`, title: "Page" })),
+          } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+          targetResolver: { captureSnapshot, getTabNavRevision: vi.fn(() => 0) } as unknown as ActionTargetResolverPort,
+          attachmentCoordinator: attach,
+          dialogCoordinator: dialogs.coordinator,
+          scheduler: {
+            getRuntimeStateSnapshot: vi.fn(() => ({ state: IDLE_STATE })),
+          } as unknown as Parameters<typeof capturePostActionSnapshot>[0]["deps"]["scheduler"],
+          now: () => Date.now(),
+        },
+        tabId: 10,
+        lease,
+        deadlineAtMs: Date.now() + 5_000,
+        signal: new AbortController().signal,
+        summary: "Clicked (left)",
+        url: `${ORIGIN_A}/page`,
+        title: "Page",
+        runtimeState: IDLE_STATE,
+        skipSnapshotSettle: true,
+        ctx: makeOperationContext(10, cdp.port, Date.now() + 5_000),
+      });
+      return { outcome, captureSnapshot, publish };
+    };
+
+    const accepted = await runScenario([exactContent]);
+    expect("snapshot" in accepted.outcome).toBe(true);
+    expect(accepted.captureSnapshot).toHaveBeenCalledTimes(1);
+    expect(accepted.publish).toHaveBeenCalledTimes(1);
+
+    const skipped = await runScenario([overContent, overContent]);
+    expect(skipped.captureSnapshot).toHaveBeenCalledTimes(2);
+    expect("snapshotSkippedReason" in skipped.outcome && skipped.outcome.snapshotSkippedReason).toBe(
+      "output_budget_exceeded",
+    );
+    expect(skipped.publish).not.toHaveBeenCalled();
+
+    const retriedOk = await runScenario([overContent, exactContent]);
+    expect(retriedOk.captureSnapshot).toHaveBeenCalledTimes(2);
+    expect("snapshot" in retriedOk.outcome).toBe(true);
+    expect(retriedOk.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns capture_failed (not deadline_insufficient) on caller parentSignal abort during recapture, preserving dialog_active priority", async () => {
+    const runAbortDuringRecapture = async (triggerDialog: boolean) => {
+      const { policy, lease } = await makePolicyAndLease(10);
+      const dialogs = makeDialogCoordinator();
+      const attach = makeAttachmentCoordinator();
+      const cdp = makeFakeCdpPort(async () => ({}));
+      cdp.setAttached(10, "1");
+      const parentController = new AbortController();
+      const oversized = "x".repeat(12_000);
+      let callCount = 0;
+      const publish = vi.fn(() => true);
+      const captureSnapshot = vi.fn(async () => {
+        callCount += 1;
+        if (callCount === 2) {
+          if (triggerDialog) {
+            dialogs.fireOpening({
+              dialogGeneration: "9",
+              dialogType: "alert",
+              hasBrowserHandler: false,
+              message: { origin: ORIGIN_A, boundary: "b", content: "hi" },
+              url: ORIGIN_A,
+            });
+          }
+          parentController.abort(new DOMException("Caller cancelled", "AbortError"));
+        }
+        return {
+          snapshot: makeSnapshot({
+            content: {
+              origin: ORIGIN_A,
+              boundary: "agy-untrusted-0123456789abcdef",
+              content: callCount === 1 ? oversized : '[@e1] button "Ok"',
+            },
+          }),
+          visibleRefs: [],
+          publish,
+        };
+      });
+      const outcome = await capturePostActionSnapshot({
+        deps: {
+          policy,
+          tabsApi: {
+            get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/page`, title: "Page" })),
+          } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+          targetResolver: { captureSnapshot, getTabNavRevision: vi.fn(() => 0) } as unknown as ActionTargetResolverPort,
+          attachmentCoordinator: attach,
+          dialogCoordinator: dialogs.coordinator,
+          scheduler: {
+            getRuntimeStateSnapshot: vi.fn(() => ({ state: IDLE_STATE })),
+          } as unknown as Parameters<typeof capturePostActionSnapshot>[0]["deps"]["scheduler"],
+          now: () => 1_000,
+        },
+        tabId: 10,
+        lease,
+        deadlineAtMs: 10_000,
+        signal: parentController.signal,
+        summary: "Clicked (left)",
+        url: `${ORIGIN_A}/page`,
+        title: "Page",
+        runtimeState: IDLE_STATE,
+        skipSnapshotSettle: true,
+        ctx: makeOperationContext(10, cdp.port, 10_000),
+      });
+      return { outcome, callCount, publish };
+    };
+
+    const callerAbort = await runAbortDuringRecapture(false);
+    expect(callerAbort.callCount).toBe(2);
+    expect("snapshotSkippedReason" in callerAbort.outcome && callerAbort.outcome.snapshotSkippedReason).toBe(
+      "capture_failed",
+    );
+    expect(callerAbort.publish).not.toHaveBeenCalled();
+
+    const dialogWins = await runAbortDuringRecapture(true);
+    expect(dialogWins.callCount).toBe(2);
+    expect("snapshotSkippedReason" in dialogWins.outcome && dialogWins.outcome.snapshotSkippedReason).toBe(
+      "dialog_active",
+    );
+    expect(dialogWins.publish).not.toHaveBeenCalled();
   });
 });
