@@ -96,11 +96,11 @@ function sanitizeInlineSnapshot(
   snapshot: SnapshotOutput,
   redactor: PostActionSnapshotRedactor | undefined,
 ): SnapshotOutput {
-  const safeUrl = sanitizeOutgoingString(
-    redactor ? redactor.redactUrl(snapshot.url) : snapshot.url,
+  const safeUrl = truncateMetadata(
+    sanitizeOutgoingString(redactor ? redactor.redactUrl(snapshot.url) : snapshot.url),
   );
-  const safeTitle = sanitizeOutgoingString(
-    redactor ? redactor.redactText(snapshot.title) : snapshot.title,
+  const safeTitle = truncateMetadata(
+    sanitizeOutgoingString(redactor ? redactor.redactText(snapshot.title) : snapshot.title),
   );
   const rawContent = redactor?.redactUntrusted
     ? redactor.redactUntrusted(snapshot.content)
@@ -110,8 +110,10 @@ function sanitizeInlineSnapshot(
       };
   return {
     ...snapshot,
-    url: safeUrl,
-    title: safeTitle,
+    url: safeUrl.value,
+    urlTruncated: Boolean(snapshot.urlTruncated) || safeUrl.truncated,
+    title: safeTitle.value,
+    titleTruncated: Boolean(snapshot.titleTruncated) || safeTitle.truncated,
     content: {
       origin: sanitizeOutgoingString(rawContent.origin),
       boundary: sanitizeOutgoingString(rawContent.boundary),

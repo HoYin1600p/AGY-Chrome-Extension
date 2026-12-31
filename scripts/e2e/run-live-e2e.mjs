@@ -6894,9 +6894,9 @@ async function main() {
         `Check 47c: expected pre-action URL/title retained on blocked redirect, got: ${JSON.stringify(v015BlockedClick?.delta)}`,
       );
       assert(
-        !v015BlockedClick?.delta?.focusedRef ||
-          v015BlockedClick.delta.focusedRef === v015BlockedLinkRef,
-        `Check 47c: expected focusedRef omitted or equal to clicked link ref ${v015BlockedLinkRef} on blocked redirect, got: ${JSON.stringify(v015BlockedClick?.delta)}`,
+        v015BlockedClick?.delta?.focusedRef === undefined ||
+          v015BlockedClick.delta.focusedRef === v015BlockedLinkRef.ref,
+        `Check 47c: expected focusedRef omitted or equal to clicked link ref ${v015BlockedLinkRef.ref} on blocked redirect, got: ${JSON.stringify(v015BlockedClick?.delta)}`,
       );
     } finally {
       await updateSettingsViaSidePanel({ allow: [], block: [] });

@@ -43,7 +43,9 @@ async function readValidatedPostActionMeta(
   nowFn: () => number,
   cachedMeta: CachedTabMeta,
 ): Promise<{ readonly meta: CachedTabMeta; readonly blocked: boolean }> {
-  if (!deps.tabsApi || deadlineAtMs - nowFn() <= 0) {
+  const startMs = nowFn();
+  const effectiveDeadlineAtMs = Math.min(deadlineAtMs, startMs + SKIP_META_READ_CAP_MS);
+  if (!deps.tabsApi || effectiveDeadlineAtMs - startMs <= 0) {
     return { meta: cachedMeta, blocked: true };
   }
   try {
@@ -52,10 +54,10 @@ async function readValidatedPostActionMeta(
       tabId,
       signal,
       SKIP_META_READ_CAP_MS,
-      deadlineAtMs,
+      effectiveDeadlineAtMs,
       nowFn,
     );
-    if (signal.aborted || nowFn() >= deadlineAtMs || readRes.aborted || !readRes.tab) {
+    if (signal.aborted || nowFn() >= effectiveDeadlineAtMs || readRes.aborted || !readRes.tab) {
       // Unverified metadata on timeout/abort/expired deadline/missing tab: fall back to approved
       // pre-action cachedMeta and suppress focusedRef without registering lane work.
       return { meta: cachedMeta, blocked: true };

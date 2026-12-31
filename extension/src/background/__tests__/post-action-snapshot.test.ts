@@ -1846,4 +1846,65 @@ describe("buildPostActionDelta, dialog, wait, and upload integration", () => {
     expect(delta.snapshotSkippedReason).toBe("deadline_insufficient");
     expect("snapshot" in delta).toBe(false);
   });
+
+  it("re-truncates inline snapshot url and title after re-redaction so masks cannot exceed 2,048 chars", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({}));
+    cdp.setAttached(10, "1");
+    await policy.updateAttachmentGeneration(10, "1");
+
+    const urlBase = `${ORIGIN_A}/${"a".repeat(2048 - ORIGIN_A.length - 1 - 8)}`;
+    const rawUrl = `${urlBase}?token=x`;
+    const rawTitle = `${"t".repeat(2048 - 8)} token=x`;
+    expect(rawUrl.length).toBe(2048);
+    expect(rawTitle.length).toBe(2048);
+
+    const outcome = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        tabsApi: {
+          get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/page`, title: "Page" })),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+        targetResolver: {
+          captureSnapshot: vi.fn(async () => ({
+            snapshot: makeSnapshot({
+              url: rawUrl,
+              urlTruncated: false,
+              title: rawTitle,
+              titleTruncated: false,
+              content: { origin: ORIGIN_A, boundary: "b", content: "ok" },
+            }),
+            visibleRefs: [],
+            publish: vi.fn(() => true),
+          })),
+          getTabNavRevision: vi.fn(() => 0),
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        redactor: defaultRedactor,
+        now: () => 1_000,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: 5_000,
+      signal: new AbortController().signal,
+      summary: "Navigated",
+      url: `${ORIGIN_A}/page`,
+      title: "Page",
+      runtimeState: IDLE_STATE,
+      skipSnapshotSettle: true,
+    });
+
+    expect("snapshot" in outcome).toBe(true);
+    if ("snapshot" in outcome) {
+      expect(outcome.snapshot.url.length).toBeLessThanOrEqual(2048);
+      expect(outcome.snapshot.title.length).toBeLessThanOrEqual(2048);
+      expect(outcome.snapshot.urlTruncated).toBe(true);
+      expect(outcome.snapshot.titleTruncated).toBe(true);
+    }
+  });
 });

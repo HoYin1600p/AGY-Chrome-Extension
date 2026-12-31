@@ -3263,5 +3263,32 @@ describe("HeldInputTracker & dialog witness", () => {
       expect(delta.title).toBe(cached.title);
       expect(getFocusedRef).not.toHaveBeenCalled();
     }
+
+    // (e) Delayed timer: read resolves past the 500 ms cap (1501 ms vs 1000 ms start) before timer fires.
+    {
+      let clockMs = 1_000;
+      const controller = new AbortController();
+      const { ctx, baseDeps, getFocusedRef } = makeBase(controller.signal, 10_000, () => clockMs);
+      const delta = await buildPostActionDelta(
+        {
+          ...baseDeps,
+          tabsApi: {
+            get: vi.fn(async () => {
+              clockMs = 1_501;
+              return { id: 42, url: "https://example.com/late", title: "Late" };
+            }),
+          },
+        } as never,
+        ctx,
+        lease,
+        { clientSessionId: "client-1" },
+        cached,
+        "Clicked (left)",
+        { includeSnapshot: false },
+      );
+      expect(delta.url).toBe(cached.url);
+      expect(delta.title).toBe(cached.title);
+      expect(getFocusedRef).not.toHaveBeenCalled();
+    }
   });
 });
