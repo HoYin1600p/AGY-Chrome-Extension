@@ -3397,6 +3397,31 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     expect(await hLate.promise).toEqual({ settled: true });
     expect(hLate.observers[0]!.disconnectCount).toBe(1);
     expect(hLate.activeTimerCount()).toBe(0);
+
+    // 300-element open-dialog modal batch overflow must ALSO clear and settle after full rescan.
+    const domModal = createFakeDom();
+    const dlg = makeFakeElement("dialog", { open: "" });
+    domModal.body.appendChild(dlg);
+    const hModal = runSettleExpression(expr, domModal);
+    const modalBatch: FakeElement[] = [];
+    for (let i = 0; i < 299; i++) {
+      const row = makeFakeElement("div");
+      dlg.appendChild(row);
+      modalBatch.push(row);
+    }
+    const lastModalHost = makeFakeElement("modal-shadow-row");
+    const lastModalSr = lastModalHost.attachShadow();
+    dlg.appendChild(lastModalHost);
+    modalBatch.push(lastModalHost);
+    hModal.emitOn(domModal.documentElement, [
+      { type: "childList", target: dlg, addedNodes: modalBatch, removedNodes: [] },
+    ]);
+    await hModal.advanceBy(50);
+    expect(hModal.observers[0]!.observedTargets).toContain(lastModalSr);
+    await hModal.advanceBy(50);
+    expect(await hModal.promise).toEqual({ settled: true });
+    expect(hModal.observers[0]!.disconnectCount).toBe(1);
+    expect(hModal.activeTimerCount()).toBe(0);
   });
 
   it("reports settled: false when initial shadow discovery exceeds MAX_DISCOVERY_MS (20ms)", async () => {

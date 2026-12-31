@@ -53,6 +53,7 @@ describe("snapshot-open-shadow", () => {
     });
     expect(parseShadowProbeResult({ result: { type: "object", value: { visible: false, modalSearchIncomplete: true } } })).toEqual({
       visible: false,
+      modalSearchIncomplete: true,
     });
     expect(parseShadowProbeResult({ result: { type: "object", value: { visible: "true" } } })).toEqual({
       visible: false,
@@ -752,5 +753,112 @@ describe("snapshot-open-shadow", () => {
     const dialogSlotMap = buildShadowSlotOwnershipMap(dialogRoot, [confirmLight]);
     expect(extractCdpNodeText(dialogEl, { hostLightChildren: [confirmLight], slotOwnershipMap: dialogSlotMap })).toBe("Confirm");
     expect(extractCdpNodeText(confirmBtn, { hostLightChildren: [confirmLight], slotOwnershipMap: dialogSlotMap })).toBe("Confirm");
+
+    // Excluded overlay containing first duplicate named slot still claims ownership
+    // structurally so a later sibling duplicate slot does NOT leak the assigned text.
+    const overlayLight = {
+      nodeId: 430,
+      nodeType: 1,
+      nodeName: "SPAN",
+      attributes: ["slot", "secret"],
+      children: [{ nodeId: 431, nodeType: 3, nodeValue: "OverlaySecret" }],
+    };
+    const overlayWrap = {
+      nodeId: 432,
+      nodeType: 1,
+      nodeName: "AGY-CHROME-OVERLAY",
+      children: [{ nodeId: 433, nodeType: 1, nodeName: "SLOT", attributes: ["name", "secret"], children: [] }],
+    };
+    const laterDupBtn = {
+      nodeId: 434,
+      nodeType: 1,
+      nodeName: "BUTTON",
+      children: [
+        { nodeId: 435, nodeType: 1, nodeName: "SLOT", attributes: ["name", "secret"], children: [{ nodeId: 436, nodeType: 3, nodeValue: "SafeFallback" }] },
+      ],
+    };
+    const overlayRoot = {
+      nodeId: 437,
+      nodeType: 11,
+      shadowRootType: "open",
+      children: [overlayWrap, laterDupBtn],
+    };
+    const overlaySlotMap = buildShadowSlotOwnershipMap(overlayRoot, [overlayLight]);
+    expect(extractCdpNodeText(laterDupBtn, { hostLightChildren: [overlayLight], slotOwnershipMap: overlaySlotMap })).toBe("SafeFallback");
+  });
+
+  it("Round 4 H3: accepts candidate inside own open dialog:modal even when global modal scan hits 512 shadow-root cap, and counts document separately", () => {
+    const runProbe = (target: unknown, mockDocument: unknown): ShadowProbeResult =>
+      vm.runInNewContext(`(${VISIBILITY_PROBE_FUNCTION}).call(target)`, {
+        target,
+        document: mockDocument,
+      }) as ShadowProbeResult;
+
+    const makeEl = (opts: { isModal?: boolean; shadowRoot?: unknown; parentNode?: unknown } = {}) => ({
+      nodeType: 1,
+      parentNode: opts.parentNode ?? null,
+      inert: false,
+      shadowRoot: opts.shadowRoot ?? null,
+      getAttribute: () => null,
+      checkVisibility: () => true,
+      matches: (sel: string) => sel === "dialog:modal" && Boolean(opts.isModal),
+    });
+
+    const makeMockDoc = (hostCount: number, withLightModal: boolean, innerShadowModal: boolean) => {
+      const hosts: Array<ReturnType<typeof makeEl>> = [];
+      const firstModal = innerShadowModal ? makeEl({ isModal: true }) : null;
+      const targetInsideFirstModal = firstModal
+        ? makeEl({ parentNode: firstModal })
+        : makeEl();
+      for (let i = 0; i < hostCount; i++) {
+        const sr = {
+          nodeType: 11,
+          host: null as unknown,
+          querySelectorAll: (sel: string) => {
+            if (sel === "dialog:modal") return i === 0 && firstModal ? [firstModal] : [];
+            if (sel === "*") return i === 0 && firstModal ? [firstModal, targetInsideFirstModal] : [];
+            return [];
+          },
+        };
+        const host = makeEl({ shadowRoot: sr });
+        sr.host = host;
+        hosts.push(host);
+      }
+      const lightModal = withLightModal ? makeEl({ isModal: true }) : null;
+      const outsideBtn = makeEl();
+      return {
+        targetInsideFirstModal,
+        outsideBtn,
+        doc: {
+          querySelectorAll: (sel: string) => {
+            if (sel === "dialog:modal") return lightModal ? [lightModal] : [];
+            if (sel === "*") return [...hosts, ...(lightModal ? [lightModal] : []), outsideBtn];
+            return [];
+          },
+        },
+      };
+    };
+
+    // 512 shadow roots fit cleanly (document does NOT consume a shadow-root slot).
+    const exact512 = makeMockDoc(512, false, false);
+    expect(runProbe(exact512.outsideBtn, exact512.doc)).toEqual({ visible: true });
+
+    // 513 shadow roots hit cap -> outside node with no modal found keeps visible + incomplete.
+    const over513 = makeMockDoc(513, false, false);
+    expect(runProbe(over513.outsideBtn, over513.doc)).toEqual({
+      visible: true,
+      modalSearchIncomplete: true,
+    });
+
+    // Simultaneous light modal + shadow modal behind 513 hosts:
+    // candidate inside own shadow modal MUST be accepted via self-ancestor fast path!
+    const dualOverCap = makeMockDoc(513, true, true);
+    expect(runProbe(dualOverCap.targetInsideFirstModal, dualOverCap.doc)).toEqual({ visible: true });
+
+    // Candidate outside found light modal when 513 hosts overflowed -> rejected AND flagged incomplete.
+    expect(runProbe(dualOverCap.outsideBtn, dualOverCap.doc)).toEqual({
+      visible: false,
+      modalSearchIncomplete: true,
+    });
   });
 });

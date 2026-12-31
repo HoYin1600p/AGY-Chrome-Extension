@@ -7271,7 +7271,7 @@ async function main() {
     const hasExactButtonName = (text, label) => {
       const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const matches = text.match(
-        new RegExp(`^\\s*\\[@e\\d+\\]\\s+button\\s+"${escaped}"(?:\\s|$)`, 'gim'),
+        new RegExp(`^[ \\t]*\\[@e\\d+\\][ \\t]+button[ \\t]+"${escaped}"(?:[ \\t]|$)`, 'gim'),
       );
       return (matches?.length ?? 0) === 1;
     };

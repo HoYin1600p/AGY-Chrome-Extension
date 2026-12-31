@@ -15679,7 +15679,7 @@ describe("TargetResolver", () => {
     resolver.dispose();
   });
 
-  it("Round 3 Astra H1/H2/H5: retains *-BUTTON host when inner button absent from AX, blocks non-ligature pay overwrite, and redacts AX aria-labelledby referencing excluded sensitive ID", async () => {
+  it("Round 3 H1/H2/H5: retains *-BUTTON host when inner button absent from AX, blocks non-ligature pay overwrite, and redacts AX aria-labelledby referencing excluded sensitive ID", async () => {
     const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
     let expandRedactor = false;
     let redactCalls = 0;
@@ -15811,7 +15811,7 @@ describe("TargetResolver", () => {
     resolver.dispose();
   });
 
-  it("Round 3 Astra M4: counts Runtime.releaseObject latency inside shadowProbeElapsedMs", async () => {
+  it("Round 3 M4: counts Runtime.releaseObject latency inside shadowProbeElapsedMs", async () => {
     const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
     let visibilityProbeCalls = 0;
     const fake = createFakeCdpPort(async (_target, method) => {
@@ -15885,6 +15885,104 @@ describe("TargetResolver", () => {
     expect(res.snapshot.truncated).toBe(true);
     expect(res.snapshot.content.content).toContain('button "FirstShadow" [shadow]');
     expect(res.snapshot.content.content).not.toContain('button "SecondShadow" [shadow]');
+    resolver.dispose();
+  });
+
+  it("Round 4 H1: AX-present *-BUTTON host suppresses AX-absent open-shadow inner button in primary and fallback snapshots", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    let expandRedactor = false;
+    let redactCalls = 0;
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r4-h1` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r4-h1`, title: "R4H1" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 10,
+                backendNodeId: 9801,
+                nodeType: 1,
+                nodeName: "X-ICON-BUTTON",
+                attributes: ["role", "button", "aria-label", "Go"],
+                shadowRoots: [
+                  {
+                    nodeId: 11,
+                    nodeType: 11,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 12,
+                        backendNodeId: 9802,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        children: [{ nodeId: 13, nodeType: 3, nodeValue: "delete" }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, name: { value: "R4H1" }, childIds: ["h1"] },
+            { nodeId: "h1", role: { value: "button" }, name: { value: "Go" }, backendDOMNodeId: 9801 },
+          ],
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { border: [0, 0, 40, 40, 40, 40, 0, 40], content: [0, 0, 40, 40, 40, 40, 0, 40] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-r4-h1" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "object", value: { visible: true } } };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({
+      debuggerTransport: fake.port,
+      policy,
+      redactor: {
+        redactUrl: (u) => u,
+        redactText: (t) => t,
+        redactUntrusted: (w) => {
+          redactCalls += 1;
+          if (expandRedactor && redactCalls === 1) {
+            return { ...w, content: `${w.content} ${"Z".repeat(400)}` };
+          }
+          return w;
+        },
+      },
+    });
+
+    const primary = await resolver.captureSnapshot(1484, "1", { compact: true });
+    expect(primary.visibleRefs.map((r) => r.backendNodeId)).toEqual([9801]);
+    expect(primary.snapshot.content.content).not.toContain("[shadow]");
+
+    expandRedactor = true;
+    redactCalls = 0;
+    const fb = await resolver.captureSnapshot(1484, "1", {
+      compact: true,
+      maxSerializedContentBytes: 220,
+      inlineFallbackInteractive: true,
+    });
+    expect(redactCalls).toBeGreaterThanOrEqual(2);
+    expect(fb.visibleRefs.map((r) => r.backendNodeId)).toEqual([9801]);
+    expect(fb.snapshot.content.content).not.toContain("[shadow]");
     resolver.dispose();
   });
 });

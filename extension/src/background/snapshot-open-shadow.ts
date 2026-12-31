@@ -75,6 +75,30 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
   if (cur && steps >= 256) {
     return { visible: false };
   }
+  // Fast path: if the candidate itself is inside an open top-layer modal dialog,
+  // accept it immediately even when a global modal scan would hit a cap.
+  var selfModalCur = this;
+  var selfModalSteps = 0;
+  while (selfModalCur && selfModalSteps < 256) {
+    selfModalSteps++;
+    try {
+      if (
+        typeof selfModalCur.matches === "function" &&
+        selfModalCur.matches("dialog:modal")
+      ) {
+        return { visible: true };
+      }
+    } catch (_e) {
+      // Ignore nodes without selector matching support.
+    }
+    if (selfModalCur.parentNode) {
+      selfModalCur = selfModalCur.parentNode;
+    } else if (selfModalCur.nodeType === 11 && selfModalCur.host) {
+      selfModalCur = selfModalCur.host;
+    } else {
+      break;
+    }
+  }
   var modalSearchIncomplete = false;
   if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
     var MAX_MODAL_ELEMENTS = 50000;
@@ -88,17 +112,23 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
     var modals = [];
     var seenRoots = [];
     var rootStack = [document];
-    var scannedRoots = 0;
+    var scannedShadowRoots = 0;
     var scannedElements = 0;
-    while (rootStack.length > 0 && scannedRoots < MAX_MODAL_ROOTS) {
+    while (rootStack.length > 0) {
       if (timedOut()) {
         modalSearchIncomplete = true;
         break;
       }
       var root = rootStack.pop();
       if (!root || seenRoots.indexOf(root) !== -1) continue;
+      if (root !== document && scannedShadowRoots >= MAX_MODAL_ROOTS) {
+        modalSearchIncomplete = true;
+        continue;
+      }
       seenRoots.push(root);
-      scannedRoots++;
+      if (root !== document) {
+        scannedShadowRoots++;
+      }
       if (typeof root.querySelectorAll === "function") {
         var found = root.querySelectorAll("dialog:modal");
         if (found) {
@@ -162,8 +192,14 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
           break;
         }
       }
-      if (!insideModal) return { visible: false };
-      return { visible: true };
+      if (!insideModal) {
+        return modalSearchIncomplete
+          ? { visible: false, modalSearchIncomplete: true }
+          : { visible: false };
+      }
+      return modalSearchIncomplete
+        ? { visible: true, modalSearchIncomplete: true }
+        : { visible: true };
     }
     if (modalSearchIncomplete) {
       return { visible: true, modalSearchIncomplete: true };
@@ -471,8 +507,8 @@ export function parseShadowProbeResult(callRes: {
   if (val && typeof val === "object" && "visible" in val) {
     const rec = val as { visible?: unknown; modalSearchIncomplete?: unknown };
     if (typeof rec.visible !== "boolean") return { visible: false };
-    if (rec.visible && rec.modalSearchIncomplete === true) {
-      return { visible: true, modalSearchIncomplete: true };
+    if (rec.modalSearchIncomplete === true) {
+      return { visible: rec.visible, modalSearchIncomplete: true };
     }
     return { visible: rec.visible };
   }
@@ -821,6 +857,18 @@ export function buildShadowSlotOwnershipMap(
   hostLightChildren: ReadonlyArray<ShadowDomNodeLike>,
 ): SlotOwnershipMap {
   const ownership = new Map<ShadowDomNodeLike, ShadowDomNodeLike[]>();
+  const lightBySlotName = new Map<string, ShadowDomNodeLike[]>();
+  for (const lightChild of hostLightChildren) {
+    if (lightChild.nodeType === 8) continue;
+    const lAttrs = parseRawAttrs(lightChild.attributes);
+    const targetSlot = (lAttrs.slot ?? "").trim();
+    const bucket = lightBySlotName.get(targetSlot);
+    if (bucket) {
+      bucket.push(lightChild);
+    } else {
+      lightBySlotName.set(targetSlot, [lightChild]);
+    }
+  }
   const claimedNodes = new Set<ShadowDomNodeLike>();
   const claimedNodeIds = new Set<number>();
   const visited = new Set<ShadowDomNodeLike>();
@@ -830,30 +878,26 @@ export function buildShadowSlotOwnershipMap(
     visited.add(node);
     const attrs = parseRawAttrs(node.attributes);
     const tag = (node.nodeName ?? "").toUpperCase();
-    if (
-      tag !== "" &&
-      (NON_RENDERED_TEXT_TAGS.has(tag) ||
-        isOverlayAttrs(tag, attrs) ||
-        isSensitiveInputAttrs(tag, attrs))
-    ) {
+    // Skip only TEMPLATE subtrees for structural slot ownership so slots beneath
+    // excluded overlay/sensitive containers still claim light-DOM children and
+    // cannot leak them to later duplicate slots.
+    if (tag === "TEMPLATE") {
       return;
     }
     if (tag === "SLOT") {
       const slotName = (attrs.name ?? "").trim();
       const assigned: ShadowDomNodeLike[] = [];
-      for (const lightChild of hostLightChildren) {
-        if (lightChild.nodeType === 8) continue;
-        if (claimedNodes.has(lightChild)) continue;
-        if (
-          typeof lightChild.nodeId === "number" &&
-          lightChild.nodeId > 0 &&
-          claimedNodeIds.has(lightChild.nodeId)
-        ) {
-          continue;
-        }
-        const lAttrs = parseRawAttrs(lightChild.attributes);
-        const targetSlot = (lAttrs.slot ?? "").trim();
-        if (targetSlot === slotName) {
+      const bucket = lightBySlotName.get(slotName);
+      if (bucket) {
+        for (const lightChild of bucket) {
+          if (claimedNodes.has(lightChild)) continue;
+          if (
+            typeof lightChild.nodeId === "number" &&
+            lightChild.nodeId > 0 &&
+            claimedNodeIds.has(lightChild.nodeId)
+          ) {
+            continue;
+          }
           claimedNodes.add(lightChild);
           if (typeof lightChild.nodeId === "number" && lightChild.nodeId > 0) {
             claimedNodeIds.add(lightChild.nodeId);

@@ -365,10 +365,7 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
                 scanSubtree(addedNode, getShadowDepth(addedNode), isInModalContext(addedNode), batchState);
               }
             }
-            if (batchState.hitModalNodeCap) {
-              nodeOverflow = true;
-            }
-            if (batchState.hitNodeCap) {
+            if (batchState.hitNodeCap || batchState.hitModalNodeCap) {
               batchOverflow = true;
               batchOverflowWave += 1;
             }

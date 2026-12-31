@@ -5810,6 +5810,12 @@ export class TargetResolver implements ActionTargetResolverPort {
                       : 4;
                 pushLine(frameId, lineText, true, allocatedRef ?? undefined, priorityTier);
                 if (backendNodeId !== null) attemptEmittedBackendIds.add(backendNodeId);
+                if (!isSensitiveNode && domMatch !== undefined) {
+                  const hostInnerBtn = findIconButtonHostTarget(domMatch.node);
+                  if (typeof hostInnerBtn?.backendNodeId === "number") {
+                    attemptSuppressedBackendIds.add(hostInnerBtn.backendNodeId);
+                  }
+                }
                 if (isModalContextLine) {
                   modalCtxLinesUsed += 1;
                   modalCtxBytesUsed += lineExtraBytes(lineText);
@@ -6555,6 +6561,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           isFocusedPriority: boolean;
           isSensitiveNode: boolean;
           labelTruncated?: boolean;
+          suppressedInnerButtonBackendId?: number;
           premeasuredBox?: { box: BoundingBox; contentQuad: number[] } | null;
           premeasuredAncestorFrameDeps?: ReadonlyArray<AncestorFrameDependency>;
         }
@@ -6774,6 +6781,14 @@ export class TargetResolver implements ActionTargetResolverPort {
                 const group: 1 | 2 = tier <= 3 ? 1 : 2;
                 const curPreorder = preorderSeq++;
                 frameLastPreorder.set(frameId, curPreorder);
+                const suppressedInnerBtn =
+                  !isSensitiveNode && domMatch !== undefined
+                    ? findIconButtonHostTarget(domMatch.node)
+                    : null;
+                const suppressedInnerButtonBackendId =
+                  typeof suppressedInnerBtn?.backendNodeId === "number"
+                    ? suppressedInnerBtn.backendNodeId
+                    : undefined;
                 const candidate: FallbackCandidate = {
                   preorder: curPreorder,
                   subOrder: 0,
@@ -6800,6 +6815,9 @@ export class TargetResolver implements ActionTargetResolverPort {
                   isStatusPriority: isStatusHeader || (nextInStatus && !nextInModal),
                   isFocusedPriority: isFocusedSelf,
                   isSensitiveNode,
+                  ...(suppressedInnerButtonBackendId !== undefined
+                    ? { suppressedInnerButtonBackendId }
+                    : {}),
                 };
                 if (group === 1) {
                   group1Candidates.push(candidate);
@@ -6968,6 +6986,9 @@ export class TargetResolver implements ActionTargetResolverPort {
           fbContentBytes += plan.totalExtraBytes;
           fbLastEmittedFrameId = c.frameId;
           if (c.backendNodeId !== null) fbAttemptEmittedBackendIds.add(c.backendNodeId);
+          if (c.suppressedInnerButtonBackendId !== undefined) {
+            fbAttemptSuppressedBackendIds.add(c.suppressedInnerButtonBackendId);
+          }
           fbNodeCount += 1;
           return true;
         };
@@ -7203,6 +7224,9 @@ export class TargetResolver implements ActionTargetResolverPort {
           simLines = check.lineCount;
           simNodes += 1;
           admittedGroup1.push(c);
+          if (c.suppressedInnerButtonBackendId !== undefined) {
+            fbAttemptSuppressedBackendIds.add(c.suppressedInnerButtonBackendId);
+          }
           return delta;
         };
         for (const c of tier1) {
