@@ -401,9 +401,9 @@ If navigation, frame replacement, or detach invalidates any generation field **b
   3. Perform hit-test verification with `ignorePointerEventsNone: false` so occluded elements return `ELEMENT_OCCLUDED` instead of clicking the wrong target.
 - **Screenshot DPR separation:** Screenshot bitmap dimensions scale by device pixel ratio (`devicePixelRatio`) and any downscaling factor applied by `screenshotMaxDimension`. Coordinate math always converts screenshot pixels back to root visual-viewport CSS pixels before dispatching CDP input.
 
-## 9. Compact & Inline Post-Action Snapshots (v0.1.4)
+## 9. Compact & Inline Post-Action Snapshots (v0.1.5)
 
-Version `0.1.4` extends the frozen v1 wire contract with optional, backwards-compatible fields (coordinated upgrade: **upgrade the v0.1.4 MV3 extension and native host together** so both sides honor `compact`, `includeSnapshot` on actions and `browser_tab_open`, `UploadDispatchEnvelope.includeSnapshot`, adaptive inline budgets, single-hop navigation auto-follow, `favIconUrl` omission, and the 3-state `ActionDelta` / `TabOpenOutput` snapshot fields).
+Version `0.1.5` extends the frozen v1 wire contract with optional, backwards-compatible fields (coordinated upgrade: **upgrade the v0.1.5 MV3 extension and native host together** so both sides honor `compact`, `includeSnapshot` on actions and `browser_tab_open`, `UploadDispatchEnvelope.includeSnapshot`, exact double-escaped inline budgeting, card-link ancestor-covered `StaticText` dedup, single-hop navigation auto-follow, `favIconUrl` omission, and the 3-state `ActionDelta` / `TabOpenOutput` snapshot fields).
 
 ### `SnapshotInput.compact` & Adaptive AX Pruning
 
@@ -412,7 +412,8 @@ Version `0.1.4` extends the frozen v1 wire contract with optional, backwards-com
   - Returns `refs: []` in `SnapshotOutput` while keeping full fenced `@eN` entries in `content.content` alongside `attachmentGeneration` and `documentGeneration`.
   - Skips unused sequential AX `getNodeBox` CDP calls (while preserving open-shadow `premeasuredBox` visibility checks and `refreshRefBoxes`).
   - Non-boolean values fail closed with `INVALID_PARAMS`.
-- Inline captures pass `maxStaticTextChars: 160` (`INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS`) to cap verbose `StaticText` nodes while preserving redaction masks, and enable `inlineFallbackInteractive: true` so byte- or node-budget exhaustion triggers modal-first interactive fallback (`snapshot-fallback.ts`) — prioritizing active modal/dialog content, focused controls, and reachable interactive refs before dropping non-interactive padding.
+- Inline captures pass `maxStaticTextChars: 160` (`INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS`) to cap verbose `StaticText` nodes while preserving redaction masks, pass `doubleEscapeBudget: true` so line-by-line byte accounting matches the MCP `CallToolResult` double-escaped text block exactly (`doubleEscapedInnerBytes` in `snapshot-fallback.ts`), and enable `inlineFallbackInteractive: true` so byte- or node-budget exhaustion triggers modal-first interactive fallback (`snapshot-fallback.ts`) — prioritizing active modal/dialog content, focused controls, and reachable interactive refs before dropping non-interactive padding.
+- **Card-link ancestor-covered `StaticText` dedup (`snapshot-ax-covered.ts`):** When a non-root, non-`StaticText`, non-sensitive named container with no `value` (such as `<a href="/dest"><h3>Card Heading</h3><p>Card body text</p></a>`) emits a name equal to the normalized concatenation of its visible descendant `StaticText` and ref children (`shouldSuppressCoveredStaticText`, bounded at `MAX_PRUNE_SUBTREE_NODES = 64` within the same root frame), non-ref duplicate `StaticText` descendants are suppressed while ref children (like the child `heading`) and any uncovered sibling `StaticText` are retained and `seenBackendIds` stays marked. Cross-frame, overlay, sensitive, disabled, value-bearing, cycle, limit-exceeded, non-flattened named `LayoutTable*`, and other non-ref named descendants abort conservatively (`false`).
 
 ### `includeSnapshot`, `TabOpenOutput` & `UploadDispatchEnvelope`
 
@@ -429,6 +430,8 @@ Version `0.1.4` extends the frozen v1 wire contract with optional, backwards-com
 - For `browser_wait`:
   - `approval` waits ignore `includeSnapshot` (`delta` is `null` / omitted).
   - Unsatisfied non-dialog timeouts and unsatisfied dialog waits (without dialog interruption) omit all three snapshot fields.
+  - `elapsedMs` is recorded **before** the bounded `500 ms` (`WAIT_META_READ_CAP_MS`) post-wait metadata refresh and optional snapshot capture so timeout durations reflect the actual wait, not metadata I/O.
+  - On immediate already-active dialog interruption (`usePromptFallback = !satisfied && interruptedByDialog`), metadata reads receive the already-aborted `waitController.signal` so the prompt fallback skips async `tabs.get` and leaves `delta.url`/`delta.title` empty (from initial `cachedMeta`).
 - **`favIconUrl` omission:** `buildTabSummary` omits `favIconUrl` (avoiding large `data:` favicon payloads in tab listings and action summaries). The schema field remains optional/nullable for wire compatibility.
 
 ### `ActionDelta` Three-State Contract & `SnapshotSkipReason`
@@ -483,10 +486,9 @@ Before inline capture (unless `skipSnapshotSettle` is set for `scroll`, `wait`, 
 
 | Constant | Value | Purpose |
 | --- | --- | --- |
-| `INLINE_TARGET_RESPONSE_BYTES` | `9,472` | Target full serialized inline MCP response budget (adaptive inner sizing) |
+| `INLINE_TARGET_RESPONSE_BYTES` | `9,472` | Target full serialized inline MCP response budget (`computeAdaptiveContentBudgetBytes` returns `max(0, 9,472 - measuredEnvelopeBytes)` directly) |
 | `INLINE_SPILL_CUTOFF_BYTES` | `10,240` | Spill cutoff: first capture accepted directly when `<= 10,240 B`; above it retries or degrades to `output_budget_exceeded` |
-| `INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES` | `8,192` | Upper cap on the inner escaped UTF-8 `content.content` budget (first capture uses `min(8,192, floor(available / INLINE_DOUBLE_ESCAPE_DIVISOR))`, where `available = 9,472 - measuredEnvelopeBytes`) |
-| `INLINE_DOUBLE_ESCAPE_DIVISOR` | `1.3` | Divisor applied to `available` before capping at `INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES` to reserve headroom for the second JSON escaping pass (`CallToolResult` text wrapper; short links expand up to ~1.29x) |
+| `doubleEscapeBudget` / `doubleEscapedInnerBytes` | `true` (inline) | Exact per-line and recapture UTF-8 byte accounting for the second JSON escaping pass inside the MCP `CallToolResult` text block (`snapshot-fallback.ts`), replacing the former heuristic `1.3` divisor and `8,192 B` inner cap |
 | `INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS` | `160` | Per-node `StaticText` character cap for inline snapshots |
 | `INLINE_SNAPSHOT_MAX_NODES` | `400` | Maximum emitted nodes per inline snapshot |
 | `MIN_INLINE_SNAPSHOT_DEADLINE_MS` | `750` | Minimum remaining command deadline required to attempt capture |

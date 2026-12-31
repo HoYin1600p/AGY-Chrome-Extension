@@ -929,6 +929,25 @@ function startColorServer() {
     `<title>v0.1.4 Slow Nav Dest</title></head><body>` +
     `<h1>v0.1.4 Slow Nav Dest</h1><p>SLOW_NAV_READY</p></body></html>`;
 
+  const v015CardLinkHtml =
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+    `<title>v0.1.5 Card Link Fixture</title></head><body>` +
+    `<h1>v0.1.5 Card Link Fixture</h1>` +
+    `<a href="/dest"><h3>Card Heading</h3><p>Card body text</p></a>` +
+    `<p id="uncovered-sibling">UNCOVERED_SIBLING_COPY</p>` +
+    `</body></html>`;
+
+  const v015ProseHtml =
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+    `<title>v0.1.5 Prose Budget Fixture</title></head><body>` +
+    `<h1>v0.1.5 Prose Budget Fixture</h1>` +
+    Array.from(
+      { length: 70 },
+      (_, i) =>
+        `<p>Paragraph ${String(i + 1).padStart(2, '0')} covers readable browser prose so exact inline double escape budgeting measures ordinary text cleanly without wasting headroom.</p>`,
+    ).join('') +
+    `</body></html>`;
+
   const m4R14Html =
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>M4 R14 Fixture</title>` +
     `<style>` +
@@ -1086,6 +1105,10 @@ function startColorServer() {
       }, 2500);
       res.on('close', () => clearTimeout(timer));
       return;
+    } else if (reqPath === '/v015-card-link') {
+      body = Buffer.from(v015CardLinkHtml, 'utf8');
+    } else if (reqPath === '/v015-prose') {
+      body = Buffer.from(v015ProseHtml, 'utf8');
     } else if (reqPath === '/health') {
       contentType = 'application/json; charset=utf-8';
       body = Buffer.from(JSON.stringify({ ok: true }), 'utf8');
@@ -6756,6 +6779,126 @@ async function main() {
       }
     }
     step('Check 46: v0.1.4 AX pruning/modal fallback, click+dialog nav auto-follow/slow-nav/blocked-origin, tab_open(includeSnapshot: true)+claim:false rejection, and favIconUrl omission');
+
+    // Check 47: v0.1.5 card-link covered StaticText dedup, exact double-escape
+    // prose budgeting, and blocked-origin metadata protection on default
+    // includeSnapshot: false actions.
+    // (47a) Card-link ancestor-covered StaticText dedup.
+    const v015CardRes = await mcp.callToolOk('browser_navigate', {
+      tabId: redTabId,
+      session: activeRedSession,
+      action: 'goto',
+      url: `${colorServer.origin}/v015-card-link`,
+      waitUntil: 'load',
+      includeSnapshot: true,
+    });
+    const v015CardSnap = v015CardRes.json?.delta?.snapshot;
+    assert(
+      v015CardSnap && v015CardRes.json?.delta?.snapshotSkippedReason === undefined,
+      `Check 47a: expected inline snapshot on /v015-card-link, got: ${JSON.stringify(v015CardRes.json?.delta)}`,
+    );
+    const v015CardText = String(v015CardSnap.content?.content || '');
+    const v015CardLines = v015CardText.split(/\r?\n/);
+    const v015CardLinkRef = findCompactRefByName(v015CardSnap, 'Card Heading', { role: 'link' });
+    assert(
+      v015CardLinkRef && v015CardLinkRef.name.includes('Card body text'),
+      `Check 47a: expected card link ref containing heading + body text, content=${JSON.stringify(v015CardText)}`,
+    );
+    const v015CardHeadingRef = findCompactRefByName(v015CardSnap, 'Card Heading', { role: 'heading' });
+    assert(
+      v015CardHeadingRef,
+      `Check 47a: expected child heading ref to be retained under card link, content=${JSON.stringify(v015CardText)}`,
+    );
+    assert(
+      !v015CardLines.some((line) => /^\s*(?:StaticText|text)\b.*Card body text/.test(line)),
+      `Check 47a: expected duplicate StaticText "Card body text" to be suppressed under card link, content=${JSON.stringify(v015CardText)}`,
+    );
+    assert(
+      v015CardText.includes('UNCOVERED_SIBLING_COPY'),
+      `Check 47a: expected uncovered sibling StaticText to be retained, content=${JSON.stringify(v015CardText)}`,
+    );
+
+    // (47b) Prose page > 7,500 B inline content fits <= 10,240 B MCP-wrapped
+    // .raw response via exact double-escape budgeting (single-capture path is
+    // directly asserted in unit tests; MCP wire exposes final snapshot bytes).
+    const v015ProseRes = await mcp.callToolOk('browser_navigate', {
+      tabId: redTabId,
+      session: activeRedSession,
+      action: 'goto',
+      url: `${colorServer.origin}/v015-prose`,
+      waitUntil: 'load',
+      includeSnapshot: true,
+    });
+    const v015ProseSnap = v015ProseRes.json?.delta?.snapshot;
+    assert(
+      v015ProseSnap && v015ProseRes.json?.delta?.snapshotSkippedReason === undefined,
+      `Check 47b: expected inline snapshot on /v015-prose, got: ${JSON.stringify(v015ProseRes.json?.delta)}`,
+    );
+    assert(
+      Array.isArray(v015ProseSnap.refs) && v015ProseSnap.refs.length === 0,
+      `Check 47b: expected refs=[] on inline prose snapshot`,
+    );
+    const v015ProseContentBytes = Buffer.byteLength(String(v015ProseSnap.content?.content || ''), 'utf8');
+    const v015ProseRawBytes = Buffer.byteLength(JSON.stringify(v015ProseRes.raw), 'utf8');
+    assert(
+      v015ProseContentBytes > 7_500,
+      `Check 47b: expected prose inline content > 7500 B with exact double-escape budgeting, got ${v015ProseContentBytes} B`,
+    );
+    assert(
+      v015ProseRawBytes <= 10_240,
+      `Check 47b: expected MCP-wrapped /v015-prose response <= 10240 B spill cutoff, got ${v015ProseRawBytes} B`,
+    );
+
+    // (47c) Default includeSnapshot: false click redirecting to a blocked origin
+    // retains pre-action URL/title without leaking the blocked origin or focusedRef.
+    const v015BlockedOriginNav = (await mcp.callToolOk('browser_navigate', {
+      tabId: redTabId,
+      session: activeRedSession,
+      action: 'goto',
+      url: `${colorServer.origin}/v014-nav-origin`,
+      waitUntil: 'load',
+      includeSnapshot: true,
+    })).json;
+    const v015BlockedLinkRef = findCompactRefByName(
+      v015BlockedOriginNav?.delta?.snapshot,
+      'Go Blocked Dest',
+      { role: 'link' },
+    );
+    assert(v015BlockedLinkRef, `Check 47c: missing Go Blocked Dest link ref`);
+    try {
+      await updateSettingsViaSidePanel({
+        allow: [colorServer.origin],
+        block: [colorServer.churnChildOrigin],
+      });
+      const v015BlockedClick = (await mcp.callToolOk('browser_click', {
+        tabId: redTabId,
+        session: activeRedSession,
+        target: targetFromRef(v015BlockedOriginNav.delta.snapshot, v015BlockedLinkRef),
+        includeSnapshot: false,
+      })).json;
+      assert(
+        v015BlockedClick?.delta?.snapshot === undefined &&
+          v015BlockedClick?.delta?.snapshotSettled === undefined &&
+          v015BlockedClick?.delta?.snapshotSkippedReason === undefined,
+        `Check 47c: expected no snapshot fields when includeSnapshot=false, got: ${JSON.stringify(v015BlockedClick?.delta)}`,
+      );
+      assert(
+        !String(v015BlockedClick?.delta?.url || '').includes(colorServer.churnChildOrigin),
+        `Check 47c: blocked origin URL leaked into delta.url: ${v015BlockedClick?.delta?.url}`,
+      );
+      assert(
+        String(v015BlockedClick?.delta?.url || '').includes('/v014-nav-origin') &&
+          String(v015BlockedClick?.delta?.title || '') === 'v0.1.4 Nav Origin',
+        `Check 47c: expected pre-action URL/title retained on blocked redirect, got: ${JSON.stringify(v015BlockedClick?.delta)}`,
+      );
+      assert(
+        !v015BlockedClick?.delta?.focusedRef,
+        `Check 47c: expected focusedRef omitted on blocked redirect, got: ${JSON.stringify(v015BlockedClick?.delta)}`,
+      );
+    } finally {
+      await updateSettingsViaSidePanel({ allow: [], block: [] });
+    }
+    step('Check 47: v0.1.5 card-link covered StaticText dedup, exact double-escape prose budget (>7.5 KB / <=10 KB .raw), and blocked-origin metadata protection with includeSnapshot=false');
 
     // Release primary tab cleanly.
     const redRelease = await mcp.callToolOk('browser_tab_release', {

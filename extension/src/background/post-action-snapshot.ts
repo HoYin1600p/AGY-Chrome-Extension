@@ -29,6 +29,7 @@ import {
   utf8ByteLength,
 } from "./post-action-snapshot-guards.js";
 import { waitForDomQuiet } from "./post-action-snapshot-settle.js";
+import { doubleEscapedInnerBytes } from "./snapshot-fallback.js";
 
 export type { PostActionSnapshotDeps, PostActionSnapshotRedactor, PreActionNavState };
 export { NAV_AUTO_FOLLOW_MAX_MS, POST_ACTION_PIPELINE_MAX_MS, capturePreActionNavState };
@@ -37,7 +38,6 @@ export const INLINE_TARGET_RESPONSE_BYTES = 9_472;
 export const INLINE_SPILL_CUTOFF_BYTES = 10_240;
 export const INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS = 160;
 export const INLINE_SNAPSHOT_MAX_NODES = 400;
-export const INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES = 8_192;
 export const MIN_INLINE_SNAPSHOT_DEADLINE_MS = 750;
 export const MAX_INLINE_SNAPSHOT_TIMEOUT_MS = 2_500;
 export const DIALOG_LANE_WAIT_MS = 400;
@@ -48,9 +48,6 @@ export const INLINE_SNAPSHOT_PLACEHOLDER_ID = "00000000-0000-4000-8000-000000000
 const DEADLINE_RESERVE_MS = 500;
 // Covers hitPoint + startPoint + endPoint + focusedRef (~256 B); late post-capture dialogs are excluded.
 const FOCUSED_REF_MARGIN_BYTES = 256;
-// Accounts for the second JSON escaping pass in the MCP CallToolResult text wrapper:
-// short links (e.g. `[@e1] link ""\n`) expand by up to ~1.29x vs single-pass JSON.
-const INLINE_DOUBLE_ESCAPE_DIVISOR = 1.3;
 
 export interface InlineSnapshotDeltaFields {
   readonly snapshot?: SnapshotOutput;
@@ -227,15 +224,7 @@ function computeAdaptiveContentBudgetBytes(
     refs: [],
   };
   const measuredEnvelopeBytes = measureResponseBytesWithSnapshot(input, emptySnapshot, settled, fence);
-  const available = INLINE_TARGET_RESPONSE_BYTES - measuredEnvelopeBytes;
-  if (available <= 0) {
-    return 0;
-  }
-  const conservativeBudget = Math.floor(available / INLINE_DOUBLE_ESCAPE_DIVISOR);
-  if (conservativeBudget <= 0) {
-    return 0;
-  }
-  return Math.min(INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES, conservativeBudget);
+  return Math.max(0, INLINE_TARGET_RESPONSE_BYTES - measuredEnvelopeBytes);
 }
 
 function computeTighterRecaptureBudget(options: {
@@ -258,10 +247,7 @@ function computeTighterRecaptureBudget(options: {
   if (targetContentSpace <= 0 || actualContentCost <= 0 || previousBudget <= 1) {
     return 0;
   }
-  const rawEscapedContentBytes = Math.max(
-    0,
-    utf8ByteLength(JSON.stringify(sanitized.content.content)) - 2,
-  );
+  const rawEscapedContentBytes = doubleEscapedInnerBytes(sanitized.content.content);
   const baseBytes = Math.min(
     previousBudget,
     rawEscapedContentBytes > 0 ? rawEscapedContentBytes : previousBudget,
@@ -343,6 +329,7 @@ async function captureBoundedSnapshot(options: {
         compact: true,
         maxNodes: INLINE_SNAPSHOT_MAX_NODES,
         maxSerializedContentBytes: budget,
+        doubleEscapeBudget: true,
         maxStaticTextChars: INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS,
         inlineFallbackInteractive: true,
         deferPublish: true,

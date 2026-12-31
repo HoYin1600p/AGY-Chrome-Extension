@@ -1575,7 +1575,7 @@ describe("wait-handlers", () => {
   it("returns satisfied:false without late success when initial metadata request outlives condition timeout", async () => {
     vi.useFakeTimers();
     try {
-      let resolveInitialTab!: (tab: chrome.tabs.Tab) => void;
+      const tabResolvers: Array<(tab: chrome.tabs.Tab) => void> = [];
       const h = makeWaitHarness();
       const wh = createWaitHandlers({
         policy: { checkUrlAllowed: () => ({ ok: true }) } as never,
@@ -1584,7 +1584,7 @@ describe("wait-handlers", () => {
           get: vi.fn(
             () =>
               new Promise<chrome.tabs.Tab>((resolve) => {
-                resolveInitialTab = resolve;
+                tabResolvers.push(resolve);
               }),
           ),
           onUpdated: { addListener: () => {}, removeListener: () => {} },
@@ -1626,15 +1626,101 @@ describe("wait-handlers", () => {
         });
 
       await vi.advanceTimersByTimeAsync(60);
-      resolveInitialTab({
+      expect(tabResolvers).toHaveLength(2);
+      expect(settled).toBe(false);
+      // Resolve initial sample (late matching URL) and timeout result metadata (different URL) independently.
+      tabResolvers[0]!({
         id: 6,
         url: "https://example.com/late-match",
         title: "Late",
+      } as chrome.tabs.Tab);
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      tabResolvers[1]!({
+        id: 6,
+        url: "https://example.com/timeout-state",
+        title: "Timeout State",
       } as chrome.tabs.Tab);
       const res = await waitPromise;
       expect(settled).toBe(true);
       expect(res.satisfied).toBe(false);
       expect(res.matchedValue).toBeNull();
+      expect(res.delta?.url).toBe("https://example.com/timeout-state");
+      expect(res.delta?.title).toBe("Timeout State");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds hanging timeout metadata refresh at 500 ms and falls back to cached metadata", async () => {
+    vi.useFakeTimers();
+    try {
+      let getCalls = 0;
+      const h = makeWaitHarness();
+      const wh = createWaitHandlers({
+        policy: { checkUrlAllowed: () => ({ ok: true }) } as never,
+        cdp: { onEvent: () => () => {} } as never,
+        tabsApi: {
+          get: vi.fn(() => {
+            getCalls += 1;
+            if (getCalls === 1) {
+              return Promise.resolve({
+                id: 6,
+                url: "https://example.com/cached",
+                title: "Cached",
+              } as chrome.tabs.Tab);
+            }
+            return new Promise<chrome.tabs.Tab>(() => {});
+          }),
+          onUpdated: { addListener: () => {}, removeListener: () => {} },
+        } as never,
+        targetResolver: h.targetResolver as never,
+        actionTarget: h.actionTarget as never,
+        attachmentCoordinator: h.attachmentCoordinator as never,
+        dialogCoordinator: h.dialogCoordinator as never,
+        lifecycleTracker: h.lifecycleTracker as never,
+        scheduler: {
+          getExecutionState: () => "idle",
+          getRuntimeStateSnapshot: () => ({
+            execution: "idle",
+            activeDialogGeneration: null,
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+        } as never,
+        now: () => Date.now(),
+        perfNow: () => Date.now(),
+      });
+
+      let settled = false;
+      const waitPromise = wh
+        .wait(
+          ENV,
+          { tabId: 6, condition: { kind: "url", pattern: "/never" }, timeoutMs: 100 },
+          LEASE,
+          Date.now() + 30_000,
+          new AbortController().signal,
+        )
+        .then((res) => {
+          settled = true;
+          return res;
+        });
+
+      await vi.advanceTimersByTimeAsync(100);
+      expect(getCalls).toBe(2);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      const res = await waitPromise;
+      expect(settled).toBe(true);
+      expect(res.satisfied).toBe(false);
+      expect(res.delta?.url).toBe("https://example.com/cached");
+      expect(res.delta?.title).toBe("Cached");
     } finally {
       vi.useRealTimers();
     }
@@ -1933,6 +2019,12 @@ describe("wait-handlers", () => {
     const tabUpdatedListeners = new Set<
       (t: number, c: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void
     >();
+    let currentTab: chrome.tabs.Tab = {
+      id: 6,
+      url: "",
+      pendingUrl: "https://example.com/target",
+      title: "",
+    } as chrome.tabs.Tab;
     const wh = createWaitHandlers({
       policy: {
         checkUrlAllowed: () => ({ ok: true }),
@@ -1940,15 +2032,7 @@ describe("wait-handlers", () => {
       } as never,
       cdp: { onEvent: () => () => {} } as never,
       tabsApi: {
-        get: vi.fn(
-          async () =>
-            ({
-              id: 6,
-              url: "",
-              pendingUrl: "https://example.com/target",
-              title: "",
-            }) as chrome.tabs.Tab,
-        ),
+        get: vi.fn(async () => currentTab),
         onUpdated: {
           addListener: (cb: (t: number, c: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void) => {
             tabUpdatedListeners.add(cb);
@@ -1987,6 +2071,44 @@ describe("wait-handlers", () => {
       new AbortController().signal,
     );
     expect(res.satisfied).toBe(false);
+    expect(tabUpdatedListeners.size).toBe(0);
+
+    // Pending-to-committed transition: wait must remain pending on pendingUrl update
+    // and satisfy only after the committed URL event arrives.
+    let settled = false;
+    const transitionPromise = wh
+      .wait(
+        ENV,
+        { tabId: 6, condition: { kind: "url", pattern: "/target" }, timeoutMs: 250 },
+        LEASE,
+        Date.now() + 30_000,
+        new AbortController().signal,
+      )
+      .then((out) => {
+        settled = true;
+        return out;
+      });
+    for (const cb of tabUpdatedListeners) {
+      cb(6, { status: "loading" }, currentTab);
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    currentTab = {
+      id: 6,
+      url: "https://example.com/target",
+      title: "Target",
+    } as chrome.tabs.Tab;
+    for (const cb of tabUpdatedListeners) {
+      cb(6, { url: "https://example.com/target" }, currentTab);
+    }
+    const transitionRes = await transitionPromise;
+    expect(settled).toBe(true);
+    expect(transitionRes.satisfied).toBe(true);
+    expect(transitionRes.matchedValue?.content).toBe("https://example.com/target");
+    expect(transitionRes.delta?.url).toBe("https://example.com/target");
+    expect(transitionRes.delta?.title).toBe("Target");
     expect(tabUpdatedListeners.size).toBe(0);
   });
 

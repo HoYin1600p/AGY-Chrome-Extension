@@ -2243,7 +2243,7 @@ describe("HeldInputTracker & dialog witness", () => {
       unregisterCleanup: vi.fn(),
     } as unknown as OperationContext;
     const deps = {
-      policy: { getDocumentGeneration: () => "2" },
+      policy: { getDocumentGeneration: () => "2", checkUrlAllowed: () => ({ ok: true }) },
       tabsApi: { get: vi.fn().mockResolvedValue({ url: "https://a.example", title: "Demo" }) },
       actionTarget: { getFocusedRef },
       attachmentCoordinator: { getAttachmentGeneration: () => "1" },
@@ -2858,6 +2858,233 @@ describe("HeldInputTracker & dialog witness", () => {
       expect(delta.url).toBe("https://safe.example/start");
       expect(delta.title).toBe("Safe Start");
       expect(getFocusedRef).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retains approved cachedMeta and suppresses getFocusedRef on blocked committed or pending URL when includeSnapshot is omitted or false", async () => {
+    const { buildPostActionDelta } = await import("../action-dispatch.js");
+    const { MinPolicy } = await import("../min-policy.js");
+    const policy = new MinPolicy({
+      storage: { get: async () => ({}), set: async () => {} },
+      ownExtensionId: "abcdefghijklmnopabcdefghijklmnop",
+    });
+    const lease = await policy.createLease({
+      session: "sess-1",
+      tabId: 1,
+      clientSessionId: "client-1",
+      ownerConnectionId: "conn-1",
+      attachmentGeneration: "1",
+      documentGeneration: "1",
+    });
+
+    const cases: Array<{
+      label: string;
+      options: Record<string, unknown> | undefined;
+      tab: chrome.tabs.Tab;
+    }> = [
+      {
+        label: "committed blocked url, includeSnapshot omitted",
+        options: undefined,
+        tab: { id: 1, url: "chrome://settings/passwords", title: "Passwords" } as chrome.tabs.Tab,
+      },
+      {
+        label: "committed blocked url, includeSnapshot false",
+        options: { includeSnapshot: false },
+        tab: { id: 1, url: "chrome://settings/passwords", title: "Passwords" } as chrome.tabs.Tab,
+      },
+      {
+        label: "blocked pendingUrl, includeSnapshot omitted",
+        options: {},
+        tab: {
+          id: 1,
+          url: "https://safe.example/start",
+          pendingUrl: "chrome://settings/passwords",
+          title: "Redirecting",
+        } as chrome.tabs.Tab,
+      },
+      {
+        label: "blocked pendingUrl, includeSnapshot false",
+        options: { includeSnapshot: false },
+        tab: {
+          id: 1,
+          url: "https://safe.example/start",
+          pendingUrl: "chrome://settings/passwords",
+          title: "Redirecting",
+        } as chrome.tabs.Tab,
+      },
+    ];
+
+    for (const tc of cases) {
+      const trackRawOperation = vi.fn(async (_l: string, fn: () => Promise<unknown>) => fn());
+      const getFocusedRef = vi.fn().mockResolvedValue("@e1");
+      const ctx = {
+        tabId: 1,
+        physicalAttachId: "phys-1",
+        getAttachmentGeneration: () => "1",
+        scopedCdp: { sendCommand: vi.fn(), onEvent: vi.fn(() => () => {}) } as never,
+        signal: new AbortController().signal,
+        progress: {
+          ...createInitialProgress(),
+          phase: "confirmed" as const,
+          mutatingDispatched: true,
+          decisiveDispatched: true,
+          confirmed: true,
+        },
+        deadlineAtMs: Date.now() + 5_000,
+        trackRawOperation,
+        isTerminated: () => false,
+        assertActive: () => {},
+        registerCleanup: vi.fn(),
+        unregisterCleanup: vi.fn(),
+      } as unknown as OperationContext;
+      const deps = {
+        policy,
+        tabsApi: { get: vi.fn().mockResolvedValue(tc.tab) },
+        targetResolver: {
+          captureSnapshot: vi.fn(),
+          getTabNavRevision: vi.fn(() => 0),
+        },
+        actionTarget: { getFocusedRef },
+        attachmentCoordinator: {
+          getAttachmentGeneration: () => "1",
+          getPhysicalAttachId: () => "phys-1",
+        },
+        dialogCoordinator: {
+          hasActiveDialog: () => false,
+          getActiveDialog: () => undefined,
+          getDialogInfoForRequester: () => null,
+          subscribeDialogOpening: () => () => {},
+        },
+        scheduler: {
+          getRuntimeStateSnapshot: () => ({
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+        },
+        now: () => Date.now(),
+      } as never;
+
+      const delta = await buildPostActionDelta(
+        deps,
+        ctx,
+        lease,
+        { clientSessionId: "client-1" },
+        { url: "https://safe.example/approved", title: "Approved" },
+        "Clicked (left)",
+        tc.options,
+      );
+
+      expect(delta.url, tc.label).toBe("https://safe.example/approved");
+      expect(delta.title, tc.label).toBe("Approved");
+      expect(trackRawOperation, tc.label).not.toHaveBeenCalled();
+      expect(getFocusedRef, tc.label).not.toHaveBeenCalled();
+    }
+  });
+
+  it("bounds hanging tabs.get at 500 ms with cachedMeta and suppresses trackRawOperation and getFocusedRef when includeSnapshot is omitted or false", async () => {
+    vi.useFakeTimers();
+    try {
+      const { buildPostActionDelta } = await import("../action-dispatch.js");
+      const { MinPolicy } = await import("../min-policy.js");
+      const policy = new MinPolicy({
+        storage: { get: async () => ({}), set: async () => {} },
+        ownExtensionId: "abcdefghijklmnopabcdefghijklmnop",
+      });
+      const lease = await policy.createLease({
+        session: "sess-1",
+        tabId: 1,
+        clientSessionId: "client-1",
+        ownerConnectionId: "conn-1",
+        attachmentGeneration: "1",
+        documentGeneration: "1",
+      });
+
+      for (const options of [undefined, { includeSnapshot: false }] as const) {
+        const trackRawOperation = vi.fn(async (_l: string, fn: () => Promise<unknown>) => fn());
+        const getFocusedRef = vi.fn().mockResolvedValue("@e1");
+        const tabsGet = vi.fn(() => new Promise<chrome.tabs.Tab>(() => {}));
+        const ctx = {
+          tabId: 1,
+          physicalAttachId: "phys-1",
+          getAttachmentGeneration: () => "1",
+          scopedCdp: { sendCommand: vi.fn(), onEvent: vi.fn(() => () => {}) } as never,
+          signal: new AbortController().signal,
+          progress: {
+            ...createInitialProgress(),
+            phase: "confirmed" as const,
+            mutatingDispatched: true,
+            decisiveDispatched: true,
+            confirmed: true,
+          },
+          deadlineAtMs: Date.now() + 5_000,
+          trackRawOperation,
+          isTerminated: () => false,
+          assertActive: () => {},
+          registerCleanup: vi.fn(),
+          unregisterCleanup: vi.fn(),
+        } as unknown as OperationContext;
+        const deps = {
+          policy,
+          tabsApi: { get: tabsGet },
+          targetResolver: {
+            captureSnapshot: vi.fn(),
+            getTabNavRevision: vi.fn(() => 0),
+          },
+          actionTarget: { getFocusedRef },
+          attachmentCoordinator: {
+            getAttachmentGeneration: () => "1",
+            getPhysicalAttachId: () => "phys-1",
+          },
+          dialogCoordinator: {
+            hasActiveDialog: () => false,
+            getActiveDialog: () => undefined,
+            getDialogInfoForRequester: () => null,
+            subscribeDialogOpening: () => () => {},
+          },
+          scheduler: {
+            getRuntimeStateSnapshot: () => ({
+              state: {
+                attachment: "attached",
+                execution: "idle",
+                humanAuthority: "active",
+                activeDialogGeneration: null,
+              },
+            }),
+          },
+          now: () => Date.now(),
+        } as never;
+
+        let settled = false;
+        const deltaPromise = buildPostActionDelta(
+          deps,
+          ctx,
+          lease,
+          { clientSessionId: "client-1" },
+          { url: "https://safe.example/cached", title: "Cached" },
+          "Clicked (left)",
+          options,
+        ).then((d) => {
+          settled = true;
+          return d;
+        });
+
+        await vi.advanceTimersByTimeAsync(400);
+        expect(settled).toBe(false);
+        await vi.advanceTimersByTimeAsync(100);
+        const delta = await deltaPromise;
+
+        expect(settled).toBe(true);
+        expect(delta.url).toBe("https://safe.example/cached");
+        expect(delta.title).toBe("Cached");
+        expect(trackRawOperation).not.toHaveBeenCalled();
+        expect(getFocusedRef).not.toHaveBeenCalled();
+      }
     } finally {
       vi.useRealTimers();
     }

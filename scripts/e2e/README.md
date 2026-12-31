@@ -58,7 +58,7 @@ Optional flags:
   deletes temporary directories, and emits the final JSON pass summary only
   after teardown succeeds.
 
-## Checks (46; Checks 45–46 pending live CfT run)
+## Checks (47; Checks 45–47 pending live CfT run)
 
 1. `agy-chrome doctor --json` returns `ok: true` with `warnings: []`.
 2. Native host connects and publishes a live profile descriptor with `profileId` and `browserSessionId`.
@@ -283,3 +283,17 @@ Optional flags:
     - **46d:** `favIconUrl` omitted from `browser_tab_open` and
       `browser_tab_list` tab summaries even when loading a page with a
       `data:image/png;base64,...` favicon.
+47. v0.1.5 card-link covered `StaticText` dedup, exact double-escape prose
+    budgeting, and default `includeSnapshot: false` blocked-origin metadata
+    protection (syntax-verified pending live CfT run):
+    - **47a:** `/v015-card-link` (`<a href="/dest"><h3>Card Heading</h3><p>Card
+      body text</p></a>`) retains the card `link` and child `heading` refs
+      while suppressing duplicate `StaticText` (`Card body text`) and keeping
+      uncovered sibling copy (`UNCOVERED_SIBLING_COPY`).
+    - **47b:** `/v015-prose` (70 ordinary prose paragraphs) verifies exact
+      double-escape budgeting fits `> 7,500 B` of inline snapshot content
+      within the `<= 10,240 B` MCP-wrapped `.raw` spill cutoff (`refs: []`).
+    - **47c:** `browser_click` with `includeSnapshot: false` redirecting via
+      `/m4-redirect-to-blocked` omits all three snapshot fields, retains the
+      pre-action URL and title (`/v014-nav-origin` / `"v0.1.4 Nav Origin"`),
+      does not leak the blocked origin, and omits `focusedRef`.

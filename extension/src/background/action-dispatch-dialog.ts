@@ -10,7 +10,6 @@ import {
   type ActionDispatchDeps,
   type CachedTabMeta,
   type DialogWitnessResult,
-  readTabMetadataSafe,
   resolveLiveDocGen,
 } from "./action-dispatch-types.js";
 import type {
@@ -35,6 +34,47 @@ const SKIP_FOCUSED_REF_REASONS: ReadonlySet<SnapshotSkipReason> = new Set([
   "authority_changed",
   "navigation_pending",
 ]);
+
+async function readValidatedPostActionMeta(
+  deps: Pick<ActionDispatchDeps, "tabsApi" | "policy">,
+  tabId: number,
+  signal: AbortSignal,
+  deadlineAtMs: number,
+  nowFn: () => number,
+  cachedMeta: CachedTabMeta,
+): Promise<{ readonly meta: CachedTabMeta; readonly blocked: boolean }> {
+  if (!deps.tabsApi || deadlineAtMs - nowFn() <= 0) {
+    return { meta: cachedMeta, blocked: true };
+  }
+  try {
+    const readRes = await readTabWithBoundedAbort(
+      deps.tabsApi,
+      tabId,
+      signal,
+      SKIP_META_READ_CAP_MS,
+      deadlineAtMs,
+      nowFn,
+    );
+    if (readRes.aborted || !readRes.tab) {
+      // Unverified metadata on timeout/abort/missing tab: fall back to approved
+      // pre-action cachedMeta and suppress focusedRef without registering lane work.
+      return { meta: cachedMeta, blocked: true };
+    }
+    if (validateTabUrls(deps.policy, readRes.tab, true).ok) {
+      return {
+        meta: {
+          url: getDisplayTabUrl(readRes.tab, cachedMeta.url),
+          title: readRes.tab.title ?? cachedMeta.title,
+        },
+        blocked: false,
+      };
+    }
+    return { meta: cachedMeta, blocked: true };
+  } catch {
+    // Unverified metadata on read failure: fall back to cachedMeta and suppress focusedRef.
+    return { meta: cachedMeta, blocked: true };
+  }
+}
 
 /**
  * Executes a decisive mutating command with the dialog completion witness:
@@ -182,9 +222,21 @@ export async function buildPostActionDelta(
   } = {},
 ): Promise<ActionDelta> {
   const includeSnapshotEnabled = normalizeIncludeSnapshot(options.includeSnapshot);
-  const preMeta: CachedTabMeta = includeSnapshotEnabled
-    ? cachedMeta
-    : await readTabMetadataSafe(deps.tabsApi, ctx.tabId, cachedMeta, ctx.trackRawOperation);
+  const nowFn = deps.now ?? Date.now;
+  let preMeta: CachedTabMeta = cachedMeta;
+  let defaultMetaBlocked = false;
+  if (!includeSnapshotEnabled) {
+    const refreshed = await readValidatedPostActionMeta(
+      deps,
+      ctx.tabId,
+      ctx.signal,
+      ctx.deadlineAtMs,
+      nowFn,
+      cachedMeta,
+    );
+    preMeta = refreshed.meta;
+    defaultMetaBlocked = refreshed.blocked;
+  }
   // Always re-gate dialog disclosure through requester authorization and concrete physical attachment match.
   const expectedPhysId = ctx.physicalAttachId;
   const hasConcretePhysicalId =
@@ -278,12 +330,11 @@ export async function buildPostActionDelta(
   // Sync outer metadata from the captured snapshot, or validate the refreshed tab
   // against URL policy (both committed and pending URLs) for EVERY skip reason so
   // blocked destination URLs/titles are never leaked and getFocusedRef is skipped.
-  const nowFn = deps.now ?? Date.now;
   let finalUrl = preMeta.url;
   let finalUrlTruncated: boolean | undefined;
   let finalTitle = preMeta.title;
   let finalTitleTruncated: boolean | undefined;
-  let metaBlocked = false;
+  let metaBlocked = defaultMetaBlocked;
   if (snapshotFields.snapshot) {
     finalUrl = snapshotFields.snapshot.url;
     finalUrlTruncated = snapshotFields.snapshot.urlTruncated;
@@ -293,35 +344,17 @@ export async function buildPostActionDelta(
     if (snapshotFields.snapshotSkippedReason === "blocked_origin") {
       metaBlocked = true;
     } else if (deps.tabsApi) {
-      try {
-        const readRes = await readTabWithBoundedAbort(
-          deps.tabsApi,
-          ctx.tabId,
-          ctx.signal,
-          SKIP_META_READ_CAP_MS,
-          ctx.deadlineAtMs,
-          nowFn,
-        );
-        if (readRes.aborted || !readRes.tab) {
-          // Unverified metadata on timeout/abort/missing tab: fall back to approved
-          // pre-action cachedMeta and suppress focusedRef without registering lane work.
-          metaBlocked = true;
-          finalUrl = cachedMeta.url;
-          finalTitle = cachedMeta.title;
-        } else if (validateTabUrls(deps.policy, readRes.tab, true).ok) {
-          finalUrl = getDisplayTabUrl(readRes.tab, cachedMeta.url);
-          finalTitle = readRes.tab.title ?? cachedMeta.title;
-        } else {
-          metaBlocked = true;
-          finalUrl = cachedMeta.url;
-          finalTitle = cachedMeta.title;
-        }
-      } catch {
-        // Unverified metadata on read failure: fall back to cachedMeta and suppress focusedRef.
-        metaBlocked = true;
-        finalUrl = cachedMeta.url;
-        finalTitle = cachedMeta.title;
-      }
+      const refreshed = await readValidatedPostActionMeta(
+        deps,
+        ctx.tabId,
+        ctx.signal,
+        ctx.deadlineAtMs,
+        nowFn,
+        cachedMeta,
+      );
+      metaBlocked = refreshed.blocked;
+      finalUrl = refreshed.meta.url;
+      finalTitle = refreshed.meta.title;
     }
   }
 

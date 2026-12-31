@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { shouldSuppressCoveredStaticText } from "../snapshot-ax-covered.js";
 import {
   type AxPruneNodeLike,
   MAX_PRUNE_SUBTREE_NODES,
@@ -10,7 +11,12 @@ import {
   isPriorityFallbackNode,
   shouldPruneRedundantTextSubtree,
 } from "../snapshot-ax-prune.js";
-import { shouldFlattenLayoutTableNode } from "../snapshot-fallback.js";
+import {
+  computeLineExtraBytes,
+  doubleEscapedInnerBytes,
+  planFallbackEmission,
+  shouldFlattenLayoutTableNode,
+} from "../snapshot-fallback.js";
 
 const BASE_CONTAINERS = new Set<string>([
   "generic",
@@ -421,5 +427,337 @@ describe("snapshot-ax-prune", () => {
         makeCtx(namedButton, { structuralContainerRoles, getsRef }),
       ),
     ).toBe(true);
+  });
+});
+
+describe("shouldSuppressCoveredStaticText", () => {
+  const CARD_CONTAINERS = new Set<string>([...BASE_CONTAINERS, "paragraph", "heading"]);
+  const cardGetsRef = (lowerRole: string, name: string) =>
+    lowerRole === "button" ||
+    lowerRole === "link" ||
+    lowerRole === "heading" ||
+    (lowerRole === "img" && name.trim() !== "");
+
+  it("returns true for a card link whose name covers a ref child (heading) plus StaticText", () => {
+    const nodes: AxPruneNodeLike[] = [
+      {
+        nodeId: "card",
+        role: { value: "link" },
+        name: { value: "The DNS Root Zone The root zone is the top level of DNS." },
+        childIds: ["h", "p"],
+      },
+      { nodeId: "h", role: { value: "heading" }, name: { value: "The DNS Root Zone" }, childIds: ["ht"] },
+      { nodeId: "ht", role: { value: "StaticText" }, name: { value: "The DNS Root Zone" } },
+      { nodeId: "p", role: { value: "paragraph" }, name: { value: "" }, childIds: ["pt"] },
+      { nodeId: "pt", role: { value: "StaticText" }, name: { value: "The root zone is the top level of DNS." } },
+    ];
+    expect(
+      shouldSuppressCoveredStaticText(
+        nodes[0]!,
+        "link",
+        "The DNS Root Zone The root zone is the top level of DNS.",
+        false,
+        "",
+        makeCtx(nodes, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef }),
+      ),
+    ).toBe(true);
+  });
+
+  it("returns false when extra uncovered text exists or concatenated text mismatches", () => {
+    const extraNodes: AxPruneNodeLike[] = [
+      { nodeId: "card", role: { value: "link" }, name: { value: "Title Summary" }, childIds: ["h", "t"] },
+      { nodeId: "h", role: { value: "heading" }, name: { value: "Title" } },
+      { nodeId: "t", role: { value: "StaticText" }, name: { value: "Summary Extra" } },
+    ];
+    expect(
+      shouldSuppressCoveredStaticText(
+        extraNodes[0]!,
+        "link",
+        "Title Summary",
+        false,
+        "",
+        makeCtx(extraNodes, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef }),
+      ),
+    ).toBe(false);
+  });
+
+  it("returns false for RootWebArea, WebArea, StaticText, empty name, sensitive, value, or empty children", () => {
+    const nodes: AxPruneNodeLike[] = [
+      { nodeId: "card", role: { value: "link" }, name: { value: "Title Body" }, childIds: ["h", "t"] },
+      { nodeId: "h", role: { value: "heading" }, name: { value: "Title" } },
+      { nodeId: "t", role: { value: "StaticText" }, name: { value: "Body" } },
+    ];
+    const ctx = makeCtx(nodes, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef });
+    expect(shouldSuppressCoveredStaticText(nodes[0]!, "RootWebArea", "Title Body", false, "", ctx)).toBe(false);
+    expect(shouldSuppressCoveredStaticText(nodes[0]!, "WebArea", "Title Body", false, "", ctx)).toBe(false);
+    expect(shouldSuppressCoveredStaticText(nodes[0]!, "StaticText", "Title Body", false, "", ctx)).toBe(false);
+    expect(shouldSuppressCoveredStaticText(nodes[0]!, "link", "", false, "", ctx)).toBe(false);
+    expect(shouldSuppressCoveredStaticText(nodes[0]!, "link", "Title Body", true, "", ctx)).toBe(false);
+    expect(shouldSuppressCoveredStaticText(nodes[0]!, "link", "Title Body", false, "val", ctx)).toBe(false);
+    expect(
+      shouldSuppressCoveredStaticText({ nodeId: "leaf", role: { value: "link" }, name: { value: "Title" } }, "link", "Title", false, "", ctx),
+    ).toBe(false);
+  });
+
+  it("requires both sawRefChild and sawStaticText", () => {
+    const onlyStatic: AxPruneNodeLike[] = [
+      { nodeId: "p", role: { value: "link" }, name: { value: "Hello" }, childIds: ["t"] },
+      { nodeId: "t", role: { value: "StaticText" }, name: { value: "Hello" } },
+    ];
+    expect(
+      shouldSuppressCoveredStaticText(
+        onlyStatic[0]!,
+        "link",
+        "Hello",
+        false,
+        "",
+        makeCtx(onlyStatic, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef }),
+      ),
+    ).toBe(false);
+
+    const onlyRefs: AxPruneNodeLike[] = [
+      { nodeId: "p", role: { value: "link" }, name: { value: "Title More" }, childIds: ["h", "b"] },
+      { nodeId: "h", role: { value: "heading" }, name: { value: "Title" } },
+      { nodeId: "b", role: { value: "button" }, name: { value: "More" } },
+    ];
+    expect(
+      shouldSuppressCoveredStaticText(
+        onlyRefs[0]!,
+        "link",
+        "Title More",
+        false,
+        "",
+        makeCtx(onlyRefs, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef }),
+      ),
+    ).toBe(false);
+  });
+
+  it("returns false for sensitive, disabled, valued, cross-frame, overlay, cycle, 65-node, and named LayoutTable* descendants", () => {
+    const base = (): AxPruneNodeLike[] => [
+      { nodeId: "card", role: { value: "link" }, name: { value: "Title Body" }, childIds: ["h", "t"] },
+      { nodeId: "h", role: { value: "heading" }, name: { value: "Title" } },
+      { nodeId: "t", role: { value: "StaticText" }, name: { value: "Body" } },
+    ];
+
+    const s1 = base();
+    expect(
+      shouldSuppressCoveredStaticText(
+        s1[0]!,
+        "link",
+        "Title Body",
+        false,
+        "",
+        makeCtx(s1, {
+          structuralContainerRoles: CARD_CONTAINERS,
+          getsRef: cardGetsRef,
+          isSensitiveNode: (n) => n.nodeId === "t",
+        }),
+      ),
+    ).toBe(false);
+
+    const sOverlay = base();
+    expect(
+      shouldSuppressCoveredStaticText(
+        sOverlay[0]!,
+        "link",
+        "Title Body",
+        false,
+        "",
+        makeCtx(sOverlay, {
+          structuralContainerRoles: CARD_CONTAINERS,
+          getsRef: cardGetsRef,
+          isOverlayNode: (n) => n.nodeId === "t",
+        }),
+      ),
+    ).toBe(false);
+
+    const sDisabled = base();
+    sDisabled[2]!.properties = [{ name: "disabled", value: { value: true } }];
+    expect(
+      shouldSuppressCoveredStaticText(
+        sDisabled[0]!,
+        "link",
+        "Title Body",
+        false,
+        "",
+        makeCtx(sDisabled, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef }),
+      ),
+    ).toBe(false);
+
+    const sValued = base();
+    sValued[2]!.value = { value: "x" };
+    expect(
+      shouldSuppressCoveredStaticText(
+        sValued[0]!,
+        "link",
+        "Title Body",
+        false,
+        "",
+        makeCtx(sValued, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef }),
+      ),
+    ).toBe(false);
+
+    const sCrossFrame = base();
+    sCrossFrame[2]!.frameId = "child-frame";
+    expect(
+      shouldSuppressCoveredStaticText(
+        sCrossFrame[0]!,
+        "link",
+        "Title Body",
+        false,
+        "",
+        makeCtx(sCrossFrame, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef }),
+      ),
+    ).toBe(false);
+
+    const sCycle: AxPruneNodeLike[] = [
+      { nodeId: "card", role: { value: "link" }, name: { value: "Title Body" }, childIds: ["h", "w"] },
+      { nodeId: "h", role: { value: "heading" }, name: { value: "Title" } },
+      { nodeId: "w", ignored: true, role: { value: "generic" }, childIds: ["card"] },
+    ];
+    expect(
+      shouldSuppressCoveredStaticText(
+        sCycle[0]!,
+        "link",
+        "Title Body",
+        false,
+        "",
+        makeCtx(sCycle, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef }),
+      ),
+    ).toBe(false);
+
+    // 65 descendants -> aborted conservatively (false)
+    const over64: AxPruneNodeLike[] = [
+      { nodeId: "card", role: { value: "link" }, name: { value: "Title Body" }, childIds: ["h", "d0"] },
+      { nodeId: "h", role: { value: "heading" }, name: { value: "Title" } },
+    ];
+    for (let i = 0; i < MAX_PRUNE_SUBTREE_NODES - 1; i += 1) {
+      over64.push({ nodeId: `d${i}`, ignored: true, role: { value: "generic" }, childIds: [`d${i + 1}`] });
+    }
+    over64.push({ nodeId: `d${MAX_PRUNE_SUBTREE_NODES - 1}`, role: { value: "StaticText" }, name: { value: "Body" } });
+    expect(
+      shouldSuppressCoveredStaticText(
+        over64[0]!,
+        "link",
+        "Title Body",
+        false,
+        "",
+        makeCtx(over64, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef }),
+      ),
+    ).toBe(false);
+
+    // Named LayoutTable* descendant -> false
+    const namedLayout: AxPruneNodeLike[] = [
+      { nodeId: "card", role: { value: "link" }, name: { value: "Title Body" }, childIds: ["h", "ltc"] },
+      { nodeId: "h", role: { value: "heading" }, name: { value: "Title" } },
+      { nodeId: "ltc", role: { value: "LayoutTableCell" }, name: { value: "Body" }, childIds: ["t"] },
+      { nodeId: "t", role: { value: "StaticText" }, name: { value: "Body" } },
+    ];
+    expect(
+      shouldSuppressCoveredStaticText(
+        namedLayout[0]!,
+        "link",
+        "Title Body",
+        false,
+        "",
+        makeCtx(namedLayout, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef }),
+      ),
+    ).toBe(false);
+
+    // Emitted non-ref named node (e.g. Abbr) -> false
+    const namedAbbr: AxPruneNodeLike[] = [
+      { nodeId: "card", role: { value: "link" }, name: { value: "Title HTML" }, childIds: ["h", "a", "t"] },
+      { nodeId: "h", role: { value: "heading" }, name: { value: "Title" } },
+      { nodeId: "a", role: { value: "Abbr" }, name: { value: "HyperText Markup Language" } },
+      { nodeId: "t", role: { value: "StaticText" }, name: { value: "HTML" } },
+    ];
+    expect(
+      shouldSuppressCoveredStaticText(
+        namedAbbr[0]!,
+        "link",
+        "Title HTML",
+        false,
+        "",
+        makeCtx(namedAbbr, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef }),
+      ),
+    ).toBe(false);
+  });
+
+  it("ignores decorative bullet markers and ignored/hidden structural wrappers safely", () => {
+    const nodes: AxPruneNodeLike[] = [
+      { nodeId: "card", role: { value: "link" }, name: { value: "Item Body" }, childIds: ["m", "w"] },
+      { nodeId: "m", role: { value: "ListMarker" }, name: { value: "\u2022" }, childIds: ["mt"] },
+      { nodeId: "mt", role: { value: "StaticText" }, name: { value: "\u2022 " }, childIds: ["mib"] },
+      { nodeId: "mib", role: { value: "InlineTextBox" }, name: { value: "\u2022 " } },
+      { nodeId: "w", ignored: true, role: { value: "generic" }, childIds: ["h", "t"] },
+      { nodeId: "h", role: { value: "heading" }, name: { value: "Item" } },
+      { nodeId: "t", role: { value: "StaticText" }, name: { value: "Body" } },
+    ];
+    expect(
+      shouldSuppressCoveredStaticText(
+        nodes[0]!,
+        "link",
+        "Item Body",
+        false,
+        "",
+        makeCtx(nodes, { structuralContainerRoles: CARD_CONTAINERS, getsRef: cardGetsRef }),
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("doubleEscapedInnerBytes & computeLineExtraBytes", () => {
+  it("matches exact MCP CallToolResult double-JSON-escaped byte delta for prose, quotes, backslashes, newlines, and Unicode", () => {
+    const encoder = new TextEncoder();
+    const wrapMcpBytes = (text: string): number =>
+      encoder.encode(
+        JSON.stringify({
+          content: [{ type: "text", text: JSON.stringify({ content: text }) }],
+        }),
+      ).byteLength;
+
+    const emptyMcpBytes = wrapMcpBytes("");
+    const samples = [
+      "Plain prose line.",
+      '[@e1] link "Say \\"hi\\""',
+      "a\nb",
+      "Line with \\backslash\\ and \t tab and \r CR",
+      "Emoji 🚀 and CJK 你好",
+    ];
+
+    for (const sample of samples) {
+      expect(doubleEscapedInnerBytes(sample)).toBe(wrapMcpBytes(sample) - emptyMcpBytes);
+    }
+
+    const lines = [
+      '[@e1] link "Alpha \\"1\\""',
+      '[@e2] button "Beta\\Gamma"',
+      "StaticText \"Line with\nnewline and 🚀\"",
+    ];
+    let runningBytes = 0;
+    const joined: string[] = [];
+    for (const line of lines) {
+      const extra = computeLineExtraBytes(joined.length > 0, line, true, true);
+      runningBytes += extra;
+      joined.push(line);
+      expect(runningBytes).toBe(wrapMcpBytes(joined.join("\n")) - emptyMcpBytes);
+    }
+
+    const plan = planFallbackEmission({
+      currentBytes: runningBytes,
+      lineCount: joined.length,
+      byteLimit: 10_000,
+      useJsonEscaping: true,
+      doubleEscape: true,
+      lastEmittedFrameId: null,
+      frameId: "f1",
+      frameOrigin: "https://example.com",
+      headerDepth: 0,
+      nodeLine: '[@e3] link "Next"',
+    });
+    expect(plan.headerLine).not.toBeNull();
+    expect(plan.fits).toBe(true);
+    const fullText = [...joined, plan.headerLine!, '[@e3] link "Next"'].join("\n");
+    expect(runningBytes + plan.totalExtraBytes).toBe(wrapMcpBytes(fullText) - emptyMcpBytes);
   });
 });
