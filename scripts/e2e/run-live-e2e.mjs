@@ -7270,14 +7270,15 @@ async function main() {
     );
     const hasExactButtonName = (text, label) => {
       const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      return new RegExp(`^\\s*(?:\\[@e\\d+\\]\\s+)?button\\s+"${escaped}"(?:\\s|$)`, 'im').test(
-        text,
+      const matches = text.match(
+        new RegExp(`^\\s*\\[@e\\d+\\]\\s+button\\s+"${escaped}"(?:\\s|$)`, 'gim'),
       );
+      return (matches?.length ?? 0) === 1;
     };
     assert(
       hasExactButtonName(v017BudgetInlineText, 'Terminate scratchpad') &&
         hasExactButtonName(v017BudgetInlineText, 'Terminate scratchpad shadow'),
-      `Check 48a (budget): expected populated delta.snapshot to retain exact button lines for both "Terminate scratchpad" and "Terminate scratchpad shadow", content=${JSON.stringify(v017BudgetInlineText.slice(0, 1200))}`,
+      `Check 48a (budget): expected populated delta.snapshot to retain exactly one [@eN] button line each for "Terminate scratchpad" and "Terminate scratchpad shadow", content=${JSON.stringify(v017BudgetInlineText.slice(0, 1200))}`,
     );
     const v017BudgetWait = (await mcp.callToolOk('browser_wait', {
       tabId: redTabId,

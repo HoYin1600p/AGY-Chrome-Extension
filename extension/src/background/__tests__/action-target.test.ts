@@ -8576,6 +8576,52 @@ describe("action-target", () => {
       }
     });
 
+    it("skips extra DOM.getBoxModel when clock advances past visibilityDeadline during retry scroll", async () => {
+      let now = 20_000;
+      let scrollCalls = 0;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") {
+            scrollCalls += 1;
+            // Advance past the 280ms TRANSIENT_VISIBILITY_RETRY_BUDGET_MS deadline during the retry scroll.
+            if (scrollCalls === 2) {
+              now += 400;
+            }
+            return {};
+          }
+          if (method === "DOM.getBoxModel") throw new Error("Could not compute box model.");
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-scroll-deadline" } };
+          if (method === "Runtime.callFunctionOn") return { result: { value: true } };
+          if (method === "Runtime.releaseObject") return {};
+          return {};
+        });
+        const { ctx, sleeps } = makeTrackedCtx(fake.port, {
+          now: () => now,
+          sleep: async (label) => {
+            if (label === "visibility_retry") {
+              now += TRANSIENT_VISIBILITY_POLL_MS;
+            }
+          },
+        });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        await expect(
+          target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
+        ).rejects.toSatisfy(
+          (err: unknown) =>
+            err instanceof PolicyError &&
+            err.protocolError.code === "ELEMENT_NOT_VISIBLE" &&
+            err.protocolError.outcome === "not_started" &&
+            err.protocolError.retryable === true,
+        );
+        expect(sleeps).toEqual(["visibility_retry"]);
+        expect(scrollCalls).toBe(2); // 1 initial pre-loop + 1 retry scroll
+        expect(fake.calls.filter((c) => c.method === "DOM.getBoxModel")).toHaveLength(1);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
     it("throws STALE_ELEMENT_REF on mid-retry documentGeneration, childDocRevision, or sessionIncarnation drift", async () => {
       // (a) documentGeneration drift during retry sleep.
       {

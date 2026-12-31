@@ -316,6 +316,16 @@ async function settleRefBoundingBox(
           pinned,
           ctx,
         );
+        if (Date.now() >= visibilityDeadline) {
+          throw new PolicyError(
+            makeProtocolError(
+              "ELEMENT_NOT_VISIBLE",
+              `Element ref "${pinned.ref}" has no visible layout box.`,
+              "not_started",
+              true,
+            ),
+          );
+        }
       }
       visibilityRetries += 1;
       continue;

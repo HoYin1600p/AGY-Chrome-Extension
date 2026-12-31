@@ -14257,8 +14257,7 @@ describe("TargetResolver", () => {
                         nodeId: 5,
                         backendNodeId: 8003,
                         nodeType: 1,
-                        nodeName: "DIV",
-                        attributes: ["role", "heading"],
+                        nodeName: "BUTTON",
                         children: [{ nodeId: 6, nodeType: 3, nodeValue: "Suppressed Shadow 8003" }],
                       },
                     ],
@@ -15462,6 +15461,430 @@ describe("TargetResolver", () => {
     const res = await resolver.captureSnapshot(1476, "1", { compact: true });
     expect(res.snapshot.content.content).toContain('button "Assigned" [shadow]');
     expect(res.snapshot.content.content).toContain('button "Fallback 2" [shadow]');
+    resolver.dispose();
+  });
+
+  it("Round 3: recovers shadow controls on 3000-el/100-root no-modal pages and sets truncated when modalSearchIncomplete", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    let probeCallMode: "large-complete" | "cap-incomplete" = "large-complete";
+    const fake = createFakeCdpPort((_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r3-probe` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r3-probe`, title: "R3Probe" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 2,
+                nodeType: 1,
+                nodeName: "HOST-EL",
+                shadowRoots: [
+                  {
+                    nodeId: 3,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 4,
+                        backendNodeId: 9701,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-label", "LargePageShadowBtn"],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { border: [0, 0, 100, 24, 100, 24, 0, 24], content: [0, 0, 100, 24, 100, 24, 0, 24] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-r3-probe" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        const fnDecl = String((params as { functionDeclaration?: string } | undefined)?.functionDeclaration ?? "");
+        const count = probeCallMode === "large-complete" ? 3000 : 50001;
+        const rootCount = probeCallMode === "large-complete" ? 100 : 0;
+        const els = Array.from({ length: count }, (_, i) => ({
+          shadowRoot: i < rootCount ? { nodeType: 11, querySelectorAll: () => [] } : null,
+        }));
+        const targetEl = { nodeType: 1, parentNode: null as unknown, inert: false, getAttribute: () => null };
+        const mockDoc = {
+          nodeType: 9,
+          parentNode: null,
+          querySelectorAll: (sel: string) => (sel === "*" ? els : []),
+        };
+        targetEl.parentNode = mockDoc;
+        const probeVal = runInNewContext(`(${fnDecl}).call(target)`, {
+          target: targetEl,
+          document: mockDoc,
+        });
+        return { result: { type: "object", value: probeVal } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return { nodes: [{ nodeId: "r", role: { value: "RootWebArea" }, name: { value: "R3Probe" } }] };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    // (a) 3,000 elements + 100 shadow roots, NO modal -> recovered, not truncated.
+    probeCallMode = "large-complete";
+    const okRes = await resolver.captureSnapshot(1480, "1", { compact: true });
+    expect(okRes.snapshot.truncated).toBe(false);
+    expect(okRes.snapshot.content.content).toContain('button "LargePageShadowBtn" [shadow]');
+
+    // (b) >50,000 elements, NO modal -> still kept visible, AND truncated === true.
+    probeCallMode = "cap-incomplete";
+    const incRes = await resolver.captureSnapshot(1480, "1", { compact: true });
+    expect(incRes.snapshot.truncated).toBe(true);
+    expect(incRes.snapshot.content.content).toContain('button "LargePageShadowBtn" [shadow]');
+    resolver.dispose();
+  });
+
+  it("Round 3 slot ownership: dialog keeps child button slotted text and explicitly labeled sibling does not shift duplicate slot", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r3-slot` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r3-slot`, title: "R3Slot" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 2,
+                nodeType: 1,
+                nodeName: "CONFIRM-WRAP",
+                children: [{ nodeId: 3, nodeType: 3, nodeValue: "Confirm" }],
+                shadowRoots: [
+                  {
+                    nodeId: 4,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 5,
+                        backendNodeId: 9710,
+                        nodeType: 1,
+                        nodeName: "DIALOG",
+                        attributes: ["open", ""],
+                        children: [
+                          {
+                            nodeId: 6,
+                            backendNodeId: 9711,
+                            nodeType: 1,
+                            nodeName: "BUTTON",
+                            children: [{ nodeId: 7, nodeType: 1, nodeName: "SLOT", children: [] }],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                nodeId: 20,
+                nodeType: 1,
+                nodeName: "SIB-WRAP",
+                children: [
+                  {
+                    nodeId: 21,
+                    nodeType: 1,
+                    nodeName: "SPAN",
+                    attributes: ["slot", "x"],
+                    children: [{ nodeId: 22, nodeType: 3, nodeValue: "Assigned" }],
+                  },
+                ],
+                shadowRoots: [
+                  {
+                    nodeId: 23,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 24,
+                        backendNodeId: 9712,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-label", "Explicit First"],
+                        children: [
+                          {
+                            nodeId: 25,
+                            nodeType: 1,
+                            nodeName: "SLOT",
+                            attributes: ["name", "x"],
+                            children: [{ nodeId: 26, nodeType: 3, nodeValue: "Fallback 1" }],
+                          },
+                        ],
+                      },
+                      {
+                        nodeId: 27,
+                        backendNodeId: 9713,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        children: [
+                          {
+                            nodeId: 28,
+                            nodeType: 1,
+                            nodeName: "SLOT",
+                            attributes: ["name", "x"],
+                            children: [{ nodeId: 29, nodeType: 3, nodeValue: "Fallback 2" }],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { border: [0, 0, 100, 24, 100, 24, 0, 24], content: [0, 0, 100, 24, 100, 24, 0, 24] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-r3-slot" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "object", value: { visible: true } } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return { nodes: [{ nodeId: "r", role: { value: "RootWebArea" }, name: { value: "R3Slot" } }] };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1481, "1", { compact: true, interactiveOnly: true });
+    expect(res.snapshot.content.content).toContain('button "Confirm" [shadow]');
+    expect(res.snapshot.content.content).toContain('button "Explicit First" [shadow]');
+    expect(res.snapshot.content.content).toContain('button "Fallback 2" [shadow]');
+    expect(res.snapshot.content.content).not.toContain('button "Assigned" [shadow]');
+    resolver.dispose();
+  });
+
+  it("Round 3 Astra H1/H2/H5: retains *-BUTTON host when inner button absent from AX, blocks non-ligature pay overwrite, and redacts AX aria-labelledby referencing excluded sensitive ID", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    let expandRedactor = false;
+    let redactCalls = 0;
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r3-h125` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r3-h125`, title: "R3H125" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              // H1: inner button (9802) absent from AX -> host (9801) MUST retain its ref!
+              {
+                nodeId: 10,
+                backendNodeId: 9801,
+                nodeType: 1,
+                nodeName: "X-ICON-BUTTON",
+                attributes: ["role", "button", "aria-label", "Go"],
+                children: [
+                  {
+                    nodeId: 11,
+                    backendNodeId: 9802,
+                    nodeType: 1,
+                    nodeName: "BUTTON",
+                    children: [{ nodeId: 12, nodeType: 3, nodeValue: "delete" }],
+                  },
+                ],
+              },
+              // H2: non-ligature "pay" MUST NOT be overwritten by host aria-label "Cancel order"!
+              {
+                nodeId: 20,
+                backendNodeId: 9803,
+                nodeType: 1,
+                nodeName: "X-PAY-BUTTON",
+                attributes: ["role", "button", "aria-label", "Cancel order"],
+                children: [
+                  {
+                    nodeId: 21,
+                    backendNodeId: 9804,
+                    nodeType: 1,
+                    nodeName: "BUTTON",
+                    children: [{ nodeId: 22, nodeType: 3, nodeValue: "pay" }],
+                  },
+                ],
+              },
+              // H5: AX-present button aria-labelledby="opt1" referencing sensitive select option!
+              {
+                nodeId: 30,
+                nodeType: 1,
+                nodeName: "SELECT",
+                attributes: ["autocomplete", "cc-exp-month"],
+                children: [
+                  {
+                    nodeId: 31,
+                    nodeType: 1,
+                    nodeName: "OPTION",
+                    attributes: ["id", "opt1"],
+                    children: [{ nodeId: 32, nodeType: 3, nodeValue: "CANARY" }],
+                  },
+                ],
+              },
+              {
+                nodeId: 33,
+                backendNodeId: 9805,
+                nodeType: 1,
+                nodeName: "BUTTON",
+                attributes: ["aria-labelledby", "opt1"],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, name: { value: "R3H125" }, childIds: ["h1", "h2", "lbl"] },
+            { nodeId: "h1", role: { value: "button" }, name: { value: "Go" }, backendDOMNodeId: 9801 },
+            { nodeId: "h2", role: { value: "button" }, name: { value: "Cancel order" }, backendDOMNodeId: 9803, childIds: ["i2"] },
+            { nodeId: "i2", role: { value: "button" }, name: { value: "pay" }, backendDOMNodeId: 9804 },
+            { nodeId: "lbl", role: { value: "button" }, name: { value: "CANARY" }, backendDOMNodeId: 9805 },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({
+      debuggerTransport: fake.port,
+      policy,
+      redactor: {
+        redactUrl: (u) => u,
+        redactText: (t) => t,
+        redactUntrusted: (w) => {
+          redactCalls += 1;
+          if (expandRedactor && redactCalls === 1) {
+            return { ...w, content: `${w.content} ${"Z".repeat(600)}` };
+          }
+          return w;
+        },
+      },
+    });
+
+    // Primary snapshot
+    const primary = await resolver.captureSnapshot(1482, "1", { compact: true });
+    expect(primary.visibleRefs.find((r) => r.backendNodeId === 9801)?.name).toBe("Go");
+    expect(primary.visibleRefs.find((r) => r.backendNodeId === 9804)?.name).toBe("pay");
+    expect(primary.snapshot.content.content).not.toContain("CANARY");
+    expect(primary.visibleRefs.find((r) => r.backendNodeId === 9805)?.name).toBe("[REDACTED]");
+
+    // rebuildInteractiveFallback (Site 2)
+    expandRedactor = true;
+    redactCalls = 0;
+    const fb = await resolver.captureSnapshot(1482, "1", {
+      compact: true,
+      maxSerializedContentBytes: 350,
+      inlineFallbackInteractive: true,
+    });
+    expect(redactCalls).toBeGreaterThanOrEqual(2);
+    expect(fb.visibleRefs.find((r) => r.backendNodeId === 9801)?.name).toBe("Go");
+    expect(fb.visibleRefs.find((r) => r.backendNodeId === 9804)?.name).toBe("pay");
+    expect(fb.snapshot.content.content).not.toContain("CANARY");
+    expect(fb.visibleRefs.find((r) => r.backendNodeId === 9805)?.name).toBe("[REDACTED]");
+    resolver.dispose();
+  });
+
+  it("Round 3 Astra M4: counts Runtime.releaseObject latency inside shadowProbeElapsedMs", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    let visibilityProbeCalls = 0;
+    const fake = createFakeCdpPort(async (_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r3-m4` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r3-m4`, title: "R3M4" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 2,
+                nodeType: 1,
+                nodeName: "HOST-EL",
+                shadowRoots: [
+                  {
+                    nodeId: 3,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 4,
+                        backendNodeId: 9901,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-label", "FirstShadow"],
+                      },
+                      {
+                        nodeId: 5,
+                        backendNodeId: 9902,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-label", "SecondShadow"],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { border: [0, 0, 80, 24, 80, 24, 0, 24], content: [0, 0, 80, 24, 80, 24, 0, 24] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-m4" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        visibilityProbeCalls += 1;
+        return { result: { type: "object", value: { visible: true } } };
+      }
+      if (method === "Runtime.releaseObject") {
+        await new Promise((resolve) => setTimeout(resolve, 430));
+        return {};
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return { nodes: [{ nodeId: "r", role: { value: "RootWebArea" }, name: { value: "R3M4" } }] };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1483, "1", { compact: true });
+    expect(visibilityProbeCalls).toBe(1);
+    expect(res.snapshot.truncated).toBe(true);
+    expect(res.snapshot.content.content).toContain('button "FirstShadow" [shadow]');
+    expect(res.snapshot.content.content).not.toContain('button "SecondShadow" [shadow]');
     resolver.dispose();
   });
 });

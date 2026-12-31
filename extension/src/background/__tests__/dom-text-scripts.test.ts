@@ -33,6 +33,8 @@ interface MockNode {
   style?: MockStyle;
   getAttribute?: (name: string) => string | null;
   hasAttribute?: (name: string) => boolean;
+  querySelector?: (selector: string) => MockNode | null;
+  querySelectorAll?: (selector: string) => MockNode[];
 }
 
 function el(
@@ -641,5 +643,131 @@ describe("dom-text-scripts", () => {
     expect(res.overflow).toBe(true);
     expect(res.text).toContain("Clean Content");
     expect(res.text).not.toContain("CC_EXP_SECRET");
+  });
+
+  it("does not leak late sensitive <select> placed after MAX_NODES + 5 spans when markOverflow triggers", () => {
+    const lateSelect = el("SELECT", {
+      attributes: { autocomplete: "cc-exp" },
+      childNodes: [el("OPTION", { childNodes: [text("CC_SECRET_END")] })],
+    });
+    const children: MockNode[] = [
+      el("DIV", { innerText: "Clean Prefix", childNodes: [text("Clean Prefix")] }),
+    ];
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_NODES + 5; i += 1) {
+      children.push(el("SPAN", {}));
+    }
+    children.push(lateSelect);
+    const body = el("BODY", {
+      innerText: "Clean Prefix\nCC_SECRET_END",
+      childNodes: children,
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel === "select[autocomplete]" ? [lateSelect] : []),
+    });
+    const res = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(true);
+    expect(res.text).toContain("Clean Prefix");
+    expect(res.text).not.toContain("CC_SECRET_END");
+  });
+
+  it("does not leak nested [data-agy-overlay='1'] placed after MAX_NODES + 5 spans when markOverflow triggers", () => {
+    const nestedOverlay = el("DIV", {
+      attributes: { "data-agy-overlay": "1" },
+      innerText: "NESTED_OVERLAY_SECRET",
+      childNodes: [text("NESTED_OVERLAY_SECRET")],
+    });
+    const children: MockNode[] = [
+      el("DIV", { innerText: "Clean Prefix", childNodes: [text("Clean Prefix")] }),
+    ];
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_NODES + 5; i += 1) {
+      children.push(el("SPAN", {}));
+    }
+    children.push(el("DIV", { childNodes: [nestedOverlay] }));
+    const body = el("BODY", {
+      innerText: "Clean Prefix\nNESTED_OVERLAY_SECRET",
+      childNodes: children,
+      querySelector: (sel: string) =>
+        sel.includes("data-agy-overlay") ? nestedOverlay : null,
+      querySelectorAll: () => [],
+    });
+    const res = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(true);
+    expect(res.text).toContain("Clean Prefix");
+    expect(res.text).not.toContain("NESTED_OVERLAY_SECRET");
+  });
+
+  it("never matches AGY-CHROME-OVERLAY text in buildTextWaitExpression native fast path", () => {
+    const overlay = el("AGY-CHROME-OVERLAY", {
+      innerText: "OVERLAY_TEXT",
+      childNodes: [text("OVERLAY_TEXT")],
+    });
+    const bodyNoQs = el("BODY", {
+      innerText: "Page Body\nOVERLAY_TEXT",
+      childNodes: [
+        el("DIV", { innerText: "Page Body", childNodes: [text("Page Body")] }),
+        overlay,
+      ],
+    });
+    expect(runScript(buildTextWaitExpression("OVERLAY_TEXT"), bodyNoQs)).toMatchObject({
+      matched: false,
+    });
+
+    const bodyWithQs = el("BODY", {
+      innerText: "Page Body\nOVERLAY_TEXT",
+      childNodes: [
+        el("DIV", { innerText: "Page Body", childNodes: [text("Page Body")] }),
+        overlay,
+      ],
+      querySelector: (sel: string) =>
+        sel.includes("agy-chrome-overlay") ? overlay : null,
+      querySelectorAll: () => [],
+    });
+    expect(runScript(buildTextWaitExpression("OVERLAY_TEXT"), bodyWithQs)).toMatchObject({
+      matched: false,
+    });
+  });
+
+  it("grants walkNode a fresh time budget after markOverflow times out on overlay", () => {
+    const origNow = performance.now.bind(performance);
+    let calls = 0;
+    performance.now = () => {
+      calls += 1;
+      // Call 1: startMs = 0; Call 2: 10; Call 3: 200 -> markOverflow (>= 150ms)
+      // Call 4: walkStartMs = 200; Calls 5+: 210, 220, ... (< 200 + 150ms)
+      if (calls <= 1) return 0;
+      if (calls === 2) return 10;
+      if (calls === 3) return 200;
+      return 200 + (calls - 3) * 10;
+    };
+    try {
+      const body = el("BODY", {
+        innerText: "Clean After Timeout\nOVERLAY_TIMEOUT_SECRET",
+        childNodes: [
+          el("DIV", {
+            innerText: "Clean After Timeout",
+            childNodes: [text("Clean After Timeout")],
+          }),
+          el("DIV", { childNodes: [el("SPAN", {})] }),
+          el("AGY-CHROME-OVERLAY", {
+            innerText: "OVERLAY_TIMEOUT_SECRET",
+            childNodes: [text("OVERLAY_TIMEOUT_SECRET")],
+          }),
+        ],
+      });
+      const res = runScript(buildPageReadTextExpression(), body) as {
+        text: string;
+        overflow: boolean;
+      };
+      expect(res.overflow).toBe(true);
+      expect(res.text).toContain("Clean After Timeout");
+      expect(res.text).not.toContain("OVERLAY_TIMEOUT_SECRET");
+    } finally {
+      performance.now = origNow;
+    }
   });
 });

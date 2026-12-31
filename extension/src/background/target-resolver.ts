@@ -87,9 +87,11 @@ import {
   MAX_SHADOW_PROBE_MS,
   VISIBILITY_PROBE_FUNCTION,
   type SessionShadowCache,
-  type ShadowDomNodeLike,
+  type ShadowProbeResult,
+  type SlotOwnershipMap,
   buildShadowCoverageSets,
-  buildShadowScopeNodesMap,
+  buildShadowScopeInfo,
+  buildShadowSlotOwnershipMap,
   canRecoverShadowBackendId,
   createSessionShadowCache,
   extractAriaLabelledByText,
@@ -98,8 +100,9 @@ import {
   firstNonEmptyTrimmed,
   hasOwnButtonLabel,
   isCustomButtonHostWithInnerButton,
-  isShadowProbeResultVisible,
   orderShadowCandidates,
+  parseShadowProbeResult,
+  referencesExcludedLabelId,
   resolveInheritedHostButtonLabel,
   shouldEmitNonRefShadowRole,
 } from "./snapshot-open-shadow.js";
@@ -394,7 +397,9 @@ interface IndexedDomNode {
   depth: number;
   node: CdpDomNode;
   scopeNodesById?: ReadonlyMap<string, CdpDomNode>;
+  excludedLabelIds?: ReadonlySet<string>;
   hostLightChildren?: ReadonlyArray<CdpDomNode>;
+  slotOwnershipMap?: SlotOwnershipMap;
 }
 
 interface SessionRecord {
@@ -3907,6 +3912,7 @@ export class TargetResolver implements ActionTargetResolverPort {
     }
 
     const hostLabelByNode = collectShadowMetadata ? new Map<CdpDomNode, string>() : undefined;
+    const rootScopeInfo = collectShadowMetadata ? buildShadowScopeInfo(docRes.root) : undefined;
     const walk = (
       node: CdpDomNode,
       currentFrameId: string,
@@ -3916,7 +3922,9 @@ export class TargetResolver implements ActionTargetResolverPort {
       inModalSubtree: boolean,
       depth: number,
       scopeNodesById?: ReadonlyMap<string, CdpDomNode>,
+      excludedLabelIds?: ReadonlySet<string>,
       hostLightChildren?: ReadonlyArray<CdpDomNode>,
+      slotOwnershipMap?: SlotOwnershipMap,
     ): void => {
       const attrs = parseAttributes(node.attributes);
       const nodeName = node.nodeName ?? "";
@@ -3957,7 +3965,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         if (
           inheritedHostLabel &&
           (tag === "BUTTON" || attrRole === "button") &&
-          !hasOwnButtonLabel(node, attrs, scopeNodesById, hostLightChildren)
+          !hasOwnButtonLabel(node, attrs, scopeNodesById, hostLightChildren, slotOwnershipMap)
         ) {
           hostLabel = inheritedHostLabel;
         }
@@ -3985,7 +3993,11 @@ export class TargetResolver implements ActionTargetResolverPort {
         depth,
         node,
         ...(collectShadowMetadata && scopeNodesById ? { scopeNodesById } : {}),
+        ...(collectShadowMetadata && excludedLabelIds && excludedLabelIds.size > 0
+          ? { excludedLabelIds }
+          : {}),
         ...(collectShadowMetadata && hostLightChildren ? { hostLightChildren } : {}),
+        ...(collectShadowMetadata && slotOwnershipMap ? { slotOwnershipMap } : {}),
       };
       if (indexed.backendNodeId !== null) {
         domByBackendId.set(indexed.backendNodeId, indexed);
@@ -4005,10 +4017,13 @@ export class TargetResolver implements ActionTargetResolverPort {
         for (const shadowRoot of node.shadowRoots) {
           // Only pierce explicit open shadow roots (skip closed & user-agent).
           if (shadowRoot.shadowRootType !== "open") continue;
-          const innerScope = collectShadowMetadata
-            ? buildShadowScopeNodesMap(shadowRoot)
+          const innerScopeInfo = collectShadowMetadata
+            ? buildShadowScopeInfo(shadowRoot)
             : undefined;
           const innerHostLight = collectShadowMetadata ? (node.children ?? []) : undefined;
+          const innerSlotOwnership = collectShadowMetadata
+            ? buildShadowSlotOwnershipMap(shadowRoot, innerHostLight!)
+            : undefined;
           if (shadowRoot.children) {
             for (const child of shadowRoot.children) {
               walk(
@@ -4019,8 +4034,10 @@ export class TargetResolver implements ActionTargetResolverPort {
                 nextSensitiveSubtree,
                 nextModalSubtree,
                 depth + 1,
-                innerScope,
+                innerScopeInfo?.byId,
+                innerScopeInfo?.excludedIds,
                 innerHostLight,
+                innerSlotOwnership,
               );
             }
           }
@@ -4033,6 +4050,9 @@ export class TargetResolver implements ActionTargetResolverPort {
         const childFrameEntry = childFrameId ? state.framesById.get(childFrameId) : undefined;
         // Fail closed: skip unregistered, srcdoc, degraded, or disallowed contentDocuments.
         if (childFrameEntry && childFrameEntry.allowed && childFrameEntry.identityDegraded !== true) {
+          const childScopeInfo = collectShadowMetadata
+            ? buildShadowScopeInfo(node.contentDocument)
+            : undefined;
           walk(
             node.contentDocument,
             childFrameId,
@@ -4041,6 +4061,8 @@ export class TargetResolver implements ActionTargetResolverPort {
             nextSensitiveSubtree,
             false,
             depth + 1,
+            undefined,
+            childScopeInfo?.excludedIds,
           );
         }
       }
@@ -4056,13 +4078,25 @@ export class TargetResolver implements ActionTargetResolverPort {
             nextModalSubtree,
             depth + 1,
             scopeNodesById,
+            excludedLabelIds,
             hostLightChildren,
+            slotOwnershipMap,
           );
         }
       }
     };
 
-    walk(docRes.root, defaultFrameId, false, false, false, false, 0);
+    walk(
+      docRes.root,
+      defaultFrameId,
+      false,
+      false,
+      false,
+      false,
+      0,
+      undefined,
+      rootScopeInfo?.excludedIds,
+    );
   }
 
   private async getNodeBox(
@@ -5058,6 +5092,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         baseDepth: number;
         axNodes: CdpAxNode[];
         domByBackendId: ReadonlyMap<number, IndexedDomNode>;
+        shadowCache: SessionShadowCache;
       }
       interface CachedShadowSession {
         sessionId: string | null;
@@ -5086,25 +5121,19 @@ export class TargetResolver implements ActionTargetResolverPort {
       let modalCtxBytesUsed = 0;
       let lastEmittedFrameId: string | null = null;
 
-      interface ShadowSlotPassEntry {
-        consumedNodes: Set<ShadowDomNodeLike>;
-        consumedNodeIds: Set<number>;
-      }
-      const getShadowSlotPassEntry = (
-        passMap: Map<object, ShadowSlotPassEntry>,
-        shadowNode: IndexedDomNode,
-      ): ShadowSlotPassEntry | undefined => {
-        const scopeKey = shadowNode.scopeNodesById;
-        if (!scopeKey) return undefined;
-        let entry = passMap.get(scopeKey);
-        if (!entry) {
-          entry = {
-            consumedNodes: new Set<ShadowDomNodeLike>(),
-            consumedNodeIds: new Set<number>(),
-          };
-          passMap.set(scopeKey, entry);
-        }
-        return entry;
+      const shouldSuppressCustomButtonHost = (
+        hostNode: CdpDomNode,
+        shadowCache: SessionShadowCache,
+      ): boolean => {
+        const innerButton = findIconButtonHostTarget(hostNode);
+        if (!innerButton) return false;
+        const innerBackendId =
+          typeof innerButton.backendNodeId === "number" ? innerButton.backendNodeId : null;
+        if (innerBackendId === null) return false;
+        return (
+          shadowCache.axCoveredBackendIds.has(innerBackendId) &&
+          !shadowCache.forbiddenBackendIds.has(innerBackendId)
+        );
       };
 
       const probeShadowVisibility = async (
@@ -5112,7 +5141,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         shadowCache: SessionShadowCache,
         backendNodeId: number | null,
         nodeId: number,
-      ): Promise<boolean> => {
+      ): Promise<ShadowProbeResult> => {
         if (backendNodeId !== null && shadowCache.visibilityCache.has(backendNodeId)) {
           return shadowCache.visibilityCache.get(backendNodeId)!;
         }
@@ -5123,10 +5152,10 @@ export class TargetResolver implements ActionTargetResolverPort {
         } else if (nodeId > 0) {
           resolveParams.nodeId = nodeId;
         } else {
-          return false;
+          return { visible: false };
         }
         let objectId: string | undefined;
-        let visible: boolean;
+        let probeResult: ShadowProbeResult;
         const probeStart = Date.now();
         try {
           const resolved = await port.sendCommand<{ object?: { objectId?: string } }>(
@@ -5141,7 +5170,7 @@ export class TargetResolver implements ActionTargetResolverPort {
               ? resolved.object.objectId
               : undefined;
           if (!objectId) {
-            visible = false;
+            probeResult = { visible: false };
           } else {
             const callRes = await port.sendCommand<CdpRuntimeEvalResult>(
               target,
@@ -5154,30 +5183,33 @@ export class TargetResolver implements ActionTargetResolverPort {
               attachmentGeneration,
               signal,
             );
-            visible = isShadowProbeResultVisible(callRes);
+            probeResult = parseShadowProbeResult(callRes);
           }
         } catch (err) {
           if (isAbortError(err) || signal?.aborted) throw err;
-          visible = false;
+          probeResult = { visible: false };
         } finally {
-          shadowProbeElapsedMs += Math.max(0, Date.now() - probeStart);
-          if (objectId) {
-            const releaseSignal = signal?.aborted ? AbortSignal.timeout(500) : signal;
-            await port
-              .sendCommand(
-                target,
-                "Runtime.releaseObject",
-                { objectId },
-                attachmentGeneration,
-                releaseSignal,
-              )
-              .catch(() => undefined);
+          try {
+            if (objectId) {
+              const releaseSignal = signal?.aborted ? AbortSignal.timeout(500) : signal;
+              await port
+                .sendCommand(
+                  target,
+                  "Runtime.releaseObject",
+                  { objectId },
+                  attachmentGeneration,
+                  releaseSignal,
+                )
+                .catch(() => undefined);
+            }
+          } finally {
+            shadowProbeElapsedMs += Math.max(0, Date.now() - probeStart);
           }
         }
         if (backendNodeId !== null) {
-          shadowCache.visibilityCache.set(backendNodeId, visible);
+          shadowCache.visibilityCache.set(backendNodeId, probeResult);
         }
-        return visible;
+        return probeResult;
       };
 
       const effectiveContentByteLimit = maxSerializedContentBytes ?? MAX_SNAPSHOT_CONTENT_BYTES;
@@ -5200,7 +5232,6 @@ export class TargetResolver implements ActionTargetResolverPort {
       const prepareShadowCandidate = (
         shadowNode: IndexedDomNode,
         effectiveInteractiveOnly: boolean,
-        slotPassMap?: Map<object, ShadowSlotPassEntry>,
       ): PreparedShadowCandidate | null => {
         if (isCustomButtonHostWithInnerButton(shadowNode.node)) {
           return null;
@@ -5222,6 +5253,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           : extractAriaLabelledByText(shadowNode.node, {
               scopeNodesById: shadowNode.scopeNodesById,
               hostLightChildren: shadowNode.hostLightChildren,
+              slotOwnershipMap: shadowNode.slotOwnershipMap,
             });
         const ownAttrName = sensitive
           ? ""
@@ -5231,19 +5263,13 @@ export class TargetResolver implements ActionTargetResolverPort {
               shadowNode.attributes.placeholder,
               shadowNode.attributes.title,
             );
-        const slotEntry = slotPassMap ? getShadowSlotPassEntry(slotPassMap, shadowNode) : undefined;
         const ownContentText =
           sensitive || ownAttrName !== ""
             ? ""
             : extractCdpNodeText(shadowNode.node, {
                 scopeNodesById: shadowNode.scopeNodesById,
                 hostLightChildren: shadowNode.hostLightChildren,
-                ...(slotEntry
-                  ? {
-                      consumedSlotNodes: slotEntry.consumedNodes,
-                      consumedSlotNodeIds: slotEntry.consumedNodeIds,
-                    }
-                  : {}),
+                slotOwnershipMap: shadowNode.slotOwnershipMap,
               });
         const inheritedHostName =
           !sensitive && ownAttrName === "" && role === "button" && shadowNode.hostLabel
@@ -5499,6 +5525,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         sessionId: string | null,
         baseDepth: number,
         domByBackendId: ReadonlyMap<number, IndexedDomNode>,
+        shadowCache: SessionShadowCache,
         attemptEmittedBackendIds: Set<number>,
         attemptSuppressedBackendIds: Set<number>,
         isDispatchValid?: (frameId: string) => boolean,
@@ -5601,12 +5628,16 @@ export class TargetResolver implements ActionTargetResolverPort {
           const isSkippedCustomButtonHost =
             !isSensitiveNode &&
             domMatch !== undefined &&
-            isCustomButtonHostWithInnerButton(domMatch.node);
+            shouldSuppressCustomButtonHost(domMatch.node, shadowCache);
+          const hasExcludedLabelRef =
+            domMatch !== undefined &&
+            referencesExcludedLabelId(domMatch.attributes, domMatch.excludedLabelIds);
           const shouldRedactName =
-            isSensitiveNode &&
-            effectiveRawName !== "" &&
-            ((rawValueText !== "" && effectiveRawName.includes(rawValueText)) ||
-              (domMatch === undefined && (lowerRole === "listbox" || lowerRole === "combobox")));
+            hasExcludedLabelRef ||
+            (isSensitiveNode &&
+              effectiveRawName !== "" &&
+              ((rawValueText !== "" && effectiveRawName.includes(rawValueText)) ||
+                (domMatch === undefined && (lowerRole === "listbox" || lowerRole === "combobox"))));
           const redactedNameBase = shouldRedactName ? REDACTED_VALUE : effectiveRawName;
           const name = this.redactor && !shouldRedactName ? this.redactor.redactText(redactedNameBase) : redactedNameBase;
 
@@ -6050,6 +6081,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             baseDepth,
             axNodes,
             domByBackendId,
+            shadowCache,
           });
         }
         await processAxTree(
@@ -6058,6 +6090,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           sessionId,
           baseDepth,
           domByBackendId,
+          shadowCache,
           attemptEmittedBackendIds,
           attemptSuppressedBackendIds,
           isFrameDispatchValid,
@@ -6123,6 +6156,7 @@ export class TargetResolver implements ActionTargetResolverPort {
                 baseDepth: baseDepth + 1,
                 axNodes: childNodes,
                 domByBackendId,
+                shadowCache,
               });
             }
             if (childNodes.length > 0) {
@@ -6141,6 +6175,7 @@ export class TargetResolver implements ActionTargetResolverPort {
                 sessionId,
                 baseDepth + 1,
                 domByBackendId,
+                shadowCache,
                 attemptEmittedBackendIds,
                 attemptSuppressedBackendIds,
                 isFrameDispatchValid,
@@ -6164,7 +6199,6 @@ export class TargetResolver implements ActionTargetResolverPort {
         // Include pierced open Shadow DOM interactive/semantic/readable nodes not covered by AX tree.
         const shadowDepth = baseDepth + 1;
         const orderedShadowNodes = orderShadowCandidates(openShadowNodes);
-        const primaryShadowSlotPass = new Map<object, ShadowSlotPassEntry>();
         for (const shadowNode of orderedShadowNodes) {
           throwIfAborted(signal);
           if (nodeBudgetExhausted || byteBudgetExhausted) {
@@ -6203,11 +6237,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             depthLimited = true;
             continue;
           }
-          const prepared = prepareShadowCandidate(
-            shadowNode,
-            interactiveOnly,
-            primaryShadowSlotPass,
-          );
+          const prepared = prepareShadowCandidate(shadowNode, interactiveOnly);
           if (!prepared) continue;
           const isPrimaryShadowModalContext = interactiveOnly && prepared.shadowTier === 3;
           if (isPrimaryShadowModalContext && modalCtxLinesUsed >= modalContextBudget.maxLines) {
@@ -6282,20 +6312,23 @@ export class TargetResolver implements ActionTargetResolverPort {
             if (!boxRes || boxRes.box.width <= 0 || boxRes.box.height <= 0) {
               continue;
             }
-            let isVisible: boolean;
+            let probeResult: ShadowProbeResult;
             if (cachedVisibility) {
-              isVisible = shadowCache.visibilityCache.get(shadowNode.backendNodeId!)!;
+              probeResult = shadowCache.visibilityCache.get(shadowNode.backendNodeId!)!;
             } else {
               if (shadowProbeElapsedMs >= MAX_SHADOW_PROBE_MS) {
                 shadowIncomplete = true;
                 break;
               }
-              isVisible = await probeShadowVisibility(
+              probeResult = await probeShadowVisibility(
                 sessionId,
                 shadowCache,
                 shadowNode.backendNodeId,
                 shadowNode.nodeId,
               );
+            }
+            if (probeResult.modalSearchIncomplete) {
+              shadowIncomplete = true;
             }
             assertSnapshotDispatchValid();
             if (!isSessionCaptureValid()) {
@@ -6305,7 +6338,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             if (!this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) {
               continue;
             }
-            if (!isVisible) {
+            if (!probeResult.visible) {
               continue;
             }
           }
@@ -6644,7 +6677,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             const isSkippedCustomButtonHostFb =
               !isSensitiveNode &&
               domMatch !== undefined &&
-              isCustomButtonHostWithInnerButton(domMatch.node);
+              shouldSuppressCustomButtonHost(domMatch.node, block.shadowCache);
 
             if (
               !shouldSkipSelf &&
@@ -6659,11 +6692,15 @@ export class TargetResolver implements ActionTargetResolverPort {
                   : null;
               const effectiveRawName = inheritedHostName ?? rawName;
               const rawValueText = sanitizeOutgoingString(axString(axNode.value)).trim();
+              const hasExcludedLabelRef =
+                domMatch !== undefined &&
+                referencesExcludedLabelId(domMatch.attributes, domMatch.excludedLabelIds);
               const shouldRedactName =
-                isSensitiveNode &&
-                effectiveRawName !== "" &&
-                ((rawValueText !== "" && effectiveRawName.includes(rawValueText)) ||
-                  (domMatch === undefined && (lowerRole === "listbox" || lowerRole === "combobox")));
+                hasExcludedLabelRef ||
+                (isSensitiveNode &&
+                  effectiveRawName !== "" &&
+                  ((rawValueText !== "" && effectiveRawName.includes(rawValueText)) ||
+                    (domMatch === undefined && (lowerRole === "listbox" || lowerRole === "combobox"))));
               const redactedNameBase = shouldRedactName ? REDACTED_VALUE : effectiveRawName;
               const name =
                 this.redactor && !shouldRedactName
@@ -6950,7 +6987,6 @@ export class TargetResolver implements ActionTargetResolverPort {
         const pendingModalShadow: PendingShadowFb[] = [];
         const pendingRestShadow: PendingShadowFb[] = [];
         const shadowSubOrderByFrame = new Map<string, number>();
-        const fbShadowSlotPass = new Map<object, ShadowSlotPassEntry>();
         for (const shadowSession of cachedShadowSessions) {
           if (!shadowSession.isSessionValid()) continue;
           const allSessionNodes: IndexedDomNode[] = [];
@@ -6986,7 +7022,7 @@ export class TargetResolver implements ActionTargetResolverPort {
               fbDepthLimited = true;
               continue;
             }
-            const prepared = prepareShadowCandidate(shadowNode, true, fbShadowSlotPass);
+            const prepared = prepareShadowCandidate(shadowNode, true);
             if (!prepared) continue;
             const nextSub = (shadowSubOrderByFrame.get(shadowNode.frameId) ?? 0) + 1;
             shadowSubOrderByFrame.set(shadowNode.frameId, nextSub);
@@ -7077,26 +7113,29 @@ export class TargetResolver implements ActionTargetResolverPort {
             if (!boxRes || boxRes.box.width <= 0 || boxRes.box.height <= 0) {
               return null;
             }
-            let isVisible: boolean;
+            let probeResult: ShadowProbeResult;
             if (cachedVisibility) {
-              isVisible = shadowSession.shadowCache.visibilityCache.get(shadowNode.backendNodeId!)!;
+              probeResult = shadowSession.shadowCache.visibilityCache.get(shadowNode.backendNodeId!)!;
             } else {
               if (shadowProbeElapsedMs >= MAX_SHADOW_PROBE_MS) {
                 shadowIncomplete = true;
                 return "budget_stop";
               }
-              isVisible = await probeShadowVisibility(
+              probeResult = await probeShadowVisibility(
                 shadowSession.sessionId,
                 shadowSession.shadowCache,
                 shadowNode.backendNodeId,
                 shadowNode.nodeId,
               );
             }
+            if (probeResult.modalSearchIncomplete) {
+              shadowIncomplete = true;
+            }
             assertSnapshotDispatchValid();
             if (!shadowSession.isSessionValid() || !this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) {
               return null;
             }
-            if (!isVisible) {
+            if (!probeResult.visible) {
               return null;
             }
           }
@@ -7167,11 +7206,13 @@ export class TargetResolver implements ActionTargetResolverPort {
           return delta;
         };
         for (const c of tier1) {
+          if (consecutiveGroup1Rejects >= MAX_CONSECUTIVE_GROUP1_REJECTS) break;
           tryAdmit(c);
           if (admissionNodeExhausted) break;
         }
-        if (!admissionNodeExhausted) {
+        if (!admissionNodeExhausted && consecutiveGroup1Rejects < MAX_CONSECUTIVE_GROUP1_REJECTS) {
           for (const c of tier2) {
+            if (consecutiveGroup1Rejects >= MAX_CONSECUTIVE_GROUP1_REJECTS) break;
             tryAdmit(c);
             if (admissionNodeExhausted) break;
           }
@@ -7181,6 +7222,10 @@ export class TargetResolver implements ActionTargetResolverPort {
           if (pending.prepared.shadowTier === 2) {
             if (simNodes >= maxNodes) {
               admissionNodeExhausted = true;
+              shadowIncomplete = true;
+              break;
+            }
+            if (consecutiveGroup1Rejects >= MAX_CONSECUTIVE_GROUP1_REJECTS) {
               shadowIncomplete = true;
               break;
             }

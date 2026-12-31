@@ -143,6 +143,51 @@ const SHARED_FLAT_DOM_HELPERS = `
     return text;
   }
 
+  function hasOverlay(root) {
+    if (!root) return false;
+    if (root.nodeType === 1 && isOverlayEl(root)) {
+      return true;
+    }
+    if (typeof root.querySelector === "function") {
+      try {
+        return Boolean(root.querySelector('agy-chrome-overlay, [data-agy-overlay="1"]'));
+      } catch (_err) {
+        return true;
+      }
+    }
+    var scanStartMs = nowMs();
+    var scanned = 0;
+    var visited = new Set();
+    var scanStack = [root];
+    while (scanStack.length > 0) {
+      var cur = scanStack.pop();
+      if (!cur || visited.has(cur)) continue;
+      scanned++;
+      if (scanned > MAX_NODES || nowMs() - scanStartMs >= MAX_MS) {
+        return true;
+      }
+      visited.add(cur);
+      var cType = cur.nodeType;
+      if (cType !== 1 && cType !== 11 && cType !== 9) continue;
+      if (cType === 1) {
+        if (isOverlayEl(cur)) return true;
+        var cTag = String(cur.tagName || cur.nodeName || "").toUpperCase();
+        if (SKIPPED_TAGS[cTag] || hasAttr(cur, "hidden") || cur.hidden === true) continue;
+        if (cTag === "DIALOG" && !hasAttr(cur, "open") && cur.open !== true) continue;
+      }
+      var kids = cur.childNodes;
+      if (!kids) continue;
+      for (var k = kids.length - 1; k >= 0; k--) {
+        var ch = kids[k];
+        if (!ch) continue;
+        var kt = ch.nodeType;
+        if (kt !== 1 && kt !== 11 && kt !== 9) continue;
+        if (!visited.has(ch)) scanStack.push(ch);
+      }
+    }
+    return false;
+  }
+
   function hasSensitiveSelect(root) {
     if (!root) return false;
     if (
@@ -331,18 +376,20 @@ const SHARED_FLAT_DOM_HELPERS = `
           typeof root.innerText === "string" ? root.innerText : (root.textContent || "");
         return { text: overflowFallback, overflow: true };
       }
+      rootNeedsWalk = true;
     }
 
-    if (!rootNeedsWalk && typeof root.innerText === "string") {
+    if (!markOverflow && !rootNeedsWalk && typeof root.innerText === "string") {
       return { text: root.innerText, overflow: false };
     }
 
+    var walkStartMs = markOverflow ? nowMs() : startMs;
     var nodesVisited = 0;
     var overflow = false;
 
     function checkTimeAndNodes() {
       nodesVisited++;
-      if (nodesVisited > MAX_NODES || nowMs() - startMs >= MAX_MS) {
+      if (nodesVisited > MAX_NODES || nowMs() - walkStartMs >= MAX_MS) {
         overflow = true;
         return false;
       }
@@ -672,7 +719,7 @@ export function buildTextWaitExpression(text: string): string {
   var nativeFull = root
     ? (typeof root.innerText === "string" ? root.innerText : (root.textContent || ""))
     : "";
-  if (nativeFull.indexOf(needle) !== -1 && !hasSensitiveSelect(root)) {
+  if (nativeFull.indexOf(needle) !== -1 && !hasOverlay(root) && !hasSensitiveSelect(root)) {
     return buildMatchResult(nativeFull, false);
   }
   var flat = extractFlatDomText(root, "[REDACTED]", false);

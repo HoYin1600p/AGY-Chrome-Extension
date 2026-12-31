@@ -3293,7 +3293,7 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     expect(h.activeTimerCount()).toBe(0);
   });
 
-  it("reports settled: false when addedNodes batch hits MAX_BATCH_SCAN_NODES (257 elements with shadow host last)", async () => {
+  it("clears batchOverflow after a clean full quiet rescan (257 elements with shadow host last, 300 plain elements, and late wave)", async () => {
     const expr = await extractSettleExpression(50, 300);
 
     // Exact 256 ordinary elements fit in the batch budget -> settled: true.
@@ -3312,7 +3312,8 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     expect(await h256.promise).toEqual({ settled: true });
     expect(h256.observers[0]!.disconnectCount).toBe(1);
 
-    // 257 ordinary elements with a shadow host at index 256 -> batchOverflow -> settled: false.
+    // 257 ordinary elements with a shadow host at index 256 -> batchOverflow initially skips it,
+    // then the full quiet rescan discovers lastSr, clears batchOverflow, re-arms quietTimer once, and settles true.
     const dom257 = createFakeDom();
     const h257 = runSettleExpression(expr, dom257);
     const batch257: FakeElement[] = [];
@@ -3330,12 +3331,72 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
       { type: "childList", target: dom257.body, addedNodes: batch257, removedNodes: [] },
     ]);
     expect(h257.observers[0]!.observedTargets).not.toContain(lastSr);
+    let resolved257: { settled: boolean } | undefined;
+    void h257.promise.then((v) => {
+      resolved257 = v;
+    });
     await h257.advanceBy(50);
-    // Quiet rescan may discover lastSr and re-arm quietTimer once; advance again to complete.
+    expect(h257.observers[0]!.observedTargets).toContain(lastSr);
+    expect(resolved257).toBeUndefined();
     await h257.advanceBy(50);
-    expect(await h257.promise).toEqual({ settled: false });
+    expect(await h257.promise).toEqual({ settled: true });
     expect(h257.observers[0]!.disconnectCount).toBe(1);
     expect(h257.activeTimerCount()).toBe(0);
+
+    // 300 plain elements inserted in a single batch -> clean full quiet rescan clears batchOverflow and settles true immediately.
+    const dom300 = createFakeDom();
+    const h300 = runSettleExpression(expr, dom300);
+    const batch300: FakeElement[] = [];
+    for (let i = 0; i < 300; i++) {
+      const el = makeFakeElement("div");
+      dom300.body.appendChild(el);
+      batch300.push(el);
+    }
+    h300.emitOn(dom300.documentElement, [
+      { type: "childList", target: dom300.body, addedNodes: batch300, removedNodes: [] },
+    ]);
+    await h300.advanceBy(50);
+    expect(await h300.promise).toEqual({ settled: true });
+    expect(h300.observers[0]!.disconnectCount).toBe(1);
+    expect(h300.activeTimerCount()).toBe(0);
+
+    // Overflow wave arriving AFTER the initial quiet rescan already ran still triggers one full rescan for that wave.
+    const domLate = createFakeDom();
+    const hLate = runSettleExpression(expr, domLate);
+    const firstHost = makeFakeElement("first-shadow-host");
+    const firstSr = firstHost.attachShadow();
+    domLate.body.appendChild(firstHost);
+    hLate.emitOn(domLate.documentElement, [
+      { type: "childList", target: domLate.body, addedNodes: [firstHost], removedNodes: [] },
+    ]);
+    expect(hLate.observers[0]!.observedTargets).toContain(firstSr);
+    // Add an unobserved shadow host via direct mutation right before initial quiet expiry to force didQuietRescan + re-arm.
+    const secondHost = makeFakeElement("second-shadow-host");
+    const secondSr = secondHost.attachShadow();
+    domLate.body.appendChild(secondHost);
+    await hLate.advanceBy(50);
+    expect(hLate.observers[0]!.observedTargets).toContain(secondSr);
+    // Now initial quiet rescan has already run; emit a 257-element overflow batch with a shadow host last.
+    const lateBatch: FakeElement[] = [];
+    for (let i = 0; i < 256; i++) {
+      const el = makeFakeElement("div");
+      domLate.body.appendChild(el);
+      lateBatch.push(el);
+    }
+    const thirdHost = makeFakeElement("third-shadow-host");
+    const thirdSr = thirdHost.attachShadow();
+    domLate.body.appendChild(thirdHost);
+    lateBatch.push(thirdHost);
+    hLate.emitOn(domLate.documentElement, [
+      { type: "childList", target: domLate.body, addedNodes: lateBatch, removedNodes: [] },
+    ]);
+    expect(hLate.observers[0]!.observedTargets).not.toContain(thirdSr);
+    await hLate.advanceBy(50);
+    expect(hLate.observers[0]!.observedTargets).toContain(thirdSr);
+    await hLate.advanceBy(50);
+    expect(await hLate.promise).toEqual({ settled: true });
+    expect(hLate.observers[0]!.disconnectCount).toBe(1);
+    expect(hLate.activeTimerCount()).toBe(0);
   });
 
   it("reports settled: false when initial shadow discovery exceeds MAX_DISCOVERY_MS (20ms)", async () => {
@@ -3347,7 +3408,8 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     }
     dom.body.appendChild(container);
 
-    let fakeClock = 1000;
+    const startClock = 1000;
+    let fakeClock = startClock;
     let calls = 0;
     let nextTimerId = 1;
     const timers = new Map<number, { fireAt: number; fn: () => void }>();
@@ -3387,12 +3449,27 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     });
 
     const promise = vm.runInContext(expr, context) as Promise<{ settled: boolean }>;
-    for (const [id, entry] of Array.from(timers.entries())) {
+    let resolved: { settled: boolean } | undefined;
+    let resolvedAt: number | undefined;
+    void promise.then((value) => {
+      resolved = value;
+      resolvedAt = fakeClock;
+    });
+    while (timers.size > 0) {
+      const sorted = Array.from(timers.entries()).sort((a, b) => a[1].fireAt - b[1].fireAt);
+      const [id, entry] = sorted[0]!;
       timers.delete(id);
+      if (entry.fireAt > fakeClock) {
+        fakeClock = entry.fireAt;
+      }
       entry.fn();
       await Promise.resolve();
+      if (resolved !== undefined) break;
     }
     expect(await promise).toEqual({ settled: false });
+    expect(resolvedAt).toBeDefined();
+    expect(resolvedAt!).toBeLessThan(startClock + 300);
     expect(observers[0]!.disconnectCount).toBe(1);
+    expect(timers.size).toBe(0);
   });
 });

@@ -36,14 +36,19 @@ export function firstNonEmptyTrimmed(...values: ReadonlyArray<string | undefined
   return "";
 }
 
+export interface ShadowProbeResult {
+  visible: boolean;
+  modalSearchIncomplete?: boolean;
+}
+
 export const VISIBILITY_PROBE_FUNCTION = `function() {
   if (typeof this.checkVisibility === "function") {
     try {
       if (!this.checkVisibility({ visibilityProperty: true })) {
-        return false;
+        return { visible: false };
       }
     } catch (_err) {
-      return false;
+      return { visible: false };
     }
   }
   var cur = this;
@@ -52,11 +57,11 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
     steps++;
     if (cur.nodeType === 1) {
       if (cur.inert === true || (typeof cur.hasAttribute === "function" && cur.hasAttribute("inert"))) {
-        return false;
+        return { visible: false };
       }
       var ah = typeof cur.getAttribute === "function" ? cur.getAttribute("aria-hidden") : null;
       if (typeof ah === "string" && ah.trim().toLowerCase() === "true") {
-        return false;
+        return { visible: false };
       }
     }
     if (cur.parentNode) {
@@ -68,15 +73,28 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
     }
   }
   if (cur && steps >= 256) {
-    return false;
+    return { visible: false };
   }
+  var modalSearchIncomplete = false;
   if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+    var MAX_MODAL_ELEMENTS = 50000;
+    var MAX_MODAL_ROOTS = 512;
+    var MAX_MODAL_MS = 20;
+    var hasDateNow = typeof Date !== "undefined" && typeof Date.now === "function";
+    var startMs = hasDateNow ? Date.now() : 0;
+    var timedOut = function() {
+      return hasDateNow && (Date.now() - startMs) >= MAX_MODAL_MS;
+    };
     var modals = [];
     var seenRoots = [];
     var rootStack = [document];
     var scannedRoots = 0;
-    var discoveryIncomplete = false;
-    while (rootStack.length > 0 && scannedRoots < 64) {
+    var scannedElements = 0;
+    while (rootStack.length > 0 && scannedRoots < MAX_MODAL_ROOTS) {
+      if (timedOut()) {
+        modalSearchIncomplete = true;
+        break;
+      }
       var root = rootStack.pop();
       if (!root || seenRoots.indexOf(root) !== -1) continue;
       seenRoots.push(root);
@@ -90,17 +108,32 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
         }
         var els = root.querySelectorAll("*");
         if (els) {
+          var remaining = MAX_MODAL_ELEMENTS - scannedElements;
+          if (remaining <= 0) {
+            modalSearchIncomplete = true;
+            break;
+          }
           var minIndex = 0;
-          if (els.length > 2048) {
-            minIndex = els.length - 2048;
-            discoveryIncomplete = true;
+          if (els.length > remaining) {
+            minIndex = els.length - remaining;
+            modalSearchIncomplete = true;
           }
           var discovered = [];
+          var hitTimeLimit = false;
           for (var ei = els.length - 1; ei >= minIndex; ei--) {
+            scannedElements++;
+            if ((scannedElements & 1023) === 0 && timedOut()) {
+              modalSearchIncomplete = true;
+              hitTimeLimit = true;
+              break;
+            }
             var sr = els[ei] && els[ei].shadowRoot;
             if (sr && seenRoots.indexOf(sr) === -1) {
               discovered.push(sr);
             }
+          }
+          if (hitTimeLimit) {
+            break;
           }
           for (var di = discovered.length - 1; di >= 0; di--) {
             rootStack.push(discovered[di]);
@@ -108,8 +141,8 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
         }
       }
     }
-    if (rootStack.length > 0 || discoveryIncomplete) {
-      return false;
+    if (rootStack.length > 0) {
+      modalSearchIncomplete = true;
     }
     if (modals.length > 0) {
       var insideModal = false;
@@ -129,10 +162,14 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
           break;
         }
       }
-      if (!insideModal) return false;
+      if (!insideModal) return { visible: false };
+      return { visible: true };
+    }
+    if (modalSearchIncomplete) {
+      return { visible: true, modalSearchIncomplete: true };
     }
   }
-  return true;
+  return { visible: true };
 }`;
 
 export interface ShadowDomNodeLike {
@@ -154,6 +191,8 @@ export interface ShadowBoxResult {
   contentQuad: number[];
 }
 
+export type SlotOwnershipMap = ReadonlyMap<ShadowDomNodeLike, ReadonlyArray<ShadowDomNodeLike>>;
+
 export interface IndexedShadowNode {
   nodeId: number;
   backendNodeId: number | null;
@@ -168,7 +207,9 @@ export interface IndexedShadowNode {
   depth: number;
   node: ShadowDomNodeLike;
   scopeNodesById?: ReadonlyMap<string, ShadowDomNodeLike>;
+  excludedLabelIds?: ReadonlySet<string>;
   hostLightChildren?: ReadonlyArray<ShadowDomNodeLike>;
+  slotOwnershipMap?: SlotOwnershipMap;
 }
 
 export interface SessionShadowCache {
@@ -176,7 +217,7 @@ export interface SessionShadowCache {
   readonly sessionIncarnation: number | null;
   readonly openShadowNodesByFrame: Map<string, IndexedShadowNode[]>;
   readonly boxCache: Map<number, ShadowBoxResult | null>;
-  readonly visibilityCache: Map<number, boolean>;
+  readonly visibilityCache: Map<number, ShadowProbeResult>;
   readonly forbiddenBackendIds: Set<number>;
   readonly axCoveredBackendIds: Set<number>;
   readonly recoverableIgnoredBackendIds: Set<number>;
@@ -417,13 +458,32 @@ export function canRecoverShadowBackendId(
   return true;
 }
 
+export function parseShadowProbeResult(callRes: {
+  result?: { type?: string; value?: unknown };
+  exceptionDetails?: unknown;
+} | undefined): ShadowProbeResult {
+  if (!callRes || callRes.exceptionDetails) return { visible: false };
+  if (callRes.result?.type === "undefined") return { visible: false };
+  const val = callRes.result?.value;
+  if (typeof val === "boolean") {
+    return { visible: val };
+  }
+  if (val && typeof val === "object" && "visible" in val) {
+    const rec = val as { visible?: unknown; modalSearchIncomplete?: unknown };
+    if (typeof rec.visible !== "boolean") return { visible: false };
+    if (rec.visible && rec.modalSearchIncomplete === true) {
+      return { visible: true, modalSearchIncomplete: true };
+    }
+    return { visible: rec.visible };
+  }
+  return { visible: false };
+}
+
 export function isShadowProbeResultVisible(callRes: {
   result?: { type?: string; value?: unknown };
   exceptionDetails?: unknown;
 } | undefined): boolean {
-  if (!callRes || callRes.exceptionDetails) return false;
-  if (callRes.result?.type === "undefined") return false;
-  return callRes.result?.value === true;
+  return parseShadowProbeResult(callRes).visible;
 }
 
 export function orderShadowCandidates<T extends { inModalSubtree?: boolean }>(
@@ -464,42 +524,47 @@ export function shouldEmitNonRefShadowRole(
 
 const KNOWN_ICON_LIGATURES = new Set<string>([
   "delete",
+  "delete_outline",
+  "delete_forever",
   "close",
+  "clear",
+  "cancel",
   "more_vert",
   "more_horiz",
   "add",
+  "remove",
   "edit",
   "menu",
   "check",
-  "clear",
   "refresh",
   "search",
+  "settings",
   "arrow_back",
   "arrow_forward",
   "expand_more",
   "expand_less",
   "chevron_left",
   "chevron_right",
-  "cancel",
-  "done",
+  "open_in_new",
+  "content_copy",
+  "download",
+  "upload",
+  "visibility",
+  "visibility_off",
+  "help",
   "info",
   "warning",
   "error",
-  "settings",
-  "copy",
-  "content_copy",
-  "visibility",
-  "visibility_off",
-  "play_arrow",
+  "trash",
   "stop",
+  "play_arrow",
   "pause",
 ]);
 
 export function isGenericIconLigatureText(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed === "") return true;
-  if (KNOWN_ICON_LIGATURES.has(trimmed)) return true;
-  return /^[a-z0-9_]{1,32}$/.test(trimmed);
+  return KNOWN_ICON_LIGATURES.has(trimmed);
 }
 
 /**
@@ -665,6 +730,7 @@ export function hasOwnButtonLabel(
   attrs?: Record<string, string>,
   scopeNodesById?: ReadonlyMap<string, ShadowDomNodeLike>,
   hostLightChildren?: ReadonlyArray<ShadowDomNodeLike>,
+  slotOwnershipMap?: SlotOwnershipMap,
 ): boolean {
   const resolvedAttrs = attrs ?? parseRawAttrs(node.attributes);
   if (firstNonEmptyTrimmed(resolvedAttrs["aria-label"], resolvedAttrs.title) !== "") {
@@ -676,15 +742,92 @@ export function hasOwnButtonLabel(
     const text = extractAriaLabelledByText(node, {
       scopeNodesById,
       hostLightChildren,
+      slotOwnershipMap,
     });
     if (text !== "") return true;
   }
   return false;
 }
 
-function collectScopeNodesById(root: ShadowDomNodeLike): Map<string, ShadowDomNodeLike> {
+export interface ShadowScopeInfo {
+  readonly byId: Map<string, ShadowDomNodeLike>;
+  readonly excludedIds: Set<string>;
+}
+
+function collectScopeInfo(root: ShadowDomNodeLike): ShadowScopeInfo {
   const byId = new Map<string, ShadowDomNodeLike>();
+  const excludedIds = new Set<string>();
+  const walk = (node: ShadowDomNodeLike, inExcludedSubtree: boolean): void => {
+    const attrs = parseRawAttrs(node.attributes);
+    const tag = (node.nodeName ?? "").toUpperCase();
+    const isNonRendered = tag !== "" && NON_RENDERED_TEXT_TAGS.has(tag);
+    const isExcluded =
+      inExcludedSubtree ||
+      (tag !== "" && (isOverlayAttrs(tag, attrs) || isSensitiveInputAttrs(tag, attrs)));
+    const id = attrs.id?.trim();
+    if (isExcluded) {
+      if (id) excludedIds.add(id);
+      if (node.children) {
+        for (const child of node.children) {
+          walk(child, true);
+        }
+      }
+      return;
+    }
+    if (isNonRendered) {
+      return;
+    }
+    if (id && !byId.has(id)) {
+      byId.set(id, node);
+    }
+    if (node.children) {
+      for (const child of node.children) {
+        walk(child, false);
+      }
+    }
+  };
+  walk(root, false);
+  return { byId, excludedIds };
+}
+
+export function buildShadowScopeInfo(shadowRoot: ShadowDomNodeLike): ShadowScopeInfo {
+  return collectScopeInfo(shadowRoot);
+}
+
+export function buildShadowScopeNodesMap(shadowRoot: ShadowDomNodeLike): Map<string, ShadowDomNodeLike> {
+  return collectScopeInfo(shadowRoot).byId;
+}
+
+export function referencesExcludedLabelId(
+  attrs: Record<string, string> | undefined,
+  excludedIds: ReadonlySet<string> | undefined,
+): boolean {
+  if (!attrs || !excludedIds || excludedIds.size === 0) return false;
+  const labelledBy = attrs["aria-labelledby"]?.trim();
+  if (!labelledBy) return false;
+  for (const id of labelledBy.split(/\s+/)) {
+    if (id && excludedIds.has(id)) return true;
+  }
+  return false;
+}
+
+/**
+ * Computes an immutable per-shadow-root slot-ownership map ONCE in DOM tree
+ * order. The first matching `<slot>` owns each light-DOM child (ignoring
+ * comment nodes and deduplicating cloned light nodes by `nodeId`).
+ */
+export function buildShadowSlotOwnershipMap(
+  shadowRoot: ShadowDomNodeLike,
+  hostLightChildren: ReadonlyArray<ShadowDomNodeLike>,
+): SlotOwnershipMap {
+  const ownership = new Map<ShadowDomNodeLike, ShadowDomNodeLike[]>();
+  const claimedNodes = new Set<ShadowDomNodeLike>();
+  const claimedNodeIds = new Set<number>();
+  const visited = new Set<ShadowDomNodeLike>();
+
   const walk = (node: ShadowDomNodeLike): void => {
+    if (visited.has(node)) return;
+    visited.add(node);
     const attrs = parseRawAttrs(node.attributes);
     const tag = (node.nodeName ?? "").toUpperCase();
     if (
@@ -695,9 +838,30 @@ function collectScopeNodesById(root: ShadowDomNodeLike): Map<string, ShadowDomNo
     ) {
       return;
     }
-    const id = attrs.id?.trim();
-    if (id && !byId.has(id)) {
-      byId.set(id, node);
+    if (tag === "SLOT") {
+      const slotName = (attrs.name ?? "").trim();
+      const assigned: ShadowDomNodeLike[] = [];
+      for (const lightChild of hostLightChildren) {
+        if (lightChild.nodeType === 8) continue;
+        if (claimedNodes.has(lightChild)) continue;
+        if (
+          typeof lightChild.nodeId === "number" &&
+          lightChild.nodeId > 0 &&
+          claimedNodeIds.has(lightChild.nodeId)
+        ) {
+          continue;
+        }
+        const lAttrs = parseRawAttrs(lightChild.attributes);
+        const targetSlot = (lAttrs.slot ?? "").trim();
+        if (targetSlot === slotName) {
+          claimedNodes.add(lightChild);
+          if (typeof lightChild.nodeId === "number" && lightChild.nodeId > 0) {
+            claimedNodeIds.add(lightChild.nodeId);
+          }
+          assigned.push(lightChild);
+        }
+      }
+      ownership.set(node, assigned);
     }
     if (node.children) {
       for (const child of node.children) {
@@ -705,21 +869,17 @@ function collectScopeNodesById(root: ShadowDomNodeLike): Map<string, ShadowDomNo
       }
     }
   };
-  walk(root);
-  return byId;
-}
 
-export function buildShadowScopeNodesMap(shadowRoot: ShadowDomNodeLike): Map<string, ShadowDomNodeLike> {
-  return collectScopeNodesById(shadowRoot);
+  walk(shadowRoot);
+  return ownership;
 }
 
 export interface ExtractCdpTextOptions {
   scopeNodesById?: ReadonlyMap<string, ShadowDomNodeLike>;
   hostLightChildren?: ReadonlyArray<ShadowDomNodeLike>;
+  slotOwnershipMap?: SlotOwnershipMap;
   visitedLabelIds?: Set<string>;
   visitedNodes?: Set<ShadowDomNodeLike>;
-  consumedSlotNodes?: Set<ShadowDomNodeLike>;
-  consumedSlotNodeIds?: Set<number>;
 }
 
 /**
@@ -737,8 +897,6 @@ export function extractAriaLabelledByText(
 
   const visitedNodes = options?.visitedNodes ?? new Set<ShadowDomNodeLike>();
   const visitedLabelIds = options?.visitedLabelIds ?? new Set<string>();
-  const consumedSlotNodes = options?.consumedSlotNodes ?? new Set<ShadowDomNodeLike>();
-  const consumedSlotNodeIds = options?.consumedSlotNodeIds ?? new Set<number>();
   visitedNodes.add(node);
 
   const parts: string[] = [];
@@ -750,10 +908,9 @@ export function extractAriaLabelledByText(
       const label = extractCdpNodeText(target, {
         scopeNodesById: scopeMap,
         hostLightChildren: options?.hostLightChildren,
+        slotOwnershipMap: options?.slotOwnershipMap,
         visitedLabelIds,
         visitedNodes,
-        consumedSlotNodes,
-        consumedSlotNodeIds,
       });
       if (label) parts.push(label);
     }
@@ -762,12 +919,12 @@ export function extractAriaLabelledByText(
 }
 
 /**
- * Reconstructs accessible text from a CDP `CdpDomNode` with explicit slot
- * assignment (named/default slots, text nodes, ignoring comment nodes,
- * fallback only when zero assigned, nested/duplicate slot names without
- * duplication by object or nodeId, skipping unassigned light-DOM children),
- * skipping non-rendered tags, cycle-safe tree-scoped `aria-labelledby`,
- * and overlay/sensitive exclusion.
+ * Reconstructs accessible text from a CDP `CdpDomNode` with immutable
+ * per-shadow-root slot ownership (named/default slots, text nodes, ignoring
+ * comment nodes, fallback only when zero assigned, nested/duplicate slot names
+ * without duplication by object or nodeId, skipping unassigned light-DOM
+ * children), skipping non-rendered tags, cycle-safe tree-scoped
+ * `aria-labelledby`, and overlay/sensitive exclusion.
  */
 export function extractCdpNodeText(
   node: ShadowDomNodeLike,
@@ -775,8 +932,11 @@ export function extractCdpNodeText(
 ): string {
   const visitedNodes = options?.visitedNodes ?? new Set<ShadowDomNodeLike>();
   const visitedLabelIds = options?.visitedLabelIds ?? new Set<string>();
-  const consumedSlotNodes = options?.consumedSlotNodes ?? new Set<ShadowDomNodeLike>();
-  const consumedSlotNodeIds = options?.consumedSlotNodeIds ?? new Set<number>();
+  const slotOwnershipMap =
+    options?.slotOwnershipMap ??
+    (options?.hostLightChildren
+      ? buildShadowSlotOwnershipMap(node, options.hostLightChildren)
+      : undefined);
   if (visitedNodes.has(node)) return "";
   visitedNodes.add(node);
 
@@ -813,10 +973,9 @@ export function extractCdpNodeText(
         const label = extractCdpNodeText(target, {
           scopeNodesById: scopeMap,
           hostLightChildren: options?.hostLightChildren,
+          slotOwnershipMap,
           visitedLabelIds,
           visitedNodes,
-          consumedSlotNodes,
-          consumedSlotNodeIds,
         });
         if (label) parts.push(label);
       }
@@ -830,8 +989,7 @@ export function extractCdpNodeText(
     items: ReadonlyArray<ShadowDomNodeLike> | undefined,
     listScopeMap: ReadonlyMap<string, ShadowDomNodeLike> | undefined,
     listHostLight: ReadonlyArray<ShadowDomNodeLike> | undefined,
-    listConsumed: Set<ShadowDomNodeLike>,
-    listConsumedIds: Set<number>,
+    listSlotMap: SlotOwnershipMap | undefined,
   ): string => {
     if (!items || items.length === 0) return "";
     let out = "";
@@ -839,10 +997,9 @@ export function extractCdpNodeText(
       const piece = extractCdpNodeText(child, {
         scopeNodesById: listScopeMap,
         hostLightChildren: listHostLight,
+        slotOwnershipMap: listSlotMap,
         visitedLabelIds,
         visitedNodes,
-        consumedSlotNodes: listConsumed,
-        consumedSlotNodeIds: listConsumedIds,
       });
       if (piece) {
         out += out.length > 0 && !/\s$/.test(out) && !/^\s/.test(piece) ? ` ${piece}` : piece;
@@ -852,47 +1009,28 @@ export function extractCdpNodeText(
   };
 
   if (tag === "SLOT") {
-    const slotName = (attrs.name ?? "").trim();
-    const assigned: ShadowDomNodeLike[] = [];
-    const lightPool = options?.hostLightChildren ?? [];
-    for (const lightChild of lightPool) {
-      // Ignore comment nodes so comment-only light children never suppress slot fallback.
-      if (lightChild.nodeType === 8) continue;
-      if (consumedSlotNodes.has(lightChild)) continue;
-      if (typeof lightChild.nodeId === "number" && lightChild.nodeId > 0 && consumedSlotNodeIds.has(lightChild.nodeId)) {
-        continue;
-      }
-      const lAttrs = parseRawAttrs(lightChild.attributes);
-      const targetSlot = (lAttrs.slot ?? "").trim();
-      if (targetSlot === slotName) {
-        consumedSlotNodes.add(lightChild);
-        if (typeof lightChild.nodeId === "number" && lightChild.nodeId > 0) {
-          consumedSlotNodeIds.add(lightChild.nodeId);
-        }
-        assigned.push(lightChild);
-      }
-    }
-    if (assigned.length > 0) {
-      return extractList(assigned, scopeMap, options?.hostLightChildren, consumedSlotNodes, consumedSlotNodeIds)
+    const assigned = slotOwnershipMap?.get(node);
+    if (assigned && assigned.length > 0) {
+      return extractList(assigned, scopeMap, options?.hostLightChildren, slotOwnershipMap)
         .replace(/\s+/g, " ")
         .trim();
     }
-    return extractList(node.children, scopeMap, options?.hostLightChildren, consumedSlotNodes, consumedSlotNodeIds)
+    return extractList(node.children, scopeMap, options?.hostLightChildren, slotOwnershipMap)
       .replace(/\s+/g, " ")
       .trim();
   }
 
   const openShadow = node.shadowRoots?.find((sr) => sr.shadowRootType === "open");
   if (openShadow) {
-    const innerScope = collectScopeNodesById(openShadow);
-    const innerConsumed = new Set<ShadowDomNodeLike>();
-    const innerConsumedIds = new Set<number>();
-    return extractList(openShadow.children, innerScope, node.children ?? [], innerConsumed, innerConsumedIds)
+    const innerScope = collectScopeInfo(openShadow).byId;
+    const innerHostLight = node.children ?? [];
+    const innerSlotMap = buildShadowSlotOwnershipMap(openShadow, innerHostLight);
+    return extractList(openShadow.children, innerScope, innerHostLight, innerSlotMap)
       .replace(/\s+/g, " ")
       .trim();
   }
 
-  return extractList(node.children, scopeMap, options?.hostLightChildren, consumedSlotNodes, consumedSlotNodeIds)
+  return extractList(node.children, scopeMap, options?.hostLightChildren, slotOwnershipMap)
     .replace(/\s+/g, " ")
     .trim();
 }

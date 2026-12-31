@@ -57,6 +57,8 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
     var discoveryIncomplete = false;
     var modalDiscoveryComplete = true;
     var didQuietRescan = false;
+    var batchOverflowWave = 0;
+    var rescannedOverflowWave = 0;
     var obsOpts = {
       subtree: true,
       childList: true,
@@ -368,6 +370,7 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
             }
             if (batchState.hitNodeCap) {
               batchOverflow = true;
+              batchOverflowWave += 1;
             }
           }
         }
@@ -384,10 +387,27 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
       quietTimer = setTimeout(function() {
         quietTimer = null;
         if (done) return;
-        if (!didQuietRescan) {
+        if (!didQuietRescan || (batchOverflow && rescannedOverflowWave !== batchOverflowWave)) {
+          var wasBatchOverflow = batchOverflow;
+          var rescanWave = batchOverflowWave;
           didQuietRescan = true;
+          if (wasBatchOverflow) {
+            rescannedOverflowWave = rescanWave;
+          }
           var newlyAttached = discoverRoots();
           if (done) return;
+          if (
+            wasBatchOverflow &&
+            batchOverflowWave === rescanWave &&
+            !nodeOverflow &&
+            !rootOverflow &&
+            !depthOverflow &&
+            !modalTruncated &&
+            !discoveryIncomplete
+          ) {
+            batchOverflow = false;
+            updateModalDiscoveryComplete();
+          }
           if (newlyAttached > 0) {
             scheduleQuiet();
             return;

@@ -6,7 +6,9 @@ import {
   MAX_SHADOW_PROBE_MS,
   VISIBILITY_PROBE_FUNCTION,
   buildShadowCoverageSets,
+  buildShadowScopeInfo,
   buildShadowScopeNodesMap,
+  buildShadowSlotOwnershipMap,
   canRecoverShadowBackendId,
   createSessionShadowCache,
   extractCdpNodeText,
@@ -19,9 +21,12 @@ import {
   isGenericIconLigatureText,
   isShadowProbeResultVisible,
   orderShadowCandidates,
+  parseShadowProbeResult,
+  referencesExcludedLabelId,
   resolveInheritedHostButtonLabel,
   shouldEmitNonRefShadowRole,
   shouldMarkSkippedAxBackendId,
+  type ShadowProbeResult,
 } from "../snapshot-open-shadow.js";
 
 describe("snapshot-open-shadow", () => {
@@ -39,6 +44,21 @@ describe("snapshot-open-shadow", () => {
     expect(isShadowProbeResultVisible({ result: { type: "string", value: "true" } })).toBe(false);
     expect(isShadowProbeResultVisible({ result: { value: true }, exceptionDetails: {} })).toBe(false);
     expect(isShadowProbeResultVisible(undefined)).toBe(false);
+
+    expect(parseShadowProbeResult({ result: { type: "boolean", value: true } })).toEqual({ visible: true });
+    expect(parseShadowProbeResult({ result: { type: "boolean", value: false } })).toEqual({ visible: false });
+    expect(parseShadowProbeResult({ result: { type: "object", value: { visible: true, modalSearchIncomplete: true } } })).toEqual({
+      visible: true,
+      modalSearchIncomplete: true,
+    });
+    expect(parseShadowProbeResult({ result: { type: "object", value: { visible: false, modalSearchIncomplete: true } } })).toEqual({
+      visible: false,
+    });
+    expect(parseShadowProbeResult({ result: { type: "object", value: { visible: "true" } } })).toEqual({
+      visible: false,
+    });
+    expect(parseShadowProbeResult({ result: { type: "undefined" } })).toEqual({ visible: false });
+    expect(parseShadowProbeResult(undefined)).toEqual({ visible: false });
   });
 
   it("enforces strict fail-closed allow-list in shouldMarkSkippedAxBackendId", () => {
@@ -386,11 +406,11 @@ describe("snapshot-open-shadow", () => {
   });
 
   it("handles VISIBILITY_PROBE_FUNCTION 256-step cap fail-closed and recursive open-shadow modal dialogs", () => {
-    const runProbe = (target: unknown, mockDocument?: unknown): boolean =>
+    const runProbe = (target: unknown, mockDocument?: unknown): ShadowProbeResult =>
       vm.runInNewContext(`(${VISIBILITY_PROBE_FUNCTION}).call(target)`, {
         target,
         document: mockDocument,
-      }) as boolean;
+      }) as ShadowProbeResult;
 
     // 1. Ancestor loop past 256 steps fails closed.
     let deepRoot: { nodeType: number; parentNode: unknown; inert: boolean; getAttribute: () => null } = {
@@ -410,7 +430,7 @@ describe("snapshot-open-shadow", () => {
       deepRoot.parentNode = parent;
       deepRoot = parent;
     }
-    expect(runProbe(leaf)).toBe(false);
+    expect(runProbe(leaf)).toEqual({ visible: false });
 
     // 2. Shadow-hosted modal + light-DOM modal beneath shadow modal: accept nodes inside either modal, reject background.
     const lightModal = { nodeType: 1, parentNode: null as unknown, inert: false, getAttribute: () => null };
@@ -448,9 +468,9 @@ describe("snapshot-open-shadow", () => {
     host.parentNode = mockDoc;
     bgBtn.parentNode = mockDoc;
 
-    expect(runProbe(shadowModalBtn, mockDoc)).toBe(true);
-    expect(runProbe(lightModalBtn, mockDoc)).toBe(true);
-    expect(runProbe(bgBtn, mockDoc)).toBe(false);
+    expect(runProbe(shadowModalBtn, mockDoc)).toEqual({ visible: true });
+    expect(runProbe(lightModalBtn, mockDoc)).toEqual({ visible: true });
+    expect(runProbe(bgBtn, mockDoc)).toEqual({ visible: false });
   });
 
   it("provides firstNonEmptyTrimmed, findUnambiguousInnerButton, and hasOwnButtonLabel helpers", () => {
@@ -514,11 +534,16 @@ describe("snapshot-open-shadow", () => {
     expect(findIconButtonHostTarget(lightIconHost)).toBe(lightIconBtn);
     expect(isCustomButtonHostWithInnerButton(lightIconHost)).toBe(true);
     expect(isGenericIconLigatureText("delete")).toBe(true);
+    expect(isGenericIconLigatureText("delete_forever")).toBe(true);
     expect(isGenericIconLigatureText("more_vert")).toBe(true);
+    expect(isGenericIconLigatureText("pause")).toBe(true);
     expect(isGenericIconLigatureText("")).toBe(true);
+    expect(isGenericIconLigatureText("pay")).toBe(false);
+    expect(isGenericIconLigatureText("save")).toBe(false);
     expect(isGenericIconLigatureText("Cancel")).toBe(false);
     expect(isGenericIconLigatureText("Remove profile")).toBe(false);
     expect(resolveInheritedHostButtonLabel("Terminate scratchpad", "delete")).toBe("Terminate scratchpad");
+    expect(resolveInheritedHostButtonLabel("Cancel order", "pay")).toBeNull();
     expect(resolveInheritedHostButtonLabel("Terminate scratchpad", "Cancel")).toBeNull();
     expect(resolveInheritedHostButtonLabel("Terminate scratchpad", "Remove profile")).toBeNull();
 
@@ -578,19 +603,24 @@ describe("snapshot-open-shadow", () => {
         },
       ],
     };
-    const scopeMap = buildShadowScopeNodesMap(sensRoot);
-    expect(scopeMap.has("opt1")).toBe(false);
-    expect(scopeMap.has("ov1")).toBe(false);
+    const scopeInfo = buildShadowScopeInfo(sensRoot);
+    expect(scopeInfo.byId.has("opt1")).toBe(false);
+    expect(scopeInfo.byId.has("ov1")).toBe(false);
+    expect(scopeInfo.excludedIds.has("opt1")).toBe(true);
+    expect(scopeInfo.excludedIds.has("ov1")).toBe(true);
+    expect(referencesExcludedLabelId({ "aria-labelledby": "opt1" }, scopeInfo.excludedIds)).toBe(true);
+    expect(referencesExcludedLabelId({ "aria-labelledby": "safe ov1" }, scopeInfo.excludedIds)).toBe(true);
+    expect(referencesExcludedLabelId({ "aria-labelledby": "safe" }, scopeInfo.excludedIds)).toBe(false);
     expect(
-      extractAriaLabelledByText(sensRoot.children[2]!, { scopeNodesById: scopeMap }),
+      extractAriaLabelledByText(sensRoot.children[2]!, { scopeNodesById: scopeInfo.byId }),
     ).toBe("");
 
-    // 3. VISIBILITY_PROBE_FUNCTION tail-backward scan & fail-closed on >2048 elements or >64 roots.
-    const runProbe = (target: unknown, mockDocument?: unknown): boolean =>
+    // 3. VISIBILITY_PROBE_FUNCTION tail-backward scan, large no-modal pages, and modalSearchIncomplete.
+    const runProbe = (target: unknown, mockDocument?: unknown): ShadowProbeResult =>
       vm.runInNewContext(`(${VISIBILITY_PROBE_FUNCTION}).call(target)`, {
         target,
         document: mockDocument,
-      }) as boolean;
+      }) as ShadowProbeResult;
 
     const accessOrder: number[] = [];
     const earlyHost = {
@@ -620,34 +650,50 @@ describe("snapshot-open-shadow", () => {
       querySelectorAll: (sel: string) => (sel === "*" ? [earlyHost, lateModalHost] : []),
     };
     probeBtn.parentNode = orderDoc;
-    expect(runProbe(probeBtn, orderDoc)).toBe(true);
+    expect(runProbe(probeBtn, orderDoc)).toEqual({ visible: true });
     expect(accessOrder).toEqual([1, 0]);
 
-    // >2048 elements fails closed.
-    const hugeEls = Array.from({ length: 2049 }, () => ({ shadowRoot: null }));
+    // 3,000 elements + 100 shadow roots with NO modal returns visible: true (complete).
+    const largeEls = Array.from({ length: 3000 }, (_, i) => ({
+      shadowRoot:
+        i < 100
+          ? {
+              nodeType: 11,
+              querySelectorAll: () => [],
+            }
+          : null,
+    }));
+    const largeNoModalDoc = {
+      nodeType: 9,
+      parentNode: null,
+      querySelectorAll: (sel: string) => (sel === "*" ? largeEls : []),
+    };
+    expect(runProbe(probeBtn, largeNoModalDoc)).toEqual({ visible: true });
+
+    // >50,000 elements with NO modal keeps visible: true and flags modalSearchIncomplete: true.
+    const hugeEls = Array.from({ length: 50001 }, () => ({ shadowRoot: null }));
     const hugeDoc = {
       nodeType: 9,
       parentNode: null,
       querySelectorAll: (sel: string) => (sel === "*" ? hugeEls : []),
     };
-    expect(runProbe(probeBtn, hugeDoc)).toBe(false);
+    expect(runProbe(probeBtn, hugeDoc)).toEqual({ visible: true, modalSearchIncomplete: true });
 
-    // >64 shadow roots fails closed.
-    const manyHosts = Array.from({ length: 65 }, () => {
-      const sr = {
+    // >512 shadow roots with NO modal keeps visible: true and flags modalSearchIncomplete: true.
+    const manyHosts = Array.from({ length: 513 }, () => ({
+      shadowRoot: {
         nodeType: 11,
         querySelectorAll: () => [],
-      };
-      return { shadowRoot: sr };
-    });
+      },
+    }));
     const manyRootsDoc = {
       nodeType: 9,
       parentNode: null,
       querySelectorAll: (sel: string) => (sel === "*" ? manyHosts : []),
     };
-    expect(runProbe(probeBtn, manyRootsDoc)).toBe(false);
+    expect(runProbe(probeBtn, manyRootsDoc)).toEqual({ visible: true, modalSearchIncomplete: true });
 
-    // 4. Duplicate named slot consumed across sibling extractions when sharing sets.
+    // 4. Immutable per-shadow-root slot ownership map prevents parent consumption & sibling shift.
     const lightAssigned = {
       nodeId: 401,
       nodeType: 1,
@@ -659,6 +705,7 @@ describe("snapshot-open-shadow", () => {
       nodeId: 403,
       nodeType: 1,
       nodeName: "BUTTON",
+      attributes: ["aria-label", "Explicit First"],
       children: [
         { nodeId: 404, nodeType: 1, nodeName: "SLOT", attributes: ["name", "x"], children: [{ nodeId: 405, nodeType: 3, nodeValue: "Fallback 1" }] },
       ],
@@ -671,13 +718,39 @@ describe("snapshot-open-shadow", () => {
         { nodeId: 407, nodeType: 1, nodeName: "SLOT", attributes: ["name", "x"], children: [{ nodeId: 408, nodeType: 3, nodeValue: "Fallback 2" }] },
       ],
     };
-    const consumedNodes = new Set<typeof lightAssigned>();
-    const consumedNodeIds = new Set<number>();
-    expect(
-      extractCdpNodeText(sibBtn1, { hostLightChildren: [lightAssigned], consumedSlotNodes: consumedNodes, consumedSlotNodeIds: consumedNodeIds }),
-    ).toBe("Assigned");
-    expect(
-      extractCdpNodeText(sibBtn2, { hostLightChildren: [lightAssigned], consumedSlotNodes: consumedNodes, consumedSlotNodeIds: consumedNodeIds }),
-    ).toBe("Fallback 2");
+    const sibRoot = {
+      nodeId: 400,
+      nodeType: 11,
+      shadowRootType: "open",
+      children: [sibBtn1, sibBtn2],
+    };
+    const sibSlotMap = buildShadowSlotOwnershipMap(sibRoot, [lightAssigned]);
+    // Even if sibBtn1 is skipped (explicitly labeled), sibBtn2 still gets Fallback 2.
+    expect(extractCdpNodeText(sibBtn2, { hostLightChildren: [lightAssigned], slotOwnershipMap: sibSlotMap })).toBe("Fallback 2");
+    expect(extractCdpNodeText(sibBtn1, { hostLightChildren: [lightAssigned], slotOwnershipMap: sibSlotMap })).toBe("Assigned");
+
+    // Parent <dialog> reading its name does NOT steal child <button>'s slotted text.
+    const confirmLight = { nodeId: 420, nodeType: 3, nodeValue: "Confirm" };
+    const confirmBtn = {
+      nodeId: 421,
+      nodeType: 1,
+      nodeName: "BUTTON",
+      children: [{ nodeId: 422, nodeType: 1, nodeName: "SLOT", children: [] }],
+    };
+    const dialogEl = {
+      nodeId: 423,
+      nodeType: 1,
+      nodeName: "DIALOG",
+      children: [confirmBtn],
+    };
+    const dialogRoot = {
+      nodeId: 424,
+      nodeType: 11,
+      shadowRootType: "open",
+      children: [dialogEl],
+    };
+    const dialogSlotMap = buildShadowSlotOwnershipMap(dialogRoot, [confirmLight]);
+    expect(extractCdpNodeText(dialogEl, { hostLightChildren: [confirmLight], slotOwnershipMap: dialogSlotMap })).toBe("Confirm");
+    expect(extractCdpNodeText(confirmBtn, { hostLightChildren: [confirmLight], slotOwnershipMap: dialogSlotMap })).toBe("Confirm");
   });
 });
