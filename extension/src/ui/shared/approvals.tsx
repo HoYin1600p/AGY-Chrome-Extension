@@ -251,7 +251,26 @@ export function ApprovalQueueSection({
   );
 }
 
-export function ApprovalSummarySection({ approvals }: { approvals: readonly PendingApproval[] }) {
+function formatApprovalSummaryDetail(item: PendingApproval): string {
+  const fileNames = item.fileNames ?? [];
+  if (fileNames.length > 0) {
+    const sizeLabel = typeof item.totalBytes === "number" ? ` (${formatBytes(item.totalBytes)})` : "";
+    return truncateText(`${fileNames.join(", ")}${sizeLabel}`, 64);
+  }
+  return truncateText(item.actionDescription || item.summary, 64);
+}
+
+export function ApprovalSummarySection({
+  approvals,
+  busyAction = null,
+  onApprove,
+  onReject,
+}: {
+  approvals: readonly PendingApproval[];
+  busyAction?: string | null;
+  onApprove?: (approvalId: string) => void;
+  onReject?: (approvalId: string) => void;
+}) {
   return (
     <section style={{ marginBottom: "10px" }}>
       <CountHeading title="Pending Approvals" count={approvals.length} activeTone="red" />
@@ -264,9 +283,9 @@ export function ApprovalSummarySection({ approvals }: { approvals: readonly Pend
               key={item.approvalId}
               style={{
                 fontSize: "11px",
-                padding: "5px 6px",
-                marginBottom: "4px",
-                borderRadius: "4px",
+                padding: "6px 7px",
+                marginBottom: "6px",
+                borderRadius: "6px",
                 background: "var(--agy-surface-alt)",
                 border: "1px solid var(--agy-border)",
               }}
@@ -274,7 +293,40 @@ export function ApprovalSummarySection({ approvals }: { approvals: readonly Pend
               <div style={{ fontWeight: 600 }}>
                 {item.commandName} · Tab {item.tabId}
               </div>
-              <div style={{ color: "var(--agy-text-subtle)" }}>{truncateText(item.origin || item.summary, 64)}</div>
+              <div style={{ color: "var(--agy-text-subtle)", wordBreak: "break-all" }}>
+                {truncateText(item.origin || item.summary, 64)}
+              </div>
+              <div style={{ color: "var(--agy-text-muted)", marginTop: "2px", wordBreak: "break-word" }}>
+                {formatApprovalSummaryDetail(item)}
+              </div>
+              {(onApprove || onReject) && (
+                <div style={{ display: "flex", gap: "6px", marginTop: "6px" }}>
+                  {onApprove && (
+                    <ActionButton
+                      tone="success"
+                      flex={1}
+                      padding="4px 8px"
+                      fontSize="11px"
+                      disabled={busyAction !== null}
+                      onClick={() => onApprove(item.approvalId)}
+                    >
+                      {busyAction === `approve-${item.approvalId}` ? "…" : "Approve"}
+                    </ActionButton>
+                  )}
+                  {onReject && (
+                    <ActionButton
+                      tone="dangerOutline"
+                      flex={1}
+                      padding="4px 8px"
+                      fontSize="11px"
+                      disabled={busyAction !== null}
+                      onClick={() => onReject(item.approvalId)}
+                    >
+                      {busyAction === `reject-${item.approvalId}` ? "…" : "Reject"}
+                    </ActionButton>
+                  )}
+                </div>
+              )}
             </li>
           ))}
         </ul>

@@ -153,7 +153,16 @@ function PopupApp() {
         </ActionButton>
       </div>
 
-      <ApprovalSummarySection approvals={state?.pendingApprovals ?? []} />
+      <ApprovalSummarySection
+        approvals={state?.pendingApprovals ?? []}
+        busyAction={busyAction}
+        onApprove={(approvalId) =>
+          void runAction(`approve-${approvalId}`, { type: "ui.approve", approvalId })
+        }
+        onReject={(approvalId) =>
+          void runAction(`reject-${approvalId}`, { type: "ui.reject", approvalId })
+        }
+      />
       <HandoffSummarySection handoffs={state?.openHandoffs ?? []} />
       <ControlledTabsSummarySection
         tabs={state?.controlledTabs ?? []}

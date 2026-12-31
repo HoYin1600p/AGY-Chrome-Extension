@@ -2234,6 +2234,64 @@ describe("TargetResolver", () => {
     resolver.dispose();
   });
 
+  it("omits redundant InlineTextBox children while keeping StaticText in snapshots", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return {
+          frameTree: {
+            frame: {
+              id: "root",
+              url: `${ORIGIN_A}/`,
+              securityOrigin: ORIGIN_A,
+            },
+          },
+        };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/`, title: "Inline Text Test" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return { root: { nodeId: 1, nodeType: 9, nodeName: "#document", children: [] } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              nodeId: "root-ax",
+              role: { value: "RootWebArea" },
+              name: { value: "Inline Text Test" },
+              frameId: "root",
+              childIds: ["st-1"],
+            },
+            {
+              nodeId: "st-1",
+              role: { value: "StaticText" },
+              name: { value: "Upload or Drag Image" },
+              frameId: "root",
+              childIds: ["itb-1"],
+            },
+            {
+              nodeId: "itb-1",
+              role: { value: "InlineTextBox" },
+              name: { value: "Upload or Drag Image" },
+              frameId: "root",
+              backendDOMNodeId: 808,
+            },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const { snapshot } = await resolver.captureSnapshot(56, "1");
+    expect(snapshot.content.content).toContain('StaticText "Upload or Drag Image"');
+    expect(snapshot.content.content).not.toContain("InlineTextBox");
+    expect(snapshot.nodeCount).toBe(2);
+    resolver.dispose();
+  });
+
   it("allows root about:blank tab while keeping OOPIF about:blank#frag redacted", async () => {
     const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
     const fake = createFakeCdpPort((target, method) => {

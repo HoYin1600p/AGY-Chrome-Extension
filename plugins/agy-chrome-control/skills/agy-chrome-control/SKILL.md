@@ -16,6 +16,12 @@ Use the `agy-chrome-control` MCP server to inspect and automate real Chromium-fa
 5. **Handle dialogs & human handoffs:** Clear JavaScript dialogs on the control lane with `browser_dialog` using `dialogGeneration`. Call `browser_request_human` for CAPTCHAs, sign-ins, 2FA, payments, or manual review steps.
 6. **Clean up:** Release leases with `browser_tab_release` (`closeTab: true` only when you opened a temporary tab that should be closed).
 
+### Fast-Path Automation Tips
+
+- Prefer `browser_snapshot({ interactiveOnly: true })` when clicking or navigating so snapshots stay small and inline (avoiding large offloaded outputs and extra turns).
+- Use `browser_fill_form` to fill multiple form fields and submit in a single call instead of separate `browser_type` + `browser_click` turns.
+- Reserve `browser_screenshot` for visual verification or unlabeled-icon disambiguation rather than calling it after every routine click.
+
 ## Multi-Profile Selection
 
 - Every tool accepts optional `profileId` to target a specific Chrome profile.

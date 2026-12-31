@@ -5057,6 +5057,10 @@ export class TargetResolver implements ActionTargetResolverPort {
           const shouldSkipSelf = axNode.ignored === true || (isHidden && !includeHidden);
           const backendNodeId =
             typeof axNode.backendDOMNodeId === "number" ? axNode.backendDOMNodeId : null;
+          if (role === "InlineTextBox") {
+            if (backendNodeId !== null) seenBackendIds.add(backendNodeId);
+            return;
+          }
           const domMatch = backendNodeId !== null ? domByBackendId.get(backendNodeId) : undefined;
           if (domMatch && (domMatch.inOverlay || isOverlayElement(domMatch.nodeName, domMatch.attributes))) {
             markSubtreeBackendIds(axNode);
