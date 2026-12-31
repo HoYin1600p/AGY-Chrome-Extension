@@ -45,6 +45,38 @@ See [Architecture](docs/ARCHITECTURE.md#5-mcp-tool-surface-23-orthogonal-tools) 
 
 **v0.1.5 — Feature Complete:** Release binaries are CI-built for **Windows, macOS, and Linux (`x64` & `arm64`)** alongside the Manifest V3 TypeScript extension (pinned unpacked ID `pjblccmdlblnnnffhjndmfibbllafhel`), the `agy-chrome-control` Antigravity plugin bundle, and 23 MCP tools over OS-private authenticated IPC. Live Chrome for Testing 154 E2E (**44/44**) is verified on **Windows x64** (Checks 45–47 syntax-verified pending live CfT run); macOS and Linux live runtime testing is follow-up/community verification.
 
+## Feedback, Issue Reports & Pull Requests
+
+Bug reports, compatibility notes (especially macOS, Linux, and Chromium-family browsers), snapshot/performance suggestions, and pull requests are welcome — from both users and their agents.
+
+- **Report a bug or suggest an improvement:** [Open an issue](https://github.com/HoYin1600p/AGY-Chrome-Extension/issues/new/choose)
+- **Contribute a fix or enhancement:** [Open a pull request](https://github.com/HoYin1600p/AGY-Chrome-Extension/pulls)
+
+### What to Include in an Issue (Humans & Agents)
+
+- `agy-chrome --version` and loaded extension version (`browser_status.profiles[].extensionVersion`)
+- OS / architecture and browser name + version (e.g. Chrome, Brave, Edge, Chromium, Chrome for Testing)
+- Sanitized `agy-chrome doctor --json` output (for connection, install, or Native Messaging issues)
+- Exact MCP tool name, sanitized parameters, and observed `error.code`, `outcome`, or `snapshotSkippedReason`
+- Minimal reproduction steps — and for snapshot pruning or budget suggestions, anonymized AX/DOM structure and before/after byte or node counts
+- **Privacy reminder:** Never paste cookies, tokens, passwords, session handles, `resumeCredential` values, or private local file paths/names into issues or PRs.
+
+### Opening a Pull Request
+
+Keep changes focused, preserve the invariants in [SECURITY.md](docs/SECURITY.md) (human-only authority, zero TCP ports, URL-policy validation, and the 23-tool MCP surface unless agreed in an issue), and run the local checks before opening a PR:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+npm run codegen:check
+npm run ext:typecheck
+npm run ext:lint
+npm run ext:test
+npm run verify:contracts
+npm run verify:plugin
+```
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
