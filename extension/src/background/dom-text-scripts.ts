@@ -147,7 +147,9 @@ const SHARED_FLAT_DOM_HELPERS = `
     if (!root) return { text: "", overflow: false };
     var rootTag = String(root.tagName || root.nodeName || "").toUpperCase();
     if (isOverlayEl(root)) return { text: "", overflow: false };
-    if (isSensitiveControl(root)) return { text: redactedToken, overflow: false };
+    if (isSensitiveControl(root)) {
+      return { text: treatAsTargetedNode ? redactedToken : "", overflow: false };
+    }
     if (treatAsTargetedNode && (rootTag === "INPUT" || rootTag === "TEXTAREA" || rootTag === "SELECT")) {
       var ctrlText =
         typeof root.innerText === "string" && root.innerText.length > 0
@@ -157,18 +159,97 @@ const SHARED_FLAT_DOM_HELPERS = `
     }
     if (!root.childNodes && !getOpenShadowRoot(root)) {
       var fallbackText =
-        typeof root.innerText === "string" && root.innerText.length > 0
+        typeof root.innerText === "string"
           ? root.innerText
           : (root.textContent || "");
       return { text: fallbackText, overflow: false };
     }
 
     var startMs = nowMs();
+    var markNodes = 0;
+    var markOverflow = false;
+    var rootNeedsWalk = false;
+    var noNative = new Set();
+    var markVisited = new Set();
+    var parentOf = new Map();
+    var stack = [root];
+
+    function markNoNative(node) {
+      rootNeedsWalk = true;
+      var cur = node;
+      while (cur && !noNative.has(cur)) {
+        noNative.add(cur);
+        cur = parentOf.get(cur);
+      }
+    }
+
+    function pushMarkChildren(nodes, parent) {
+      if (!nodes) return;
+      for (var i = nodes.length - 1; i >= 0; i--) {
+        var child = nodes[i];
+        if (!child) continue;
+        var ct = child.nodeType;
+        if (ct !== 1 && ct !== 11 && ct !== 9) continue;
+        if (markVisited.has(child)) continue;
+        if (!parentOf.has(child)) parentOf.set(child, parent);
+        stack.push(child);
+      }
+    }
+
+    while (stack.length > 0) {
+      var mNode = stack.pop();
+      if (!mNode || markVisited.has(mNode)) continue;
+      markNodes++;
+      if (markNodes > MAX_NODES || nowMs() - startMs >= MAX_MS) {
+        markOverflow = true;
+        break;
+      }
+      markVisited.add(mNode);
+
+      var mType = mNode.nodeType;
+      if (mType !== 1 && mType !== 11 && mType !== 9) continue;
+
+      if (mType === 1) {
+        var mTag = String(mNode.tagName || mNode.nodeName || "").toUpperCase();
+        if (isOverlayEl(mNode)) {
+          markNoNative(mNode);
+          continue;
+        }
+        if (isSensitiveControl(mNode) || mTag === "INPUT" || mTag === "TEXTAREA") {
+          continue;
+        }
+        var mStyle = readStyle(mNode);
+        if (isUnrenderedEl(mNode, mTag, mStyle)) {
+          continue;
+        }
+        var mSr = getOpenShadowRoot(mNode);
+        if (mSr) {
+          markNoNative(mNode);
+          pushMarkChildren(mSr.childNodes, mNode);
+        }
+        if (mTag === "SLOT") {
+          markNoNative(mNode);
+          var mAssigned = typeof mNode.assignedNodes === "function" ? mNode.assignedNodes() : null;
+          if (mAssigned && mAssigned.length > 0) {
+            pushMarkChildren(mAssigned, mNode);
+          }
+        }
+      }
+      pushMarkChildren(mNode.childNodes, mNode);
+    }
+
+    if (markOverflow) {
+      var overflowFallback =
+        typeof root.innerText === "string" ? root.innerText : (root.textContent || "");
+      return { text: overflowFallback, overflow: true };
+    }
+
+    if (!rootNeedsWalk && typeof root.innerText === "string") {
+      return { text: root.innerText, overflow: false };
+    }
+
     var nodesVisited = 0;
     var overflow = false;
-    var shadowAncestors = new Set();
-    var specialAncestors = new Set();
-    var markVisited = new Set();
 
     function checkTimeAndNodes() {
       nodesVisited++;
@@ -177,67 +258,6 @@ const SHARED_FLAT_DOM_HELPERS = `
         return false;
       }
       return true;
-    }
-
-    function markSubtree(node, depth) {
-      if (overflow || !node) return { hasShadow: false, hasSpecial: false };
-      if (depth > MAX_DEPTH) {
-        overflow = true;
-        return { hasShadow: false, hasSpecial: false };
-      }
-      if (!checkTimeAndNodes()) return { hasShadow: false, hasSpecial: false };
-      if (markVisited.has(node)) {
-        return {
-          hasShadow: shadowAncestors.has(node),
-          hasSpecial: specialAncestors.has(node)
-        };
-      }
-      markVisited.add(node);
-      if (node.nodeType !== 1 && node.nodeType !== 11 && node.nodeType !== 9) {
-        return { hasShadow: false, hasSpecial: false };
-      }
-
-      var hasShadow = false;
-      var hasSpecial = false;
-      if (node.nodeType === 1) {
-        var tag = String(node.tagName || node.nodeName || "").toUpperCase();
-        if (isOverlayEl(node) || isSensitiveControl(node)) {
-          specialAncestors.add(node);
-          return { hasShadow: false, hasSpecial: true };
-        }
-        if (SKIPPED_TAGS[tag]) {
-          return { hasShadow: false, hasSpecial: false };
-        }
-        var sr = getOpenShadowRoot(node);
-        if (sr) {
-          hasShadow = true;
-          var srKids = sr.childNodes;
-          if (srKids) {
-            for (var s = 0; s < srKids.length; s++) {
-              var srRes = markSubtree(srKids[s], depth + 1);
-              if (overflow) return { hasShadow: hasShadow, hasSpecial: hasSpecial };
-              if (srRes.hasSpecial) hasSpecial = true;
-            }
-          }
-        }
-      }
-      var kids = node.childNodes;
-      if (kids) {
-        for (var i = 0; i < kids.length; i++) {
-          var res = markSubtree(kids[i], depth + 1);
-          if (overflow) return { hasShadow: hasShadow, hasSpecial: hasSpecial };
-          if (res.hasShadow) hasShadow = true;
-          if (res.hasSpecial) hasSpecial = true;
-        }
-      }
-      if (hasShadow) shadowAncestors.add(node);
-      if (hasSpecial) specialAncestors.add(node);
-      return { hasShadow: hasShadow, hasSpecial: hasSpecial };
-    }
-
-    markSubtree(root, 0);
-    if (overflow) {
-      return { text: "", overflow: true };
     }
 
     var chunks = [];
@@ -386,11 +406,6 @@ const SHARED_FLAT_DOM_HELPERS = `
       var tag = String(node.tagName || node.nodeName || "").toUpperCase();
       if (isOverlayEl(node)) return;
       if (isSensitiveControl(node)) {
-        if (!hiddenVis) {
-          flushSeparators();
-          appendRaw(redactedToken);
-          hasEmittedText = true;
-        }
         return;
       }
 
@@ -416,6 +431,8 @@ const SHARED_FLAT_DOM_HELPERS = `
       var ws = style && style.whiteSpace ? String(style.whiteSpace) : "";
       if (ws === "pre" || ws === "pre-wrap" || ws === "pre-line" || ws === "break-spaces") {
         nextPreserve = ws;
+      } else if (ws === "normal" || ws === "nowrap") {
+        nextPreserve = "";
       } else if (tag === "PRE") {
         nextPreserve = "pre";
       }
@@ -427,13 +444,11 @@ const SHARED_FLAT_DOM_HELPERS = `
 
       var isContents = Boolean(style && style.display === "contents");
       var isBlock = !isContents && isBlockEl(tag, style);
-      var hasShadowDesc = shadowAncestors.has(node);
-      var hasSpecialDesc = specialAncestors.has(node);
+      var needsWalk = noNative.has(node);
 
       if (
         !isContents &&
-        !hasShadowDesc &&
-        !hasSpecialDesc &&
+        !needsWalk &&
         !nextHiddenVis &&
         tag !== "SLOT" &&
         typeof node.innerText === "string"
@@ -564,7 +579,9 @@ export function buildTextWaitExpression(text: string): string {
     };
   }
 
-  var nativeFull = root ? (root.innerText || root.textContent || "") : "";
+  var nativeFull = root
+    ? (typeof root.innerText === "string" ? root.innerText : (root.textContent || ""))
+    : "";
   if (nativeFull.indexOf(needle) !== -1) {
     return buildMatchResult(nativeFull, false);
   }

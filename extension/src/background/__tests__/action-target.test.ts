@@ -8443,6 +8443,85 @@ describe("action-target", () => {
           target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
         ).rejects.toBe(dialogPolicyError);
       }
+
+      // (e) Unexpected transport error from DOM.scrollIntoViewIfNeeded is rethrown (not swallowed).
+      {
+        const transportErr = new Error("Debugger session detached unexpectedly.");
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") throw transportErr;
+          return {};
+        });
+        const { ctx } = makeTrackedCtx(fake.port);
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        await expect(
+          target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
+        ).rejects.toBe(transportErr);
+      }
+
+      // (f) Benign box-model unavailable / missing-node scroll errors are ignored so settleRefBoundingBox classifies them.
+      {
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") {
+            throw new Error("Could not compute box model.");
+          }
+          if (method === "DOM.getBoxModel") {
+            throw new Error("Could not compute box model.");
+          }
+          return {};
+        });
+        const { ctx } = makeTrackedCtx(fake.port);
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        await expect(
+          target.resolvePointerTarget(
+            1,
+            "1",
+            REF_TARGET,
+            { allowVisibilityRetry: false },
+            ctx,
+          ),
+        ).rejects.toSatisfy(
+          (err: unknown) =>
+            err instanceof PolicyError && err.protocolError.code === "ELEMENT_NOT_VISIBLE",
+        );
+      }
+    });
+
+    it("skips re-scroll when clock advances past visibilityDeadline during retry sleep", async () => {
+      let now = 10_000;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") return {};
+          if (method === "DOM.getBoxModel") throw new Error("Could not compute box model.");
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-deadline" } };
+          if (method === "Runtime.callFunctionOn") return { result: { value: true } };
+          if (method === "Runtime.releaseObject") return {};
+          return {};
+        });
+        const { ctx, sleeps } = makeTrackedCtx(fake.port, {
+          now: () => now,
+          sleep: async (label) => {
+            if (label === "visibility_retry") {
+              // Advance past the 280ms TRANSIENT_VISIBILITY_RETRY_BUDGET_MS deadline during sleep.
+              now += 400;
+            }
+          },
+        });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        await expect(
+          target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
+        ).rejects.toSatisfy(
+          (err: unknown) =>
+            err instanceof PolicyError &&
+            err.protocolError.code === "ELEMENT_NOT_VISIBLE" &&
+            err.protocolError.retryable === true,
+        );
+        expect(sleeps).toEqual(["visibility_retry"]);
+        // Only the initial pre-loop scrollIntoViewIfNeeded should have been called — zero post-sleep re-scrolls.
+        expect(fake.calls.filter((c) => c.method === "DOM.scrollIntoViewIfNeeded")).toHaveLength(1);
+      } finally {
+        nowSpy.mockRestore();
+      }
     });
 
     it("throws STALE_ELEMENT_REF on mid-retry documentGeneration, childDocRevision, or sessionIncarnation drift", async () => {

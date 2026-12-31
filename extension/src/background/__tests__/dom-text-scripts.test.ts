@@ -188,7 +188,8 @@ describe("dom-text-scripts", () => {
     expect(result.text).toContain("Slotted Title");
     expect(result.text).toContain("Fallback Subtitle");
     expect(result.text).toContain("Visible Aria Hidden");
-    expect(result.text).toContain("[REDACTED]");
+    expect(result.text).not.toContain("[REDACTED]");
+    expect(result.text).not.toContain("secret");
     expect(result.text).not.toContain("Fallback Title");
     expect(result.text).not.toContain("Unassigned Light");
     expect(result.text).not.toContain("Display None");
@@ -277,14 +278,16 @@ describe("dom-text-scripts", () => {
       overflow: false,
     });
 
-    // Depth overflow aborts globally and reports overflow: true.
-    let deep: MockNode = text("too deep needle");
+    // Depth overflow in flat-tree walk (with open shadow root) aborts globally and reports overflow: true.
+    let deepShadow: MockNode = el("X-DEEP", {
+      shadowRoot: { mode: "open", childNodes: [text("too deep needle")] },
+    });
     for (let i = 0; i < FLAT_DOM_TEXT_MAX_DEPTH + 10; i += 1) {
-      deep = el("DIV", { childNodes: [deep] });
+      deepShadow = el("DIV", { childNodes: [deepShadow] });
     }
     const overflowBody = el("BODY", {
       innerText: "",
-      childNodes: [deep, text("should never concatenate after overflow")],
+      childNodes: [deepShadow, text("should never concatenate after overflow")],
     });
     const pageOverflow = runScript(buildPageReadTextExpression(), overflowBody) as {
       text: string;
@@ -299,5 +302,182 @@ describe("dom-text-scripts", () => {
     };
     expect(waitOverflow.matched).toBe(false);
     expect(waitOverflow.overflow).toBe(true);
+  });
+
+  it("preserves native innerText on deep (>135 levels) and large (>100k nodes) light-DOM pages without shadow roots", () => {
+    let deepLight: MockNode = text("deep leaf");
+    for (let i = 0; i < 140; i += 1) {
+      deepLight = el("DIV", { childNodes: [deepLight] });
+    }
+    const deepLightBody = el("BODY", {
+      innerText: "Visible deep light-DOM page text",
+      childNodes: [deepLight],
+    });
+    expect(runScript(buildPageReadTextExpression(), deepLightBody)).toEqual({
+      text: "Visible deep light-DOM page text",
+      overflow: false,
+    });
+
+    const manyChildren: MockNode[] = new Array(FLAT_DOM_TEXT_MAX_NODES + 5);
+    for (let i = 0; i < manyChildren.length; i += 1) {
+      manyChildren[i] = el("SPAN", {});
+    }
+    const largeLightBody = el("BODY", {
+      innerText: "Visible large light-DOM page text",
+      childNodes: manyChildren,
+    });
+    expect(runScript(buildPageReadTextExpression(), largeLightBody)).toEqual({
+      text: "Visible large light-DOM page text",
+      overflow: true,
+    });
+  });
+
+  it("does not fall through to textContent on shadow-only pages in buildTextWaitExpression", () => {
+    const body = el("BODY", {
+      innerText: "",
+      textContent: "script-needle style-needle hidden-needle",
+      childNodes: [
+        el("SCRIPT", { childNodes: [text("script-needle")] }),
+        el("STYLE", { childNodes: [text("style-needle")] }),
+        el("DIV", { style: { display: "none" }, childNodes: [text("hidden-needle")] }),
+        el("X-HOST", { shadowRoot: { mode: "open", childNodes: [text("real shadow text")] } }),
+      ],
+    });
+    expect(runScript(buildTextWaitExpression("script-needle"), body)).toEqual({
+      matched: false,
+      snippet: "",
+      overflow: false,
+    });
+    expect(runScript(buildTextWaitExpression("style-needle"), body)).toEqual({
+      matched: false,
+      snippet: "",
+      overflow: false,
+    });
+    expect(runScript(buildTextWaitExpression("hidden-needle"), body)).toEqual({
+      matched: false,
+      snippet: "",
+      overflow: false,
+    });
+    expect(runScript(buildTextWaitExpression("real shadow text"), body)).toEqual({
+      matched: true,
+      snippet: "real shadow text",
+      matchOffset: 0,
+      matchLength: 16,
+      contextComplete: true,
+      overflow: false,
+    });
+  });
+
+  it("never bypasses slot assignedNodes when a slot-containing wrapper has native innerText", () => {
+    const slotted = el("SPAN", { childNodes: [text("Projected Slot Content")] });
+    const slot = el("SLOT", {
+      assignedNodes: () => [slotted],
+      childNodes: [text("Fallback Content")],
+    });
+    const innerWrapper = el("DIV", {
+      innerText: "Fallback Content",
+      childNodes: [slot],
+    });
+    const host = el("X-SLOT-HOST", {
+      innerText: "Host Native Inner",
+      childNodes: [slotted],
+      shadowRoot: { mode: "open", childNodes: [innerWrapper] },
+    });
+    const res = runScript(buildPageReadTextExpression(), host) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(false);
+    expect(res.text).toContain("Projected Slot Content");
+    expect(res.text).not.toContain("Fallback Content");
+    expect(res.text).not.toContain("Host Native Inner");
+
+    // Light-DOM wrapper around a <slot> with no shadow root also reaches assignedNodes().
+    const lightWrapper = el("DIV", {
+      innerText: "Wrong Light Wrapper",
+      childNodes: [
+        el("SLOT", {
+          assignedNodes: () => [el("SPAN", { childNodes: [text("Light Assigned")] })],
+          childNodes: [text("Wrong Light Fallback")],
+        }),
+      ],
+    });
+    const lightRes = runScript(buildPageReadTextExpression(), lightWrapper) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(lightRes.overflow).toBe(false);
+    expect(lightRes.text).toContain("Light Assigned");
+    expect(lightRes.text).not.toContain("Wrong Light Wrapper");
+    expect(lightRes.text).not.toContain("Wrong Light Fallback");
+  });
+
+  it("skips sensitive input descendants silently during page/container walks while redacting direct targets", () => {
+    const container = el("FORM", {
+      childNodes: [
+        el("LABEL", { childNodes: [text("Password")] }),
+        el("INPUT", { attributes: { type: "password" }, value: "super-secret" }),
+        el("X-EMPTY", { shadowRoot: { mode: "open", childNodes: [] } }),
+      ],
+    });
+    const pageRes = runScript(buildPageReadTextExpression(), container) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(pageRes.overflow).toBe(false);
+    expect(pageRes.text).toContain("Password");
+    expect(pageRes.text).not.toContain("[REDACTED]");
+    expect(pageRes.text).not.toContain("super-secret");
+
+    const fnDecl = buildReadNodeTextFunction("[REDACTED]");
+    expect(runNodeFn(fnDecl, container)).toEqual({
+      text: "Password",
+      overflow: false,
+    });
+    expect(
+      runNodeFn(fnDecl, el("INPUT", { attributes: { type: "password" }, value: "super-secret" })),
+    ).toEqual({
+      text: "[REDACTED]",
+      overflow: false,
+    });
+  });
+
+  it("collapses whitespace when white-space is reset to normal or nowrap inside <pre>", () => {
+    const body = el("BODY", {
+      childNodes: [
+        el("PRE", {
+          childNodes: [
+            el("SPAN", {
+              style: { whiteSpace: "normal" },
+              childNodes: [text("  a   b  ")],
+            }),
+          ],
+        }),
+        el("PRE", {
+          childNodes: [
+            el("SPAN", {
+              style: { whiteSpace: "nowrap" },
+              childNodes: [text("  c   d  ")],
+            }),
+          ],
+        }),
+        el("PRE", {
+          style: { whiteSpace: "normal" },
+          childNodes: [text("  e   f  ")],
+        }),
+        el("X-EMPTY", { shadowRoot: { mode: "open", childNodes: [] } }),
+      ],
+    });
+    const res = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(false);
+    expect(res.text).toContain("a b");
+    expect(res.text).not.toContain("a   b");
+    expect(res.text).toContain("c d");
+    expect(res.text).not.toContain("c   d");
+    expect(res.text).toContain("e f");
+    expect(res.text).not.toContain("e   f");
   });
 });

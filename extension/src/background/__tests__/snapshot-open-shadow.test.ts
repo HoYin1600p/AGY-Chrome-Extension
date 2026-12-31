@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import type { AxPruneNodeLike } from "../snapshot-ax-prune.js";
 import {
@@ -9,6 +10,9 @@ import {
   canRecoverShadowBackendId,
   createSessionShadowCache,
   extractCdpNodeText,
+  findUnambiguousInnerButton,
+  firstNonEmptyTrimmed,
+  hasOwnButtonLabel,
   isCustomButtonHostWithInnerButton,
   isShadowProbeResultVisible,
   orderShadowCandidates,
@@ -299,8 +303,176 @@ describe("snapshot-open-shadow", () => {
 
     expect(shouldEmitNonRefShadowRole("row", false)).toBe(true);
     expect(shouldEmitNonRefShadowRole("cell", false)).toBe(true);
-    expect(shouldEmitNonRefShadowRole("heading", true)).toBe(true);
+    expect(shouldEmitNonRefShadowRole("columnheader", false)).toBe(true);
     expect(shouldEmitNonRefShadowRole("heading", false)).toBe(false);
+    expect(shouldEmitNonRefShadowRole("heading", true)).toBe(false);
+    expect(shouldEmitNonRefShadowRole("row", false, true)).toBe(false);
+    expect(shouldEmitNonRefShadowRole("cell", false, true)).toBe(false);
+    expect(shouldEmitNonRefShadowRole("columnheader", false, true)).toBe(false);
+    expect(shouldEmitNonRefShadowRole("row", true, true)).toBe(true);
+    expect(shouldEmitNonRefShadowRole("cell", true, true)).toBe(true);
+    expect(shouldEmitNonRefShadowRole("columnheader", true, true)).toBe(true);
+    expect(shouldEmitNonRefShadowRole("heading", true, true)).toBe(true);
+    expect(shouldEmitNonRefShadowRole("heading", false, true)).toBe(false);
     expect(shouldEmitNonRefShadowRole("button", true)).toBe(false);
+  });
+
+  it("skips non-rendered tags, ignores comment nodes in slot fallback, and deduplicates duplicate named slots by nodeId", () => {
+    const styledButton = {
+      nodeId: 100,
+      nodeType: 1,
+      nodeName: "BUTTON",
+      children: [
+        { nodeId: 101, nodeType: 1, nodeName: "STYLE", children: [{ nodeId: 102, nodeType: 3, nodeValue: ":host{display:block}" }] },
+        { nodeId: 103, nodeType: 1, nodeName: "SCRIPT", children: [{ nodeId: 104, nodeType: 3, nodeValue: "alert(1)" }] },
+        { nodeId: 105, nodeType: 1, nodeName: "NOSCRIPT", children: [{ nodeId: 106, nodeType: 3, nodeValue: "nojs" }] },
+        { nodeId: 107, nodeType: 1, nodeName: "TEMPLATE", children: [{ nodeId: 108, nodeType: 3, nodeValue: "tpl" }] },
+        { nodeId: 109, nodeType: 1, nodeName: "DEFS", children: [{ nodeId: 110, nodeType: 3, nodeValue: "svgdef" }] },
+        { nodeId: 111, nodeType: 3, nodeValue: "Save" },
+      ],
+    };
+    expect(extractCdpNodeText(styledButton)).toBe("Save");
+
+    // Comment-only light child must not suppress default slot fallback.
+    const commentHost = {
+      nodeId: 200,
+      nodeType: 1,
+      nodeName: "MY-BADGE",
+      children: [{ nodeId: 201, nodeType: 8, nodeValue: "placeholder comment" }],
+      shadowRoots: [
+        {
+          nodeId: 202,
+          nodeType: 11,
+          shadowRootType: "open",
+          children: [
+            { nodeId: 203, nodeType: 1, nodeName: "SLOT", children: [{ nodeId: 204, nodeType: 3, nodeValue: "Fallback Label" }] },
+          ],
+        },
+      ],
+    };
+    expect(extractCdpNodeText(commentHost)).toBe("Fallback Label");
+
+    // Duplicate named slots deduplicate by nodeId across cloned light nodes.
+    const dupSlotHost = {
+      nodeId: 300,
+      nodeType: 1,
+      nodeName: "MY-DUP",
+      children: [
+        { nodeId: 301, nodeType: 1, nodeName: "SPAN", attributes: ["slot", "title"], children: [{ nodeId: 302, nodeType: 3, nodeValue: "Once" }] },
+        { nodeId: 301, nodeType: 1, nodeName: "SPAN", attributes: ["slot", "title"], children: [{ nodeId: 303, nodeType: 3, nodeValue: "Once" }] },
+      ],
+      shadowRoots: [
+        {
+          nodeId: 304,
+          nodeType: 11,
+          shadowRootType: "open",
+          children: [
+            { nodeId: 305, nodeType: 1, nodeName: "SLOT", attributes: ["name", "title"], children: [] },
+            { nodeId: 306, nodeType: 1, nodeName: "SLOT", attributes: ["name", "title"], children: [] },
+          ],
+        },
+      ],
+    };
+    expect(extractCdpNodeText(dupSlotHost)).toBe("Once");
+  });
+
+  it("handles VISIBILITY_PROBE_FUNCTION 256-step cap fail-closed and recursive open-shadow modal dialogs", () => {
+    const runProbe = (target: unknown, mockDocument?: unknown): boolean =>
+      vm.runInNewContext(`(${VISIBILITY_PROBE_FUNCTION}).call(target)`, {
+        target,
+        document: mockDocument,
+      }) as boolean;
+
+    // 1. Ancestor loop past 256 steps fails closed.
+    let deepRoot: { nodeType: number; parentNode: unknown; inert: boolean; getAttribute: () => null } = {
+      nodeType: 1,
+      parentNode: null,
+      inert: false,
+      getAttribute: () => null,
+    };
+    const leaf = deepRoot;
+    for (let i = 0; i < 260; i += 1) {
+      const parent = {
+        nodeType: 1,
+        parentNode: null,
+        inert: false,
+        getAttribute: () => null,
+      };
+      deepRoot.parentNode = parent;
+      deepRoot = parent;
+    }
+    expect(runProbe(leaf)).toBe(false);
+
+    // 2. Shadow-hosted modal + light-DOM modal beneath shadow modal: accept nodes inside either modal, reject background.
+    const lightModal = { nodeType: 1, parentNode: null as unknown, inert: false, getAttribute: () => null };
+    const lightModalBtn = { nodeType: 1, parentNode: lightModal, inert: false, getAttribute: () => null };
+    const shadowModal = { nodeType: 1, parentNode: null as unknown, inert: false, getAttribute: () => null };
+    const shadowModalBtn = { nodeType: 1, parentNode: shadowModal, inert: false, getAttribute: () => null };
+    const host = {
+      nodeType: 1,
+      parentNode: null as unknown,
+      inert: false,
+      getAttribute: () => null,
+      shadowRoot: {
+        nodeType: 11,
+        host: null as unknown,
+        querySelectorAll: (sel: string) => {
+          if (sel === "dialog:modal") return [shadowModal];
+          if (sel === "*") return [shadowModal, shadowModalBtn];
+          return [];
+        },
+      },
+    };
+    host.shadowRoot.host = host;
+    shadowModal.parentNode = host.shadowRoot;
+    const bgBtn = { nodeType: 1, parentNode: null as unknown, inert: false, getAttribute: () => null };
+    const mockDoc = {
+      nodeType: 9,
+      parentNode: null,
+      querySelectorAll: (sel: string) => {
+        if (sel === "dialog:modal") return [lightModal];
+        if (sel === "*") return [lightModal, lightModalBtn, host, bgBtn];
+        return [];
+      },
+    };
+    lightModal.parentNode = mockDoc;
+    host.parentNode = mockDoc;
+    bgBtn.parentNode = mockDoc;
+
+    expect(runProbe(shadowModalBtn, mockDoc)).toBe(true);
+    expect(runProbe(lightModalBtn, mockDoc)).toBe(true);
+    expect(runProbe(bgBtn, mockDoc)).toBe(false);
+  });
+
+  it("provides firstNonEmptyTrimmed, findUnambiguousInnerButton, and hasOwnButtonLabel helpers", () => {
+    expect(firstNonEmptyTrimmed("", "   ", undefined, "  Terminate  ", "Fallback")).toBe("Terminate");
+    expect(firstNonEmptyTrimmed("", "  ", null, undefined)).toBe("");
+
+    const lightBtn = { nodeId: 2, nodeName: "BUTTON", attributes: ["aria-label", ""] };
+    const lightHost = { nodeId: 1, nodeName: "X-ICON-BUTTON", attributes: ["aria-label", "Terminate"], children: [lightBtn] };
+    expect(findUnambiguousInnerButton(lightHost)).toBe(lightBtn);
+    expect(hasOwnButtonLabel(lightBtn)).toBe(false);
+
+    const shadowBtn = { nodeId: 4, nodeName: "BUTTON", attributes: ["title", "Own"] };
+    const shadowHost = {
+      nodeId: 3,
+      nodeName: "X-ICON-BUTTON",
+      attributes: ["aria-label", "Terminate"],
+      shadowRoots: [{ nodeId: 5, shadowRootType: "open", children: [shadowBtn] }],
+    };
+    expect(findUnambiguousInnerButton(shadowHost)).toBe(shadowBtn);
+    expect(hasOwnButtonLabel(shadowBtn)).toBe(true);
+
+    // Ambiguous host with 2 buttons returns null.
+    const twoBtnHost = {
+      nodeId: 6,
+      nodeName: "X-TOOLBAR",
+      attributes: ["aria-label", "Actions"],
+      children: [
+        { nodeId: 7, nodeName: "BUTTON" },
+        { nodeId: 8, nodeName: "BUTTON" },
+      ],
+    };
+    expect(findUnambiguousInnerButton(twoBtnHost)).toBeNull();
   });
 });

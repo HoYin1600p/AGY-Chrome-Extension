@@ -3111,7 +3111,7 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     expect(await hModalNodes.promise).toEqual({ settled: false });
     expect(hModalNodes.observers[0]!.disconnectCount).toBe(1);
 
-    // Non-modal body exceeding 2500 nodes while modal scan completes cleanly -> settled: true.
+    // Body exceeding MAX_SCAN_NODES (2500) cannot confirm no shadow-hosted modal lies unscanned -> settled: false.
     const domBgNodes = createFakeDom();
     const bgContainer = makeFakeElement("div");
     for (let i = 0; i < 2600; i++) {
@@ -3123,8 +3123,37 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     domBgNodes.body.appendChild(smallModal);
     const hBgNodes = runSettleExpression(expr, domBgNodes);
     await hBgNodes.advanceBy(50);
-    expect(await hBgNodes.promise).toEqual({ settled: true });
+    expect(await hBgNodes.promise).toEqual({ settled: false });
     expect(hBgNodes.observers[0]!.disconnectCount).toBe(1);
+
+    // Shadow-modal host positioned before 2,600 background elements -> discovery stops early -> settled: false.
+    const domHiddenShadowModal = createFakeDom();
+    const shadowModalHost = makeFakeElement("my-modal-host");
+    const shadowModalSr = shadowModalHost.attachShadow();
+    shadowModalSr.appendChild(makeFakeElement("dialog", { open: "" }));
+    const heavyBg = makeFakeElement("div");
+    for (let i = 0; i < 2600; i++) {
+      heavyBg.appendChild(makeFakeElement("p"));
+    }
+    domHiddenShadowModal.body.appendChild(shadowModalHost);
+    domHiddenShadowModal.body.appendChild(heavyBg);
+    const hHiddenShadowModal = runSettleExpression(expr, domHiddenShadowModal);
+    expect(hHiddenShadowModal.observers[0]!.observedTargets).not.toContain(shadowModalSr);
+    await hHiddenShadowModal.advanceBy(50);
+    expect(await hHiddenShadowModal.promise).toEqual({ settled: false });
+    expect(hHiddenShadowModal.observers[0]!.disconnectCount).toBe(1);
+
+    // Body fitting cleanly within MAX_SCAN_NODES (2500) still settles true.
+    const domWithinCap = createFakeDom();
+    const okBg = makeFakeElement("div");
+    for (let i = 0; i < 200; i++) {
+      okBg.appendChild(makeFakeElement("p"));
+    }
+    domWithinCap.body.appendChild(okBg);
+    const hWithinCap = runSettleExpression(expr, domWithinCap);
+    await hWithinCap.advanceBy(50);
+    expect(await hWithinCap.promise).toEqual({ settled: true });
+    expect(hWithinCap.observers[0]!.disconnectCount).toBe(1);
 
     // Depth 12 succeeds; depth 13 reports settled: false.
     const makeNested = (depth: number) => {
@@ -3146,6 +3175,93 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     await hDepth13.advanceBy(50);
     expect(await hDepth13.promise).toEqual({ settled: false });
     expect(hDepth13.observers[0]!.disconnectCount).toBe(1);
+  });
+
+  it("does not mistake HTMLAnchorElement.host string for a ShadowRoot in depth, overlay, or modal checks", async () => {
+    const expr = await extractSettleExpression(50, 300);
+    const makeAnchor = (): FakeElement => {
+      const a = makeFakeElement("a", { href: "https://example.com" });
+      Object.defineProperty(a, "host", { value: "example.com", enumerable: true, configurable: true });
+      return a;
+    };
+
+    // (a) Dynamically inserted <a> with truthy string .host inside 12 nested shadow roots carrying its own shadow root (depth 13) -> depthOverflow -> settled: false.
+    const domDyn = createFakeDom();
+    let dynCur = makeFakeElement("div");
+    domDyn.body.appendChild(dynCur);
+    for (let i = 0; i < 12; i++) {
+      const sr = dynCur.attachShadow();
+      const next = makeFakeElement("div");
+      sr.appendChild(next);
+      dynCur = next;
+    }
+    const hDyn = runSettleExpression(expr, domDyn);
+    const dynAnchor = makeAnchor();
+    const dynAnchorSr = dynAnchor.attachShadow();
+    dynCur.appendChild(dynAnchor);
+    hDyn.emitOn(dynCur.parentNode!, [
+      { type: "childList", target: dynCur, addedNodes: [dynAnchor], removedNodes: [] },
+    ]);
+    expect(hDyn.observers[0]!.observedTargets).not.toContain(dynAnchorSr);
+    await hDyn.advanceBy(50);
+    expect(await hDyn.promise).toEqual({ settled: false });
+    expect(hDyn.observers[0]!.disconnectCount).toBe(1);
+
+    // (b) Light-DOM <a> with truthy string .host nested inside an overlay element still ignores overlay mutations and settles cleanly.
+    const domLight = createFakeDom();
+    const overlay = makeFakeElement("agy-chrome-overlay");
+    const lightAnchor = makeAnchor();
+    overlay.appendChild(lightAnchor);
+    domLight.body.appendChild(overlay);
+    const hLight = runSettleExpression(expr, domLight);
+    let lightResolved: { settled: boolean } | undefined;
+    void hLight.promise.then((v) => {
+      lightResolved = v;
+    });
+    await hLight.advanceBy(30);
+    hLight.emitOn(domLight.documentElement, [{ type: "attributes", target: lightAnchor }]);
+    await hLight.advanceBy(20);
+    expect(lightResolved).toEqual({ settled: true });
+    expect(hLight.observers[0]!.disconnectCount).toBe(1);
+
+    // (c) Detached <a> with truthy string .host in addedNodes does not dereference string as ancestor.
+    const domDetached = createFakeDom();
+    const detachedAnchor = makeAnchor();
+    const hDetached = runSettleExpression(expr, domDetached);
+    hDetached.emitOn(domDetached.documentElement, [
+      { type: "childList", target: domDetached.body, addedNodes: [detachedAnchor], removedNodes: [] },
+    ]);
+    await hDetached.advanceBy(50);
+    expect(await hDetached.promise).toEqual({ settled: true });
+    expect(hDetached.observers[0]!.disconnectCount).toBe(1);
+  });
+
+  it("scans document.body.shadowRoot children for nested open shadow roots", async () => {
+    const expr = await extractSettleExpression(100, 500);
+    const dom = createFakeDom();
+    const bodySr = dom.body.attachShadow();
+    const nestedHost = makeFakeElement("nested-panel");
+    const nestedSr = nestedHost.attachShadow();
+    const nestedLeaf = makeFakeElement("span");
+    nestedSr.appendChild(nestedLeaf);
+    bodySr.appendChild(nestedHost);
+
+    const h = runSettleExpression(expr, dom);
+    expect(h.observers[0]!.observedTargets).toContain(bodySr);
+    expect(h.observers[0]!.observedTargets).toContain(nestedSr);
+
+    let resolved: { settled: boolean } | undefined;
+    void h.promise.then((v) => {
+      resolved = v;
+    });
+    await h.advanceBy(70);
+    expect(resolved).toBeUndefined();
+    h.emitOn(nestedSr, [{ type: "attributes", target: nestedLeaf }]);
+    await h.advanceBy(70);
+    expect(resolved).toBeUndefined();
+    await h.advanceBy(30);
+    expect(resolved).toEqual({ settled: true });
+    expect(h.observers[0]!.disconnectCount).toBe(1);
   });
 
   it("times out under maxTimer and disconnects single observer with zero leaked timers", async () => {

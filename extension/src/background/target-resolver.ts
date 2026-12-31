@@ -91,7 +91,11 @@ import {
   buildShadowScopeNodesMap,
   canRecoverShadowBackendId,
   createSessionShadowCache,
+  extractAriaLabelledByText,
   extractCdpNodeText,
+  findUnambiguousInnerButton,
+  firstNonEmptyTrimmed,
+  hasOwnButtonLabel,
   isCustomButtonHostWithInnerButton,
   isShadowProbeResultVisible,
   orderShadowCandidates,
@@ -384,6 +388,7 @@ interface IndexedDomNode {
   inHiddenSubtree: boolean;
   inOverlay?: boolean;
   inModalSubtree?: boolean;
+  hostLabel?: string;
   depth: number;
   node: CdpDomNode;
   scopeNodesById?: ReadonlyMap<string, CdpDomNode>;
@@ -762,6 +767,9 @@ function inferRoleFromDom(nodeName: string, attrs: Record<string, string>): stri
   }
   if (/^H[1-6]$/.test(tag)) return "heading";
   if (tag === "IMG") return "img";
+  if (tag === "TR") return "row";
+  if (tag === "TD") return "cell";
+  if (tag === "TH") return "columnheader";
   if (tag === "DIALOG") return "dialog";
   if (tag === "FORM") return "form";
   if (tag === "NAV") return "navigation";
@@ -3896,6 +3904,7 @@ export class TargetResolver implements ActionTargetResolverPort {
       }
     }
 
+    const hostLabelByNode = collectShadowMetadata ? new Map<CdpDomNode, string>() : undefined;
     const walk = (
       node: CdpDomNode,
       currentFrameId: string,
@@ -3940,6 +3949,26 @@ export class TargetResolver implements ActionTargetResolverPort {
         (inModalSubtree ||
           (tag === "DIALOG" && "open" in attrs) ||
           MODAL_ROLES.has(attrRole));
+      let hostLabel: string | undefined;
+      if (collectShadowMetadata && hostLabelByNode && !isOverlay && !nextSensitiveSubtree) {
+        const inheritedHostLabel = hostLabelByNode.get(node);
+        if (
+          inheritedHostLabel &&
+          (tag === "BUTTON" || attrRole === "button") &&
+          !hasOwnButtonLabel(node, attrs, scopeNodesById, hostLightChildren)
+        ) {
+          hostLabel = inheritedHostLabel;
+        }
+        if (tag.includes("-")) {
+          const hostOwnLabel = firstNonEmptyTrimmed(attrs["aria-label"], attrs.title);
+          if (hostOwnLabel !== "") {
+            const innerButton = findUnambiguousInnerButton(node);
+            if (innerButton) {
+              hostLabelByNode.set(innerButton, hostOwnLabel);
+            }
+          }
+        }
+      }
       const indexed: IndexedDomNode = {
         nodeId: node.nodeId,
         backendNodeId: typeof node.backendNodeId === "number" ? node.backendNodeId : null,
@@ -3950,6 +3979,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         inHiddenSubtree: nextHiddenSubtree,
         ...(isOverlay ? { inOverlay: true } : {}),
         ...(nextModalSubtree ? { inModalSubtree: true } : {}),
+        ...(hostLabel ? { hostLabel } : {}),
         depth,
         node,
         ...(collectShadowMetadata && scopeNodesById ? { scopeNodesById } : {}),
@@ -4874,7 +4904,23 @@ export class TargetResolver implements ActionTargetResolverPort {
       const seenRedactedFrames = new Set<string>();
       const capturedFrameIds = new Set<string>();
       const axCompleteFrameIds = new Set<string>();
+      const axCompleteFrameMeta = new Map<
+        string,
+        { sessionIncarnation: number | null; childDocRev: number }
+      >();
+      const isFrameAxComplete = (frameId: string): boolean => {
+        if (!axCompleteFrameIds.has(frameId)) return false;
+        const meta = axCompleteFrameMeta.get(frameId);
+        const frameEntry = state.framesById.get(frameId);
+        if (!meta || !frameEntry) return false;
+        const curRev = state.childDocRevisionByFrame.get(frameId) ?? 0;
+        return (
+          frameEntry.sessionIncarnation === meta.sessionIncarnation &&
+          curRev === meta.childDocRev
+        );
+      };
       const sessionShadowCaches = new Map<string, SessionShadowCache>();
+      const shadowCacheSeenIds = new Map<SessionShadowCache, Map<string, Set<number>>>();
       const getSessionShadowCache = (
         sessionId: string | null,
         sessionIncarnation: number | null,
@@ -4887,6 +4933,37 @@ export class TargetResolver implements ActionTargetResolverPort {
         const created = createSessionShadowCache(sessionId, sessionIncarnation);
         sessionShadowCaches.set(cacheKey, created);
         return created;
+      };
+      const appendOpenShadowNodes = (
+        cache: SessionShadowCache,
+        nodes: ReadonlyArray<IndexedDomNode>,
+      ): void => {
+        let byFrame = shadowCacheSeenIds.get(cache);
+        if (!byFrame) {
+          byFrame = new Map<string, Set<number>>();
+          shadowCacheSeenIds.set(cache, byFrame);
+        }
+        for (const sNode of nodes) {
+          let list = cache.openShadowNodesByFrame.get(sNode.frameId);
+          if (!list) {
+            list = [];
+            cache.openShadowNodesByFrame.set(sNode.frameId, list);
+          }
+          let seenIds = byFrame.get(sNode.frameId);
+          if (!seenIds) {
+            seenIds = new Set<number>();
+            for (const existing of list) {
+              if (existing.backendNodeId !== null) seenIds.add(existing.backendNodeId);
+            }
+            byFrame.set(sNode.frameId, seenIds);
+          }
+          if (sNode.backendNodeId === null) {
+            list.push(sNode);
+          } else if (!seenIds.has(sNode.backendNodeId)) {
+            seenIds.add(sNode.backendNodeId);
+            list.push(sNode);
+          }
+        }
       };
       const frameStartChildRev = new Map<string, number>();
       const parentByFrameId = new Map<string, string | null>();
@@ -4980,7 +5057,17 @@ export class TargetResolver implements ActionTargetResolverPort {
         axNodes: CdpAxNode[];
         domByBackendId: ReadonlyMap<number, IndexedDomNode>;
       }
+      interface CachedShadowSession {
+        sessionId: string | null;
+        sessionIncarnation: number | null;
+        defaultFrameId: string;
+        baseDepth: number;
+        shadowCache: SessionShadowCache;
+        isSessionValid: () => boolean;
+      }
       const cachedAxBlocks: CachedAxBlock[] = [];
+      const cachedShadowSessions: CachedShadowSession[] = [];
+      const seenCachedShadowSessions = new Set<string>();
 
       let nodeCount = 0;
       let contentBytes = 0;
@@ -4991,6 +5078,171 @@ export class TargetResolver implements ActionTargetResolverPort {
       let fallbackTriggered = false;
       let shadowIncomplete = false;
       let lastPersistedRefNum = state.nextRefNum;
+      let shadowProbeCount = 0;
+      const shadowProbeDeadlineMs = Date.now() + MAX_SHADOW_PROBE_MS;
+      let modalCtxLinesUsed = 0;
+      let modalCtxBytesUsed = 0;
+
+      const probeShadowVisibility = async (
+        sessionId: string | null,
+        shadowCache: SessionShadowCache,
+        backendNodeId: number | null,
+        nodeId: number,
+      ): Promise<boolean> => {
+        if (backendNodeId !== null && shadowCache.visibilityCache.has(backendNodeId)) {
+          return shadowCache.visibilityCache.get(backendNodeId)!;
+        }
+        const target = makeTarget(tabId, sessionId);
+        const resolveParams: Record<string, unknown> = {};
+        if (backendNodeId !== null) {
+          resolveParams.backendNodeId = backendNodeId;
+        } else if (nodeId > 0) {
+          resolveParams.nodeId = nodeId;
+        } else {
+          return false;
+        }
+        let objectId: string | undefined;
+        let visible: boolean;
+        try {
+          const resolved = await port.sendCommand<{ object?: { objectId?: string } }>(
+            target,
+            "DOM.resolveNode",
+            resolveParams,
+            attachmentGeneration,
+            signal,
+          );
+          objectId =
+            typeof resolved?.object?.objectId === "string" && resolved.object.objectId !== ""
+              ? resolved.object.objectId
+              : undefined;
+          if (!objectId) {
+            visible = false;
+          } else {
+            const callRes = await port.sendCommand<CdpRuntimeEvalResult>(
+              target,
+              "Runtime.callFunctionOn",
+              {
+                objectId,
+                functionDeclaration: VISIBILITY_PROBE_FUNCTION,
+                returnByValue: true,
+              },
+              attachmentGeneration,
+              signal,
+            );
+            visible = isShadowProbeResultVisible(callRes);
+          }
+        } catch (err) {
+          if (isAbortError(err) || signal?.aborted) throw err;
+          visible = false;
+        } finally {
+          if (objectId) {
+            const releaseSignal = signal?.aborted ? AbortSignal.timeout(500) : signal;
+            await port
+              .sendCommand(
+                target,
+                "Runtime.releaseObject",
+                { objectId },
+                attachmentGeneration,
+                releaseSignal,
+              )
+              .catch(() => undefined);
+          }
+        }
+        if (backendNodeId !== null) {
+          shadowCache.visibilityCache.set(backendNodeId, visible);
+        }
+        return visible;
+      };
+
+      interface PreparedShadowCandidate {
+        role: string;
+        name: string;
+        displayName: string;
+        labelTruncated: boolean;
+        sensitive: boolean;
+        interactive: boolean;
+        isNonRefReadable: boolean;
+        assignShadowRef: boolean;
+        shadowTier: 1 | 2 | 3 | 4;
+      }
+      const prepareShadowCandidate = (
+        shadowNode: IndexedDomNode,
+      ): PreparedShadowCandidate | null => {
+        if (isCustomButtonHostWithInnerButton(shadowNode.node)) {
+          return null;
+        }
+        const role = inferRoleFromDom(shadowNode.nodeName, shadowNode.attributes);
+        if (!role) return null;
+        const isNonRefReadable = shouldEmitNonRefShadowRole(
+          role,
+          shadowNode.inModalSubtree === true,
+          interactiveOnly,
+        );
+        const isStructuralTableRole =
+          role === "row" || role === "cell" || role === "columnheader";
+        const sensitive = isSensitiveInputAttrs(shadowNode.nodeName, shadowNode.attributes);
+        const labelledByText = sensitive
+          ? ""
+          : extractAriaLabelledByText(shadowNode.node, {
+              scopeNodesById: shadowNode.scopeNodesById,
+              hostLightChildren: shadowNode.hostLightChildren,
+            });
+        const rawName = sensitive
+          ? ""
+          : firstNonEmptyTrimmed(
+              shadowNode.attributes["aria-label"],
+              labelledByText,
+              shadowNode.attributes.placeholder,
+              shadowNode.attributes.title,
+              shadowNode.hostLabel,
+              extractCdpNodeText(shadowNode.node, {
+                scopeNodesById: shadowNode.scopeNodesById,
+                hostLightChildren: shadowNode.hostLightChildren,
+              }),
+            );
+        const sanitizedShadowName = sanitizeOutgoingString(rawName).trim();
+        const name = this.redactor ? this.redactor.redactText(sanitizedShadowName) : sanitizedShadowName;
+        const interactive = !isStructuralTableRole && isInteractiveRole(role);
+        if (interactiveOnly && !interactive && !isNonRefReadable) return null;
+        if (!interactive && !isNonRefReadable && !isSemanticRefRole(role, name)) return null;
+        if (isNonRefReadable && name === "") return null;
+
+        let displayName = name;
+        let labelTruncated = false;
+        if (maxLabelChars !== null && displayName !== "" && displayName !== REDACTED_VALUE) {
+          const capped = capTextPreservingMasks(displayName, maxLabelChars, REDACTED_VALUE);
+          displayName = capped.text;
+          if (capped.truncated) labelTruncated = true;
+        }
+        const assignShadowRef = !isNonRefReadable;
+        const shadowTier: 1 | 2 | 3 | 4 =
+          shadowNode.inModalSubtree && interactive
+            ? 2
+            : shadowNode.inModalSubtree
+              ? 3
+              : 4;
+        return {
+          role,
+          name,
+          displayName,
+          labelTruncated,
+          sensitive,
+          interactive,
+          isNonRefReadable,
+          assignShadowRef,
+          shadowTier,
+        };
+      };
+      const formatShadowCandidateLine = (
+        shadowDepth: number,
+        prepared: PreparedShadowCandidate,
+        predictedRefNum: number,
+      ): string => {
+        const namePart = prepared.displayName !== "" ? ` ${JSON.stringify(prepared.displayName)}` : "";
+        const valPart = prepared.sensitive ? ` value=${JSON.stringify(REDACTED_VALUE)}` : "";
+        const linePrefix = prepared.assignShadowRef ? `[@e${predictedRefNum}] ` : "";
+        return `${"  ".repeat(shadowDepth)}${linePrefix}${prepared.role}${namePart}${valPart} [shadow]`;
+      };
 
       const effectiveContentByteLimit = maxSerializedContentBytes ?? MAX_SNAPSHOT_CONTENT_BYTES;
       const modalContextBudget = createModalContextBudget(
@@ -5242,9 +5494,6 @@ export class TargetResolver implements ActionTargetResolverPort {
           );
         };
 
-        let modalCtxLinesUsed = 0;
-        let modalCtxBytesUsed = 0;
-
         const visitAxNode = async (
           axNode: CdpAxNode,
           depth: number,
@@ -5291,12 +5540,16 @@ export class TargetResolver implements ActionTargetResolverPort {
             (domMatch !== undefined && isSensitiveInputAttrs(domMatch.nodeName, domMatch.attributes)) ||
             isPropertyTruthy(axNode, "protected") ||
             (domMatch === undefined && INPUT_LIKE_ROLES.has(lowerRole));
+          const effectiveRawName =
+            !isSensitiveNode && lowerRole === "button" && domMatch?.hostLabel
+              ? sanitizeOutgoingString(domMatch.hostLabel).trim()
+              : rawName;
           const shouldRedactName =
             isSensitiveNode &&
-            rawName !== "" &&
-            ((rawValueText !== "" && rawName.includes(rawValueText)) ||
+            effectiveRawName !== "" &&
+            ((rawValueText !== "" && effectiveRawName.includes(rawValueText)) ||
               (domMatch === undefined && (lowerRole === "listbox" || lowerRole === "combobox")));
-          const redactedNameBase = shouldRedactName ? REDACTED_VALUE : rawName;
+          const redactedNameBase = shouldRedactName ? REDACTED_VALUE : effectiveRawName;
           const name = this.redactor && !shouldRedactName ? this.redactor.redactText(redactedNameBase) : redactedNameBase;
 
           // Never descend into children of sensitive inputs, even if parent is ignored/hidden.
@@ -5395,8 +5648,7 @@ export class TargetResolver implements ActionTargetResolverPort {
               } else if (
                 maxLabelChars !== null &&
                 displayName !== "" &&
-                !isSensitiveNode &&
-                !shouldRedactName
+                displayName !== REDACTED_VALUE
               ) {
                 const capped = capTextPreservingMasks(displayName, maxLabelChars, REDACTED_VALUE);
                 displayName = capped.text;
@@ -5429,6 +5681,7 @@ export class TargetResolver implements ActionTargetResolverPort {
                   modalCtxBytesUsed + extraModalBytes > modalContextBudget.maxBytes
                 ) {
                   skipModalContext = true;
+                  textCapped = true;
                 }
               }
 
@@ -5662,17 +5915,19 @@ export class TargetResolver implements ActionTargetResolverPort {
           sessionId,
           sessionRecord ? sessionRecord.incarnation : null,
         );
-        for (const sNode of openShadowNodes) {
-          let list = shadowCache.openShadowNodesByFrame.get(sNode.frameId);
-          if (!list) {
-            list = [];
-            shadowCache.openShadowNodesByFrame.set(sNode.frameId, list);
-          }
-          if (
-            sNode.backendNodeId === null ||
-            !list.some((existing) => existing.backendNodeId === sNode.backendNodeId)
-          ) {
-            list.push(sNode);
+        appendOpenShadowNodes(shadowCache, openShadowNodes);
+        if (inlineFallbackInteractive) {
+          const shadowSessionKey = `${sessionId ?? "__root__"}:${sessionRecord ? sessionRecord.incarnation : "null"}`;
+          if (!seenCachedShadowSessions.has(shadowSessionKey)) {
+            seenCachedShadowSessions.add(shadowSessionKey);
+            cachedShadowSessions.push({
+              sessionId,
+              sessionIncarnation: sessionRecord ? sessionRecord.incarnation : null,
+              defaultFrameId,
+              baseDepth,
+              shadowCache,
+              isSessionValid: isSessionCaptureValid,
+            });
           }
         }
 
@@ -5713,8 +5968,17 @@ export class TargetResolver implements ActionTargetResolverPort {
               attachmentGeneration,
               signal,
             );
-        const axNodes = Array.isArray(axRes?.nodes) ? axRes.nodes : [];
-        axCompleteFrameIds.add(defaultFrameId);
+        const axNodesComplete = Array.isArray(axRes?.nodes);
+        const axNodes = axNodesComplete ? axRes!.nodes! : [];
+        if (axNodesComplete) {
+          axCompleteFrameIds.add(defaultFrameId);
+          axCompleteFrameMeta.set(defaultFrameId, {
+            sessionIncarnation: sessionRecord ? sessionRecord.incarnation : null,
+            childDocRev: state.childDocRevisionByFrame.get(defaultFrameId) ?? 0,
+          });
+        } else {
+          shadowIncomplete = true;
+        }
         buildShadowCoverageSets(shadowCache, {
           axNodes,
           includeHidden,
@@ -5775,8 +6039,17 @@ export class TargetResolver implements ActionTargetResolverPort {
               attachmentGeneration,
               signal,
             );
-            const childNodes = Array.isArray(childAx?.nodes) ? childAx.nodes : [];
-            axCompleteFrameIds.add(frame.frameId);
+            const childNodesComplete = Array.isArray(childAx?.nodes);
+            const childNodes = childNodesComplete ? childAx!.nodes! : [];
+            if (childNodesComplete) {
+              axCompleteFrameIds.add(frame.frameId);
+              axCompleteFrameMeta.set(frame.frameId, {
+                sessionIncarnation: sessionRecord ? sessionRecord.incarnation : null,
+                childDocRev: state.childDocRevisionByFrame.get(frame.frameId) ?? 0,
+              });
+            } else {
+              shadowIncomplete = true;
+            }
             if (childNodes.length > 0) {
               buildShadowCoverageSets(shadowCache, {
                 axNodes: childNodes,
@@ -5832,82 +6105,17 @@ export class TargetResolver implements ActionTargetResolverPort {
 
         // Include pierced open Shadow DOM interactive/semantic/readable nodes not covered by AX tree.
         const shadowDepth = baseDepth + 1;
-        const probeShadowVisibility = async (
-          backendNodeId: number | null,
-          nodeId: number,
-        ): Promise<boolean> => {
-          if (backendNodeId !== null && shadowCache.visibilityCache.has(backendNodeId)) {
-            return shadowCache.visibilityCache.get(backendNodeId)!;
-          }
-          const target = makeTarget(tabId, sessionId);
-          const resolveParams: Record<string, unknown> = {};
-          if (backendNodeId !== null) {
-            resolveParams.backendNodeId = backendNodeId;
-          } else if (nodeId > 0) {
-            resolveParams.nodeId = nodeId;
-          } else {
-            return false;
-          }
-          let objectId: string | undefined;
-          let visible: boolean;
-          try {
-            const resolved = await port.sendCommand<{ object?: { objectId?: string } }>(
-              target,
-              "DOM.resolveNode",
-              resolveParams,
-              attachmentGeneration,
-              signal,
-            );
-            objectId =
-              typeof resolved?.object?.objectId === "string" && resolved.object.objectId !== ""
-                ? resolved.object.objectId
-                : undefined;
-            if (!objectId) {
-              visible = false;
-            } else {
-              const callRes = await port.sendCommand<CdpRuntimeEvalResult>(
-                target,
-                "Runtime.callFunctionOn",
-                {
-                  objectId,
-                  functionDeclaration: VISIBILITY_PROBE_FUNCTION,
-                  returnByValue: true,
-                },
-                attachmentGeneration,
-                signal,
-              );
-              visible = isShadowProbeResultVisible(callRes);
-            }
-          } catch (err) {
-            if (isAbortError(err) || signal?.aborted) throw err;
-            visible = false;
-          } finally {
-            if (objectId) {
-              await port
-                .sendCommand(
-                  target,
-                  "Runtime.releaseObject",
-                  { objectId },
-                  attachmentGeneration,
-                  signal,
-                )
-                .catch(() => undefined);
-            }
-          }
-          if (backendNodeId !== null) {
-            shadowCache.visibilityCache.set(backendNodeId, visible);
-          }
-          return visible;
-        };
-
         const orderedShadowNodes = orderShadowCandidates(openShadowNodes);
-        let shadowProbeCount = 0;
-        const shadowProbeStartMs = Date.now();
         for (const shadowNode of orderedShadowNodes) {
           throwIfAborted(signal);
-          if (nodeBudgetExhausted || byteBudgetExhausted) break;
+          if (nodeBudgetExhausted || byteBudgetExhausted) {
+            shadowIncomplete = true;
+            break;
+          }
+          // Apply requestedFrameId filter BEFORE marking shadowIncomplete for incomplete frames.
+          if (requestedFrameId !== null && shadowNode.frameId !== requestedFrameId) continue;
           // Zero-cost filters BEFORE any CDP probe.
-          if (!axCompleteFrameIds.has(shadowNode.frameId)) {
+          if (!isFrameAxComplete(shadowNode.frameId)) {
             shadowIncomplete = true;
             continue;
           }
@@ -5930,39 +6138,14 @@ export class TargetResolver implements ActionTargetResolverPort {
           if (!frameEntry || !frameEntry.allowed || !this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) {
             continue;
           }
-          if (requestedFrameId !== null && shadowNode.frameId !== requestedFrameId) continue;
           if (!includeHidden && shadowNode.inHiddenSubtree) continue;
 
           if (shadowDepth > maxDepth) {
             depthLimited = true;
             continue;
           }
-          if (isCustomButtonHostWithInnerButton(shadowNode.node)) {
-            continue;
-          }
-
-          const role = inferRoleFromDom(shadowNode.nodeName, shadowNode.attributes);
-          if (!role) continue;
-          const isNonRefReadable = shouldEmitNonRefShadowRole(
-            role,
-            shadowNode.inModalSubtree === true,
-          );
-          const sensitive = isSensitiveInputAttrs(shadowNode.nodeName, shadowNode.attributes);
-          const rawName = sensitive
-            ? ""
-            : shadowNode.attributes["aria-label"] ??
-              shadowNode.attributes.placeholder ??
-              shadowNode.attributes.title ??
-              extractCdpNodeText(shadowNode.node, {
-                scopeNodesById: shadowNode.scopeNodesById,
-                hostLightChildren: shadowNode.hostLightChildren,
-              });
-          const sanitizedShadowName = sanitizeOutgoingString(rawName).trim();
-          const name = this.redactor ? this.redactor.redactText(sanitizedShadowName) : sanitizedShadowName;
-          const interactive = isInteractiveRole(role);
-          if (interactiveOnly && !interactive && !isNonRefReadable) continue;
-          if (!interactive && !isNonRefReadable && !isSemanticRefRole(role, name)) continue;
-          if (isNonRefReadable && name === "") continue;
+          const prepared = prepareShadowCandidate(shadowNode);
+          if (!prepared) continue;
 
           assertSnapshotDispatchValid();
           if (!isSessionCaptureValid()) {
@@ -5978,7 +6161,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           if (!includeHidden) {
             if (
               shadowProbeCount >= MAX_SHADOW_BOX_PROBES ||
-              Date.now() - shadowProbeStartMs >= MAX_SHADOW_PROBE_MS
+              Date.now() >= shadowProbeDeadlineMs
             ) {
               shadowIncomplete = true;
               break;
@@ -6024,6 +6207,8 @@ export class TargetResolver implements ActionTargetResolverPort {
               continue;
             }
             const isVisible = await probeShadowVisibility(
+              sessionId,
+              shadowCache,
               shadowNode.backendNodeId,
               shadowNode.nodeId,
             );
@@ -6042,31 +6227,23 @@ export class TargetResolver implements ActionTargetResolverPort {
 
           if (nodeCount >= maxNodes) {
             nodeBudgetExhausted = true;
+            shadowIncomplete = true;
             break;
           }
 
-          let displayName = name;
-          if (maxLabelChars !== null && displayName !== "" && !sensitive) {
-            const capped = capTextPreservingMasks(displayName, maxLabelChars, REDACTED_VALUE);
-            displayName = capped.text;
-            if (capped.truncated) textCapped = true;
-          }
-          const namePart = displayName !== "" ? ` ${JSON.stringify(displayName)}` : "";
-          const valPart = sensitive ? ` value=${JSON.stringify(REDACTED_VALUE)}` : "";
-          const assignShadowRef = !isNonRefReadable;
-          const linePrefix = assignShadowRef ? `[@e${state.nextRefNum}] ` : "";
-          const lineText = `${"  ".repeat(shadowDepth)}${linePrefix}${role}${namePart}${valPart} [shadow]`;
+          const lineText = formatShadowCandidateLine(shadowDepth, prepared, state.nextRefNum);
           if (!canPushLine(lineText)) {
             byteBudgetExhausted = true;
+            shadowIncomplete = true;
             break;
           }
 
           let allocatedRef: string | null = null;
-          if (assignShadowRef) {
+          if (prepared.assignShadowRef) {
             allocatedRef = await addRefEntry(
               {
-                role,
-                name,
+                role: prepared.role,
+                name: prepared.name,
                 frameId: shadowNode.frameId,
                 sessionId,
                 sessionIncarnation: frameEntry.sessionIncarnation,
@@ -6082,13 +6259,8 @@ export class TargetResolver implements ActionTargetResolverPort {
               continue;
             }
           }
-          const shadowTier: 1 | 2 | 3 | 4 =
-            shadowNode.inModalSubtree && interactive
-              ? 2
-              : shadowNode.inModalSubtree
-                ? 3
-                : 4;
-          pushLine(shadowNode.frameId, lineText, true, allocatedRef ?? undefined, shadowTier);
+          if (prepared.labelTruncated) textCapped = true;
+          pushLine(shadowNode.frameId, lineText, true, allocatedRef ?? undefined, prepared.shadowTier);
           if (shadowNode.backendNodeId !== null) {
             attemptEmittedBackendIds.add(shadowNode.backendNodeId);
           }
@@ -6204,11 +6376,12 @@ export class TargetResolver implements ActionTargetResolverPort {
 
         interface FallbackCandidate {
           preorder: number;
+          subOrder: number;
           tier: 1 | 2 | 3 | 4;
           group: 1 | 2;
-          block: CachedAxBlock;
-          axNode: CdpAxNode;
-          axKey: string;
+          isShadow: boolean;
+          sessionId: string | null;
+          headerDepth: number;
           frameId: string;
           frameOrigin: string;
           sessionIncarnation: number | null;
@@ -6221,16 +6394,21 @@ export class TargetResolver implements ActionTargetResolverPort {
           valueText: string;
           disabledTag: string;
           depth: number;
+          assignRef: boolean;
           interactive: boolean;
           isModalContext: boolean;
           isStatusPriority: boolean;
           isFocusedPriority: boolean;
           isSensitiveNode: boolean;
+          labelTruncated?: boolean;
+          premeasuredBox?: { box: BoundingBox; contentQuad: number[] } | null;
+          premeasuredAncestorFrameDeps?: ReadonlyArray<AncestorFrameDependency>;
         }
 
         const seenFallbackAxKeys = new Set<string>();
         const group1Candidates: FallbackCandidate[] = [];
         const group2Candidates: FallbackCandidate[] = [];
+        const frameLastPreorder = new Map<string, number>();
         let preorderSeq = 0;
 
         for (const block of cachedAxBlocks) {
@@ -6344,13 +6522,17 @@ export class TargetResolver implements ActionTargetResolverPort {
 
             if (!shouldSkipSelf && inRequestedFrame && !seenFallbackAxKeys.has(axKey)) {
               const rawName = sanitizeOutgoingString(axString(axNode.name)).trim();
+              const effectiveRawName =
+                !isSensitiveNode && lowerRole === "button" && domMatch?.hostLabel
+                  ? sanitizeOutgoingString(domMatch.hostLabel).trim()
+                  : rawName;
               const rawValueText = sanitizeOutgoingString(axString(axNode.value)).trim();
               const shouldRedactName =
                 isSensitiveNode &&
-                rawName !== "" &&
-                ((rawValueText !== "" && rawName.includes(rawValueText)) ||
+                effectiveRawName !== "" &&
+                ((rawValueText !== "" && effectiveRawName.includes(rawValueText)) ||
                   (domMatch === undefined && (lowerRole === "listbox" || lowerRole === "combobox")));
-              const redactedNameBase = shouldRedactName ? REDACTED_VALUE : rawName;
+              const redactedNameBase = shouldRedactName ? REDACTED_VALUE : effectiveRawName;
               const name =
                 this.redactor && !shouldRedactName
                   ? this.redactor.redactText(redactedNameBase)
@@ -6391,8 +6573,7 @@ export class TargetResolver implements ActionTargetResolverPort {
                 } else if (
                   maxLabelChars !== null &&
                   displayName !== "" &&
-                  !isSensitiveNode &&
-                  !shouldRedactName
+                  displayName !== REDACTED_VALUE
                 ) {
                   const capped = capTextPreservingMasks(displayName, maxLabelChars, REDACTED_VALUE);
                   displayName = capped.text;
@@ -6422,13 +6603,16 @@ export class TargetResolver implements ActionTargetResolverPort {
                       ? 3
                       : 4;
                 const group: 1 | 2 = tier <= 3 ? 1 : 2;
+                const curPreorder = preorderSeq++;
+                frameLastPreorder.set(frameId, curPreorder);
                 const candidate: FallbackCandidate = {
-                  preorder: preorderSeq++,
+                  preorder: curPreorder,
+                  subOrder: 0,
                   tier,
                   group,
-                  block,
-                  axNode,
-                  axKey,
+                  isShadow: false,
+                  sessionId: block.sessionId,
+                  headerDepth: block.baseDepth,
                   frameId,
                   frameOrigin: frameEntry.origin,
                   sessionIncarnation: frameEntry.sessionIncarnation,
@@ -6441,6 +6625,7 @@ export class TargetResolver implements ActionTargetResolverPort {
                   valueText,
                   disabledTag,
                   depth,
+                  assignRef: interactive,
                   interactive,
                   isModalContext,
                   isStatusPriority: isStatusHeader || (nextInStatus && !nextInModal),
@@ -6512,11 +6697,48 @@ export class TargetResolver implements ActionTargetResolverPort {
           }
         }
 
+        const compareCandidates = (a: FallbackCandidate, b: FallbackCandidate): number =>
+          a.preorder !== b.preorder ? a.preorder - b.preorder : a.subOrder - b.subOrder;
+
         const formatCandidateLine = (c: FallbackCandidate, predictedRefNum: number): string => {
           const namePart = c.displayName !== "" ? ` ${JSON.stringify(c.displayName)}` : "";
           const valuePart = c.valueText !== "" ? ` value=${JSON.stringify(c.valueText)}` : "";
-          const predictedPrefix = c.interactive ? `[@e${predictedRefNum}] ` : "";
-          return `${"  ".repeat(c.depth)}${predictedPrefix}${c.role || "node"}${namePart}${valuePart}${c.disabledTag}`;
+          const predictedPrefix = c.assignRef ? `[@e${predictedRefNum}] ` : "";
+          const shadowSuffix = c.isShadow ? " [shadow]" : "";
+          return `${"  ".repeat(c.depth)}${predictedPrefix}${c.role || "node"}${namePart}${valuePart}${c.disabledTag}${shadowSuffix}`;
+        };
+
+        const computeGroup1EmissionBytes = (
+          items: ReadonlyArray<FallbackCandidate>,
+        ): { fits: boolean; totalBytes: number; lineCount: number } => {
+          const ordered = [...items].sort(compareCandidates);
+          let bytes = 0;
+          let count = 0;
+          let lastFrame: string | null = null;
+          let refOffset = 0;
+          for (const item of ordered) {
+            const lineText = formatCandidateLine(item, state.nextRefNum + refOffset);
+            const plan = planFallbackEmission({
+              currentBytes: bytes,
+              lineCount: count,
+              byteLimit: effectiveContentByteLimit,
+              useJsonEscaping,
+              doubleEscape: doubleEscapeBudget,
+              lastEmittedFrameId: lastFrame,
+              frameId: item.frameId,
+              frameOrigin: item.frameOrigin,
+              headerDepth: item.headerDepth,
+              nodeLine: lineText,
+            });
+            if (!plan.fits) {
+              return { fits: false, totalBytes: bytes + plan.totalExtraBytes, lineCount: count };
+            }
+            bytes += plan.totalExtraBytes;
+            count += plan.headerLine !== null ? 2 : 1;
+            lastFrame = item.frameId;
+            if (item.assignRef) refOffset += 1;
+          }
+          return { fits: true, totalBytes: bytes, lineCount: count };
         };
 
         const emitCandidate = async (c: FallbackCandidate): Promise<boolean> => {
@@ -6534,7 +6756,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             lastEmittedFrameId: fbLastEmittedFrameId,
             frameId: c.frameId,
             frameOrigin: c.frameOrigin,
-            headerDepth: c.block.baseDepth,
+            headerDepth: c.headerDepth,
             nodeLine: lineText,
           });
           if (!plan.fits) {
@@ -6542,24 +6764,28 @@ export class TargetResolver implements ActionTargetResolverPort {
             return false;
           }
           let allocatedRef: string | null = null;
-          if (c.interactive) {
+          if (c.assignRef) {
             allocatedRef = await addRefEntry(
               {
                 role: c.lowerRole || c.role,
                 name: c.name,
                 frameId: c.frameId,
-                sessionId: c.block.sessionId,
+                sessionId: c.sessionId,
                 sessionIncarnation: c.sessionIncarnation,
                 origin: c.frameOrigin,
                 backendNodeId: c.backendNodeId,
                 nodeId: c.nodeId,
-                premeasuredBox: null,
+                premeasuredBox: c.premeasuredBox !== undefined ? c.premeasuredBox : null,
+                ...(c.premeasuredAncestorFrameDeps !== undefined
+                  ? { premeasuredAncestorFrameDeps: c.premeasuredAncestorFrameDeps }
+                  : {}),
               },
               undefined,
               fbBundle,
             );
             if (allocatedRef === null) return false;
           }
+          if (c.labelTruncated) fbTextCapped = true;
           if (plan.headerLine !== null) {
             fbLines.push({ frameId: c.frameId, text: plan.headerLine, isNode: false });
           }
@@ -6577,14 +6803,193 @@ export class TargetResolver implements ActionTargetResolverPort {
           return true;
         };
 
-        // Group 1 admission: Tier 1 -> Tier 2 -> Tier 3 (controls survive even at maxNodes=1..2).
+        // Recover open-shadow candidates from cached session DOM (modal-first),
+        // respecting fbAttemptEmittedBackendIds / fbAttemptSuppressedBackendIds (e.g. 8003)
+        // and reusing shadowCache boxes/visibility/probe budget.
+        interface PendingShadowFb {
+          shadowSession: CachedShadowSession;
+          shadowNode: IndexedDomNode;
+          prepared: PreparedShadowCandidate;
+          shadowDepth: number;
+          frameEntry: FrameEntry;
+          preorder: number;
+          subOrder: number;
+        }
+        const pendingModalShadow: PendingShadowFb[] = [];
+        const pendingRestShadow: PendingShadowFb[] = [];
+        const shadowSubOrderByFrame = new Map<string, number>();
+        for (const shadowSession of cachedShadowSessions) {
+          if (!shadowSession.isSessionValid()) continue;
+          const allSessionNodes: IndexedDomNode[] = [];
+          for (const frameNodes of shadowSession.shadowCache.openShadowNodesByFrame.values()) {
+            for (const sNode of frameNodes) {
+              allSessionNodes.push(sNode);
+            }
+          }
+          const orderedNodes = orderShadowCandidates(allSessionNodes);
+          const shadowDepth = shadowSession.baseDepth + 1;
+          for (const shadowNode of orderedNodes) {
+            if (requestedFrameId !== null && shadowNode.frameId !== requestedFrameId) continue;
+            if (!isFrameAxComplete(shadowNode.frameId)) {
+              shadowIncomplete = true;
+              continue;
+            }
+            if (
+              !canRecoverShadowBackendId(
+                shadowNode.backendNodeId,
+                shadowSession.shadowCache,
+                fbAttemptEmittedBackendIds,
+                fbAttemptSuppressedBackendIds,
+              )
+            ) {
+              continue;
+            }
+            const frameEntry = state.framesById.get(shadowNode.frameId);
+            if (!frameEntry || !frameEntry.allowed || !this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) {
+              continue;
+            }
+            if (!includeHidden && shadowNode.inHiddenSubtree) continue;
+            if (shadowDepth > maxDepth) {
+              fbDepthLimited = true;
+              continue;
+            }
+            const prepared = prepareShadowCandidate(shadowNode);
+            if (!prepared) continue;
+            const nextSub = (shadowSubOrderByFrame.get(shadowNode.frameId) ?? 0) + 1;
+            shadowSubOrderByFrame.set(shadowNode.frameId, nextSub);
+            const anchorPreorder = frameLastPreorder.get(shadowNode.frameId) ?? preorderSeq;
+            const pending: PendingShadowFb = {
+              shadowSession,
+              shadowNode,
+              prepared,
+              shadowDepth,
+              frameEntry,
+              preorder: anchorPreorder,
+              subOrder: nextSub,
+            };
+            if (prepared.shadowTier <= 3) {
+              pendingModalShadow.push(pending);
+            } else {
+              pendingRestShadow.push(pending);
+            }
+          }
+        }
+
+        const resolvePendingShadowCandidate = async (
+          pending: PendingShadowFb,
+        ): Promise<FallbackCandidate | null | "budget_stop"> => {
+          const { shadowSession, shadowNode, prepared, shadowDepth, frameEntry } = pending;
+          if (!shadowSession.isSessionValid()) return null;
+          if (
+            !canRecoverShadowBackendId(
+              shadowNode.backendNodeId,
+              shadowSession.shadowCache,
+              fbAttemptEmittedBackendIds,
+              fbAttemptSuppressedBackendIds,
+            )
+          ) {
+            return null;
+          }
+          if (!this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) return null;
+
+          let boxRes: { box: BoundingBox; contentQuad: number[] } | null = null;
+          let premeasuredAncestorFrameDeps: AncestorFrameDependency[] | undefined;
+          if (!includeHidden) {
+            if (
+              shadowProbeCount >= MAX_SHADOW_BOX_PROBES ||
+              Date.now() >= shadowProbeDeadlineMs
+            ) {
+              shadowIncomplete = true;
+              return "budget_stop";
+            }
+            premeasuredAncestorFrameDeps =
+              shadowNode.frameId !== state.rootFrameId
+                ? this.collectAncestorFrameDeps(
+                    state,
+                    state.framesById.get(shadowNode.frameId)?.parentFrameId ?? null,
+                  )
+                : undefined;
+            const cachedBox =
+              shadowNode.backendNodeId !== null &&
+              shadowSession.shadowCache.boxCache.has(shadowNode.backendNodeId);
+            if (cachedBox) {
+              boxRes = shadowSession.shadowCache.boxCache.get(shadowNode.backendNodeId!) ?? null;
+            } else {
+              shadowProbeCount += 1;
+              boxRes = await this.getNodeBox(
+                tabId,
+                shadowSession.sessionId,
+                shadowNode.backendNodeId,
+                shadowNode.nodeId,
+                attachmentGeneration,
+                signal,
+                cdp,
+              );
+              if (shadowNode.backendNodeId !== null) {
+                shadowSession.shadowCache.boxCache.set(shadowNode.backendNodeId, boxRes);
+              }
+            }
+            assertSnapshotDispatchValid();
+            if (!shadowSession.isSessionValid() || !this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) {
+              return null;
+            }
+            if (!boxRes || boxRes.box.width <= 0 || boxRes.box.height <= 0) {
+              return null;
+            }
+            const isVisible = await probeShadowVisibility(
+              shadowSession.sessionId,
+              shadowSession.shadowCache,
+              shadowNode.backendNodeId,
+              shadowNode.nodeId,
+            );
+            assertSnapshotDispatchValid();
+            if (!shadowSession.isSessionValid() || !this.isFrameAndAncestorsAllowed(state, shadowNode.frameId)) {
+              return null;
+            }
+            if (!isVisible) {
+              return null;
+            }
+          }
+
+          return {
+            preorder: pending.preorder,
+            subOrder: pending.subOrder,
+            tier: prepared.shadowTier,
+            group: prepared.shadowTier <= 3 ? 1 : 2,
+            isShadow: true,
+            sessionId: shadowSession.sessionId,
+            headerDepth: shadowSession.baseDepth,
+            frameId: shadowNode.frameId,
+            frameOrigin: frameEntry.origin,
+            sessionIncarnation: frameEntry.sessionIncarnation,
+            backendNodeId: shadowNode.backendNodeId,
+            nodeId: shadowNode.nodeId,
+            role: prepared.role,
+            lowerRole: prepared.role,
+            name: prepared.name,
+            displayName: prepared.displayName,
+            valueText: prepared.sensitive ? REDACTED_VALUE : "",
+            disabledTag: "",
+            depth: shadowDepth,
+            assignRef: prepared.assignShadowRef,
+            interactive: prepared.interactive,
+            isModalContext: prepared.shadowTier === 3,
+            isStatusPriority: false,
+            isFocusedPriority: false,
+            isSensitiveNode: prepared.sensitive,
+            labelTruncated: prepared.labelTruncated,
+            premeasuredBox: boxRes,
+            premeasuredAncestorFrameDeps,
+          };
+        };
+
+        // Group 1 admission: Tier 1 -> Tier 2 (AX + modal shadow) -> Tier 3 (AX + modal shadow context).
         const tier1 = group1Candidates.filter((c) => c.tier === 1);
         const tier2 = group1Candidates.filter((c) => c.tier === 2);
         const tier3 = group1Candidates.filter((c) => c.tier === 3);
         const admittedGroup1: FallbackCandidate[] = [];
         let simBytes = 0;
         let simLines = 0;
-        let simLastFrameId: string | null = null;
         let simNodes = 0;
         let admissionNodeExhausted = false;
         let admissionByteExhausted = false;
@@ -6593,36 +6998,44 @@ export class TargetResolver implements ActionTargetResolverPort {
             admissionNodeExhausted = true;
             return null;
           }
-          const lineText = formatCandidateLine(c, state.nextRefNum + simNodes);
-          const plan = planFallbackEmission({
-            currentBytes: simBytes,
-            lineCount: simLines,
-            byteLimit: effectiveContentByteLimit,
-            useJsonEscaping,
-            doubleEscape: doubleEscapeBudget,
-            lastEmittedFrameId: simLastFrameId,
-            frameId: c.frameId,
-            frameOrigin: c.frameOrigin,
-            headerDepth: c.block.baseDepth,
-            nodeLine: lineText,
-          });
-          if (!plan.fits) {
+          // Compute exact byte cost in final emission order so interleaved multi-frame
+          // Group 1 candidates never trigger an unexpected extra `# frame` header.
+          const check = computeGroup1EmissionBytes([...admittedGroup1, c]);
+          if (!check.fits) {
             admissionByteExhausted = true;
             return null;
           }
-          simBytes += plan.totalExtraBytes;
-          simLines += plan.headerLine !== null ? 2 : 1;
-          simLastFrameId = c.frameId;
+          const delta = check.totalBytes - simBytes;
+          simBytes = check.totalBytes;
+          simLines = check.lineCount;
           simNodes += 1;
           admittedGroup1.push(c);
-          return plan.totalExtraBytes;
+          return delta;
         };
         for (const c of tier1) tryAdmit(c);
         for (const c of tier2) tryAdmit(c);
+        const pendingModalShadowTier3: PendingShadowFb[] = [];
+        for (const pending of pendingModalShadow) {
+          if (pending.prepared.shadowTier === 2) {
+            if (simNodes >= maxNodes) {
+              admissionNodeExhausted = true;
+              shadowIncomplete = true;
+              continue;
+            }
+            const resolved = await resolvePendingShadowCandidate(pending);
+            if (resolved === "budget_stop") break;
+            if (resolved) tryAdmit(resolved);
+          } else {
+            pendingModalShadowTier3.push(pending);
+          }
+        }
         let modalCtxLines = 0;
         let modalCtxBytes = 0;
         for (const c of tier3) {
-          if (modalCtxLines >= modalContextBudget.maxLines) continue;
+          if (modalCtxLines >= modalContextBudget.maxLines) {
+            fbTextCapped = true;
+            continue;
+          }
           const nodeOnlyBytes = computeLineExtraBytes(
             simLines > 0,
             formatCandidateLine(c, state.nextRefNum),
@@ -6630,6 +7043,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             doubleEscapeBudget,
           );
           if (modalCtxBytes + nodeOnlyBytes > modalContextBudget.maxBytes) {
+            fbTextCapped = true;
             continue;
           }
           const used = tryAdmit(c);
@@ -6638,8 +7052,37 @@ export class TargetResolver implements ActionTargetResolverPort {
             modalCtxBytes += nodeOnlyBytes;
           }
         }
+        for (const pending of pendingModalShadowTier3) {
+          if (simNodes >= maxNodes) {
+            admissionNodeExhausted = true;
+            shadowIncomplete = true;
+            break;
+          }
+          if (modalCtxLines >= modalContextBudget.maxLines) {
+            fbTextCapped = true;
+            continue;
+          }
+          const resolved = await resolvePendingShadowCandidate(pending);
+          if (resolved === "budget_stop") break;
+          if (!resolved) continue;
+          const nodeOnlyBytes = computeLineExtraBytes(
+            simLines > 0,
+            formatCandidateLine(resolved, state.nextRefNum),
+            useJsonEscaping,
+            doubleEscapeBudget,
+          );
+          if (modalCtxBytes + nodeOnlyBytes > modalContextBudget.maxBytes) {
+            fbTextCapped = true;
+            continue;
+          }
+          const used = tryAdmit(resolved);
+          if (used !== null) {
+            modalCtxLines += 1;
+            modalCtxBytes += nodeOnlyBytes;
+          }
+        }
         // Emit admitted Group 1 items in preorder so modal reads dialog -> heading -> StaticText -> buttons.
-        admittedGroup1.sort((a, b) => a.preorder - b.preorder);
+        admittedGroup1.sort(compareCandidates);
         for (const c of admittedGroup1) {
           await emitCandidate(c);
           if (fbNodeCount >= maxNodes) {
@@ -6650,7 +7093,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         if (admissionNodeExhausted) fbNodeBudgetExhausted = true;
         if (admissionByteExhausted) fbByteBudgetExhausted = true;
 
-        // Group 2 (Tier 4): priority (status / focused non-modal) first, then remaining interactive in preorder.
+        // Group 2 (Tier 4): priority (status / focused non-modal) first, then remaining AX interactive, then non-modal shadow.
         if (!fbNodeBudgetExhausted) {
           const g2Priority = group2Candidates.filter((c) => c.isStatusPriority || c.isFocusedPriority);
           const g2Rest = group2Candidates.filter((c) => !c.isStatusPriority && !c.isFocusedPriority);
@@ -6664,6 +7107,27 @@ export class TargetResolver implements ActionTargetResolverPort {
               if (fbNodeBudgetExhausted) break;
             }
           }
+          if (!fbNodeBudgetExhausted && !fbByteBudgetExhausted) {
+            for (const pending of pendingRestShadow) {
+              if (fbNodeCount >= maxNodes) {
+                fbNodeBudgetExhausted = true;
+                shadowIncomplete = true;
+                break;
+              }
+              const resolved = await resolvePendingShadowCandidate(pending);
+              if (resolved === "budget_stop") break;
+              if (!resolved) continue;
+              const emitted = await emitCandidate(resolved);
+              if (!emitted && (fbNodeBudgetExhausted || fbByteBudgetExhausted)) {
+                shadowIncomplete = true;
+                break;
+              }
+            }
+          } else if (pendingRestShadow.length > 0) {
+            shadowIncomplete = true;
+          }
+        } else if (pendingRestShadow.length > 0) {
+          shadowIncomplete = true;
         }
 
         if (fbNodeCount === 0) {
@@ -6793,18 +7257,37 @@ export class TargetResolver implements ActionTargetResolverPort {
         nodeCount = finalLines.filter((entry) => entry.isNode).length;
       };
 
-      const stripOrphanTrailingFrameHeaders = (
-        items: Array<{
+      const isFrameHeaderLine = (item: { isNode: boolean; text: string }): boolean =>
+        !item.isNode && item.text.trimStart().startsWith("# frame ");
+
+      const stripOrphanFrameHeaders = (
+        items: ReadonlyArray<{
           frameId: string;
           text: string;
           isNode: boolean;
           ref?: string;
           priorityTier?: 1 | 2 | 3 | 4;
         }>,
-      ): void => {
-        while (items.length > 0 && !items[items.length - 1]!.isNode && items[items.length - 1]!.text.trimStart().startsWith("# frame ")) {
-          items.pop();
+      ): Array<{
+        frameId: string;
+        text: string;
+        isNode: boolean;
+        ref?: string;
+        priorityTier?: 1 | 2 | 3 | 4;
+      }> => {
+        const result: Array<(typeof items)[number]> = [];
+        for (let idx = items.length - 1; idx >= 0; idx -= 1) {
+          const cur = items[idx]!;
+          if (isFrameHeaderLine(cur)) {
+            const nextKept = result.length > 0 ? result[result.length - 1]! : undefined;
+            if (!nextKept || isFrameHeaderLine(nextKept)) {
+              continue;
+            }
+          }
+          result.push(cur);
         }
+        result.reverse();
+        return result;
       };
 
       const persistRefHighWaterIfNeeded = async (): Promise<void> => {
@@ -6819,7 +7302,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         assertSnapshotDispatchValid();
       };
 
-      const runPostFallbackFinalization = async (): Promise<{
+      const preparePostFallbackContent = async (): Promise<{
         content: SnapshotOutput["content"];
         truncated: boolean;
       }> => {
@@ -6827,32 +7310,43 @@ export class TargetResolver implements ActionTargetResolverPort {
         finalLines = lines;
         applyChangedFramesFilter();
         validateCachedGeometry();
-        let out = buildFinalContent(finalLines);
+        return buildFinalContent(finalLines);
+      };
+
+      const trimFinalLinesToBudget = (
+        initialOut: { content: SnapshotOutput["content"]; truncated: boolean },
+      ): { content: SnapshotOutput["content"]; truncated: boolean } => {
+        let out = initialOut;
         if (
           maxSerializedContentBytes !== null &&
           finalLines.length > 0 &&
           escapedInnerBytes(out.content.content) > maxSerializedContentBytes
         ) {
           byteBudgetExhausted = true;
-          const working = [...finalLines];
+          const baseLines = [...finalLines];
+          const deleted = new Set<number>();
+          let kept = baseLines;
           const dropOrder = [
-            (item: (typeof working)[number]) => item.isNode && (item.priorityTier === undefined || item.priorityTier === 4),
-            (item: (typeof working)[number]) => item.isNode && item.priorityTier === 3,
-            (item: (typeof working)[number]) => item.isNode && item.priorityTier === 2,
-            (item: (typeof working)[number]) => item.isNode && item.priorityTier === 1,
+            (item: (typeof baseLines)[number]) =>
+              item.isNode && (item.priorityTier === undefined || item.priorityTier === 4),
+            (item: (typeof baseLines)[number]) => item.isNode && item.priorityTier === 3,
+            (item: (typeof baseLines)[number]) => item.isNode && item.priorityTier === 2,
+            (item: (typeof baseLines)[number]) => item.isNode && item.priorityTier === 1,
             () => true,
           ];
           for (const predicate of dropOrder) {
-            for (let i = working.length - 1; i >= 0; i -= 1) {
+            for (let idx = baseLines.length - 1; idx >= 0; idx -= 1) {
               if (escapedInnerBytes(out.content.content) <= maxSerializedContentBytes) break;
-              if (!predicate(working[i]!)) continue;
-              working.splice(i, 1);
-              stripOrphanTrailingFrameHeaders(working);
-              out = buildFinalContent(working);
+              if (deleted.has(idx)) continue;
+              const item = baseLines[idx];
+              if (!item || !predicate(item)) continue;
+              deleted.add(idx);
+              kept = stripOrphanFrameHeaders(baseLines.filter((_line, lineIdx) => !deleted.has(lineIdx)));
+              out = buildFinalContent(kept);
             }
             if (escapedInnerBytes(out.content.content) <= maxSerializedContentBytes) break;
           }
-          finalLines = working;
+          finalLines = kept;
           reconcileRefsWithFinalLines();
           out = buildFinalContent(finalLines);
         }
@@ -6867,7 +7361,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         await rebuildInteractiveFallback();
       }
 
-      let finalized = await runPostFallbackFinalization();
+      let finalized = await preparePostFallbackContent();
       if (
         inlineFallbackInteractive &&
         !fallbackTriggered &&
@@ -6878,9 +7372,10 @@ export class TargetResolver implements ActionTargetResolverPort {
       ) {
         const committedFallback = await rebuildInteractiveFallback();
         if (committedFallback || state.nextRefNum !== lastPersistedRefNum) {
-          finalized = await runPostFallbackFinalization();
+          finalized = await preparePostFallbackContent();
         }
       }
+      finalized = trimFinalLinesToBudget(finalized);
 
       const preparedSnapshotPublishSeq = state.snapshotPublishSeq;
       const preparedFrameIdentityRev = state.frameIdentityRevision;
@@ -7937,8 +8432,9 @@ export class TargetResolver implements ActionTargetResolverPort {
       try {
         onAfterResolve();
       } catch (err) {
+        const releaseSignal = signal?.aborted ? AbortSignal.timeout(500) : signal;
         await port
-          .sendCommand(target, "Runtime.releaseObject", { objectId }, attachmentGeneration, signal)
+          .sendCommand(target, "Runtime.releaseObject", { objectId }, attachmentGeneration, releaseSignal)
           .catch(() => undefined);
         throw err;
       }
@@ -7972,8 +8468,9 @@ export class TargetResolver implements ActionTargetResolverPort {
       }
       return parsed;
     } finally {
+      const releaseSignal = signal?.aborted ? AbortSignal.timeout(500) : signal;
       await port
-        .sendCommand(target, "Runtime.releaseObject", { objectId }, attachmentGeneration, signal)
+        .sendCommand(target, "Runtime.releaseObject", { objectId }, attachmentGeneration, releaseSignal)
         .catch(() => undefined);
     }
   }

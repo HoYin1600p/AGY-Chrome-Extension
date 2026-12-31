@@ -14328,4 +14328,489 @@ describe("TargetResolver", () => {
     expect(site2.snapshot.content.content).not.toContain("[shadow]");
     resolver.dispose();
   });
+
+  it("v0.1.7 fix #1: trims multi-frame snapshot without crashing on orphan trailing frame header", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return {
+          frameTree: {
+            frame: { id: "root", url: `${ORIGIN_A}/parent` },
+            childFrames: [{ frame: { id: "child", parentId: "root", url: `${ORIGIN_A}/child` } }],
+          },
+        };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/parent`, title: "Parent" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return { root: { nodeId: 1, nodeType: 9, nodeName: "#document", children: [] } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        if ((params as { frameId?: string } | undefined)?.frameId === "child") {
+          return {
+            nodes: [
+              { nodeId: "cr", role: { value: "RootWebArea" }, name: { value: "Child" }, frameId: "child", childIds: ["cb1"] },
+              { nodeId: "cb1", role: { value: "button" }, name: { value: "Child Button Extra Padding Text" }, frameId: "child", backendDOMNodeId: 201 },
+            ],
+          };
+        }
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, name: { value: "Parent" }, frameId: "root", childIds: ["pb1"] },
+            { nodeId: "pb1", role: { value: "button" }, name: { value: "Keep" }, frameId: "root", backendDOMNodeId: 101 },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1460, "1", {
+      compact: true,
+      maxSerializedContentBytes: 120,
+    });
+    expect(res.snapshot.truncated).toBe(true);
+    expect(res.snapshot.content.content).not.toContain('# frame "child"');
+    expect(res.snapshot.content.content).toContain("Keep");
+    resolver.dispose();
+  });
+
+  it("v0.1.7 fix #2: triggers Site 2 fallback when expansion occurs ONLY in redactUntrusted", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/site2` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/site2`, title: "Site2" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return { root: { nodeId: 1, nodeType: 9, nodeName: "#document", children: [] } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, name: { value: "Site2" }, childIds: ["noise", "btn"] },
+            { nodeId: "noise", role: { value: "StaticText" }, name: { value: "EXPAND_TRIGGER" } },
+            { nodeId: "btn", role: { value: "button" }, name: { value: "Action" }, backendDOMNodeId: 301 },
+          ],
+        };
+      }
+      return {};
+    });
+
+    let redactUntrustedCalls = 0;
+    const resolver = new TargetResolver({
+      debuggerTransport: fake.port,
+      policy,
+      redactor: {
+        redactUrl: (u) => u,
+        redactText: (t) => t,
+        redactUntrusted: (w) => {
+          redactUntrustedCalls += 1;
+          if (w.content.includes("EXPAND_TRIGGER")) {
+            return { ...w, content: `${w.content} ${"X".repeat(500)}` };
+          }
+          return w;
+        },
+      },
+    });
+
+    const res = await resolver.captureSnapshot(1461, "1", {
+      compact: true,
+      maxSerializedContentBytes: 220,
+      inlineFallbackInteractive: true,
+    });
+    expect(redactUntrustedCalls).toBeGreaterThanOrEqual(2);
+    expect(res.snapshot.truncated).toBe(true);
+    expect(res.snapshot.content.content).not.toContain("EXPAND_TRIGGER");
+    expect(res.snapshot.content.content).toContain('button "Action"');
+    resolver.dispose();
+  });
+
+  it("v0.1.7 fix #3: recovers AX-absent modal shadow button across Site 1 and Site 2 fallback with exact backendNodeId", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    let triggerSite2 = false;
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/modal-shadow` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/modal-shadow`, title: "MS" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 2,
+                nodeType: 1,
+                nodeName: "DIALOG",
+                attributes: ["open", ""],
+                shadowRoots: [
+                  {
+                    nodeId: 3,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 4,
+                        backendNodeId: 7777,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-label", "Confirm Shadow Modal"],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { border: [0, 0, 120, 40, 120, 40, 0, 40], content: [0, 0, 120, 40, 120, 40, 0, 40] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-7777" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "boolean", value: true } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, name: { value: "MS" }, childIds: ["n1", "n2", "n3"] },
+            { nodeId: "n1", role: { value: "StaticText" }, name: { value: "NOISE_ONE" } },
+            { nodeId: "n2", role: { value: "StaticText" }, name: { value: "NOISE_TWO" } },
+            { nodeId: "n3", role: { value: "button" }, name: { value: "BgBtn" }, backendDOMNodeId: 7001 },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({
+      debuggerTransport: fake.port,
+      policy,
+      redactor: {
+        redactUrl: (u) => u,
+        redactText: (t) => t,
+        redactUntrusted: (w) => {
+          if (triggerSite2 && w.content.includes("NOISE_ONE")) {
+            return { ...w, content: `${w.content} ${"Z".repeat(600)}` };
+          }
+          return w;
+        },
+      },
+    });
+
+    // Site 1: node budget exhausted before reaching shadow loop.
+    const site1 = await resolver.captureSnapshot(1462, "1", {
+      compact: true,
+      maxNodes: 2,
+      inlineFallbackInteractive: true,
+    });
+    expect(site1.snapshot.truncated).toBe(true);
+    expect(site1.snapshot.content.content).toContain("Confirm Shadow Modal");
+    const site1Ref = site1.visibleRefs.find((r) => r.name === "Confirm Shadow Modal");
+    expect(site1Ref?.backendNodeId).toBe(7777);
+
+    // Site 2: redactUntrusted expansion overflows after primary emission.
+    triggerSite2 = true;
+    const site2 = await resolver.captureSnapshot(1462, "1", {
+      compact: true,
+      maxSerializedContentBytes: 240,
+      inlineFallbackInteractive: true,
+    });
+    expect(site2.snapshot.truncated).toBe(true);
+    expect(site2.snapshot.content.content).toContain("Confirm Shadow Modal");
+    const site2Ref = site2.visibleRefs.find((r) => r.name === "Confirm Shadow Modal");
+    expect(site2Ref?.backendNodeId).toBe(7777);
+    resolver.dispose();
+  });
+
+  it("v0.1.7 fix #4 & #8: inherits custom host label for light-DOM and open-shadow icon buttons, maps TR/TD/TH without refs, and gates non-modal table/heading refs", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/icon-btn` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/icon-btn`, title: "Icon" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 10,
+                nodeType: 1,
+                nodeName: "X-ICON-BUTTON",
+                attributes: ["aria-label", "Terminate scratchpad"],
+                children: [
+                  {
+                    nodeId: 11,
+                    backendNodeId: 5001,
+                    nodeType: 1,
+                    nodeName: "BUTTON",
+                    attributes: ["aria-label", ""],
+                    children: [{ nodeId: 12, nodeType: 3, nodeValue: "delete" }],
+                  },
+                ],
+              },
+              {
+                nodeId: 20,
+                nodeType: 1,
+                nodeName: "DIV",
+                shadowRoots: [
+                  {
+                    nodeId: 21,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 22,
+                        nodeType: 1,
+                        nodeName: "X-ICON-BUTTON",
+                        attributes: ["aria-label", "Terminate shadow"],
+                        shadowRoots: [
+                          {
+                            nodeId: 23,
+                            shadowRootType: "open",
+                            children: [
+                              {
+                                nodeId: 24,
+                                backendNodeId: 5002,
+                                nodeType: 1,
+                                nodeName: "BUTTON",
+                                attributes: ["aria-label", ""],
+                                children: [{ nodeId: 25, nodeType: 3, nodeValue: "delete" }],
+                              },
+                            ],
+                          },
+                        ],
+                      },
+                      {
+                        nodeId: 30,
+                        backendNodeId: 5010,
+                        nodeType: 1,
+                        nodeName: "TH",
+                        children: [{ nodeId: 31, nodeType: 3, nodeValue: "ColName" }],
+                      },
+                      {
+                        nodeId: 32,
+                        backendNodeId: 5011,
+                        nodeType: 1,
+                        nodeName: "TR",
+                        children: [
+                          {
+                            nodeId: 33,
+                            backendNodeId: 5012,
+                            nodeType: 1,
+                            nodeName: "TD",
+                            children: [{ nodeId: 34, nodeType: 3, nodeValue: "CellVal" }],
+                          },
+                        ],
+                      },
+                      {
+                        nodeId: 40,
+                        backendNodeId: 5020,
+                        nodeType: 1,
+                        nodeName: "H2",
+                        children: [{ nodeId: 41, nodeType: 3, nodeValue: "Shadow Heading" }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { border: [0, 0, 80, 24, 80, 24, 0, 24], content: [0, 0, 80, 24, 80, 24, 0, 24] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-icon" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "boolean", value: true } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, name: { value: "Icon" }, childIds: ["lightBtn"] },
+            { nodeId: "lightBtn", role: { value: "button" }, name: { value: "delete" }, backendDOMNodeId: 5001 },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const normal = await resolver.captureSnapshot(1463, "1", { compact: true });
+    const normalContent = normal.snapshot.content.content;
+    expect(normalContent).toContain('button "Terminate scratchpad"');
+    expect(normalContent).toContain('button "Terminate shadow" [shadow]');
+    expect(normal.visibleRefs.find((r) => r.name === "Terminate scratchpad")?.backendNodeId).toBe(5001);
+    expect(normal.visibleRefs.find((r) => r.name === "Terminate shadow")?.backendNodeId).toBe(5002);
+    expect(normalContent).toMatch(/columnheader "ColName" \[shadow\]/);
+    expect(normalContent).not.toMatch(/\[@e\d+\]\s+columnheader "ColName"/);
+    expect(normalContent).not.toMatch(/\[@e\d+\]\s+row /);
+    expect(normalContent).not.toMatch(/\[@e\d+\]\s+cell "CellVal"/);
+    // Normal snapshot keeps @eN ref on shadow heading (consistent with AX path).
+    expect(normalContent).toMatch(/\[@e\d+\]\s+heading "Shadow Heading" \[shadow\]/);
+
+    // interactiveOnly: true suppresses non-modal row/cell/columnheader and heading.
+    const interOnly = await resolver.captureSnapshot(1463, "1", {
+      compact: true,
+      interactiveOnly: true,
+    });
+    expect(interOnly.snapshot.content.content).not.toContain("ColName");
+    expect(interOnly.snapshot.content.content).not.toContain("CellVal");
+    expect(interOnly.snapshot.content.content).not.toContain("Shadow Heading");
+    expect(interOnly.snapshot.content.content).toContain('button "Terminate scratchpad"');
+    expect(interOnly.snapshot.content.content).toContain('button "Terminate shadow" [shadow]');
+    resolver.dispose();
+  });
+
+  it("v0.1.7 fix #7: rejects malformed Accessibility.getFullAXTree without nodes as incomplete", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/malformed-ax` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/malformed-ax`, title: "BadAX" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 2,
+                nodeType: 1,
+                nodeName: "DIV",
+                shadowRoots: [
+                  {
+                    nodeId: 3,
+                    shadowRootType: "open",
+                    children: [
+                      { nodeId: 4, backendNodeId: 6001, nodeType: 1, nodeName: "BUTTON", attributes: ["aria-label", "BlockedShadow"] },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        // Malformed response: missing `nodes` array.
+        return {};
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1464, "1", { compact: true });
+    expect(res.snapshot.truncated).toBe(true);
+    expect(res.snapshot.content.content).not.toContain("BlockedShadow");
+    resolver.dispose();
+  });
+
+  it("v0.1.7 fix #10 & #11: caps long safe label on sensitive control, ignores unrelated incomplete frame under requestedFrameId, and releases objectId when aborted", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const longSensitiveLabel = `Enter API key ${"K".repeat(300)}`;
+    const releaseCalls: Array<{ signalAborted?: boolean }> = [];
+    const controller = new AbortController();
+
+    const fake = createFakeCdpPort((_target, method, _params, _gen, signal) => {
+      if (method === "Page.getFrameTree") {
+        return {
+          frameTree: {
+            frame: { id: "root", url: `${ORIGIN_A}/sens` },
+            childFrames: [{ frame: { id: "child-other", parentId: "root", url: `${ORIGIN_A}/other` } }],
+          },
+        };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/sens`, title: "Sens" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              { nodeId: 2, backendNodeId: 8801, nodeType: 1, nodeName: "INPUT", attributes: ["type", "password"] },
+              {
+                nodeId: 3,
+                nodeType: 1,
+                nodeName: "DIV",
+                frameId: "child-other",
+                shadowRoots: [
+                  {
+                    nodeId: 4,
+                    shadowRootType: "open",
+                    children: [
+                      { nodeId: 5, backendNodeId: 8802, nodeType: 1, nodeName: "BUTTON", attributes: ["aria-label", "OtherFrame"] },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, name: { value: "Sens" }, childIds: ["pw"] },
+            { nodeId: "pw", role: { value: "textbox" }, name: { value: longSensitiveLabel }, value: { value: "pw-secret" }, backendDOMNodeId: 8801 },
+          ],
+        };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-abort" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        controller.abort();
+        throw new Error("aborted");
+      }
+      if (method === "Runtime.releaseObject") {
+        releaseCalls.push({ signalAborted: signal?.aborted });
+        return {};
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const snap = await resolver.captureSnapshot(1465, "1", {
+      compact: true,
+      frameId: "root",
+      maxLabelChars: 40,
+    });
+    expect(snap.snapshot.content.content).toContain(`"${"Enter API key "}${"K".repeat(26)}\u2026"`);
+    expect(snap.snapshot.content.content).toContain('value="[REDACTED]"');
+    const pwRef = snap.visibleRefs.find((r) => r.backendNodeId === 8801)!;
+    expect(pwRef).toBeDefined();
+
+    await expect(
+      resolver.readText(1465, "1", { target: { type: "ref", ref: pwRef.ref, expectedAttachmentGeneration: snap.snapshot.attachmentGeneration, expectedDocumentGeneration: snap.snapshot.documentGeneration } }, controller.signal),
+    ).rejects.toThrow();
+    expect(releaseCalls.length).toBe(1);
+    expect(releaseCalls[0]!.signalAborted).toBe(false);
+    resolver.dispose();
+  });
 });

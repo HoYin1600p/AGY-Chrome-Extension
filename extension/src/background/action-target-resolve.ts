@@ -149,6 +149,9 @@ async function tryScrollIntoViewIfNeeded(
     if (err instanceof PolicyError) {
       throw err;
     }
+    if (!isMissingNodeError(err) && !isBoxModelUnavailableError(err)) {
+      throw err;
+    }
   }
 }
 
@@ -292,7 +295,7 @@ async function settleRefBoundingBox(
         pinned,
         ctx,
       );
-      if (options.allowScroll) {
+      if (options.allowScroll && Date.now() < visibilityDeadline) {
         await tryScrollIntoViewIfNeeded(ctx, tabId, attachmentGeneration, pinned);
         assertPinnedFrameStable(
           resolver,
