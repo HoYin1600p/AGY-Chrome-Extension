@@ -35,7 +35,8 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
   return `(function() {
   return new Promise(function(resolve) {
     var MAX_SHADOW_ROOTS = 512;
-    var MAX_SCAN_NODES = 2500;
+    var MAX_SCAN_NODES = 50000;
+    var MAX_DISCOVERY_MS = 20;
     var MAX_BATCH_SCAN_NODES = 256;
     var MAX_SHADOW_DEPTH = 12;
     var MAX_MODAL_CANDIDATES = 32;
@@ -51,6 +52,7 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
     var rootOverflow = false;
     var depthOverflow = false;
     var nodeOverflow = false;
+    var batchOverflow = false;
     var modalTruncated = false;
     var discoveryIncomplete = false;
     var modalDiscoveryComplete = true;
@@ -194,8 +196,13 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
         }
       }
     }
+    function isDiscoveryExpired(state) {
+      if (state.deadlineMs === null) return false;
+      if (state.scannedCount > 0 && (state.scannedCount & 63) !== 0) return false;
+      return Date.now() >= state.deadlineMs;
+    }
     function scanSubtree(root, startDepth, startInModal, state) {
-      if (done || !root || root.nodeType !== 1 || state.hitNodeCap) return;
+      if (done || !root || root.nodeType !== 1 || state.hitNodeCap || state.hitTimeCap) return;
       var stack = [{ node: root, depth: startDepth, inModal: startInModal }];
       while (stack.length > 0) {
         if (done) return;
@@ -206,6 +213,11 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
         if (!node || typeof node !== "object" || state.scanned.has(node)) continue;
         if (state.scannedCount >= state.maxNodes) {
           state.hitNodeCap = true;
+          if (inModal) state.hitModalNodeCap = true;
+          break;
+        }
+        if (isDiscoveryExpired(state)) {
+          state.hitTimeCap = true;
           if (inModal) state.hitModalNodeCap = true;
           break;
         }
@@ -236,14 +248,18 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
         !nodeOverflow &&
         !rootOverflow &&
         !depthOverflow &&
+        !batchOverflow &&
         !discoveryIncomplete;
     }
     function discoverRoots() {
+      var discoveryBudgetMs = maxMs < MAX_DISCOVERY_MS ? maxMs : MAX_DISCOVERY_MS;
       var state = {
         scanned: new WeakSet(),
         scannedCount: 0,
         maxNodes: MAX_SCAN_NODES,
+        deadlineMs: Date.now() + discoveryBudgetMs,
         hitNodeCap: false,
+        hitTimeCap: false,
         hitModalNodeCap: false,
         newlyAttached: 0
       };
@@ -257,7 +273,7 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
             var limit = modals.length < MAX_MODAL_CANDIDATES ? modals.length : MAX_MODAL_CANDIDATES;
             for (var m = 0; m < limit; m++) {
               if (done) break;
-              if (state.hitNodeCap) {
+              if (state.hitNodeCap || state.hitTimeCap) {
                 nodeOverflow = true;
                 break;
               }
@@ -273,7 +289,7 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
         } catch (_err) {}
       }
       var body = document.body;
-      if (body && !done && !state.hitNodeCap) {
+      if (body && !done && !state.hitNodeCap && !state.hitTimeCap) {
         var bodySr = null;
         try { bodySr = body.shadowRoot || null; } catch (_err2) {}
         if (bodySr) {
@@ -286,7 +302,7 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
           }
           if (bodySrChildren && typeof bodySrChildren.length === "number") {
             for (var bs = bodySrChildren.length - 1; bs >= 0; bs--) {
-              if (done || state.hitNodeCap) break;
+              if (done || state.hitNodeCap || state.hitTimeCap) break;
               var bsc = bodySrChildren[bs];
               if (bsc && bsc.nodeType === 1) {
                 scanSubtree(bsc, 1, isModalElement(bsc), state);
@@ -300,17 +316,17 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
         }
         if (bodyChildren && typeof bodyChildren.length === "number") {
           for (var b = bodyChildren.length - 1; b >= 0; b--) {
-            if (done || state.hitNodeCap) break;
+            if (done || state.hitNodeCap || state.hitTimeCap) break;
             var bc = bodyChildren[b];
             if (bc && bc.nodeType === 1) {
               scanSubtree(bc, 0, isModalElement(bc), state);
             }
           }
         }
-      } else if (!body && !done && !state.hitNodeCap && document.documentElement && document.documentElement.nodeType === 1) {
+      } else if (!body && !done && !state.hitNodeCap && !state.hitTimeCap && document.documentElement && document.documentElement.nodeType === 1) {
         scanSubtree(document.documentElement, 0, false, state);
       }
-      if (state.hitNodeCap) {
+      if (state.hitNodeCap || state.hitTimeCap) {
         discoveryIncomplete = true;
       }
       updateModalDiscoveryComplete();
@@ -333,7 +349,9 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
                 scanned: new WeakSet(),
                 scannedCount: 0,
                 maxNodes: MAX_BATCH_SCAN_NODES,
+                deadlineMs: null,
                 hitNodeCap: false,
+                hitTimeCap: false,
                 hitModalNodeCap: false,
                 newlyAttached: 0
               };
@@ -347,6 +365,9 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
             }
             if (batchState.hitModalNodeCap) {
               nodeOverflow = true;
+            }
+            if (batchState.hitNodeCap) {
+              batchOverflow = true;
             }
           }
         }

@@ -14228,12 +14228,8 @@ describe("TargetResolver", () => {
 
   it("v0.1.7: keeps backend ID 8003 suppressed under both fallback rebuild sites", async () => {
     const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
-    const makeRedactor = (expand: boolean) => ({
-      redactUrl: (u: string) => u,
-      redactText: (t: string) => (expand && t.includes("ExpandMe") ? `${t} ${"R".repeat(400)}` : t),
-      redactUntrusted: <T extends { content: string }>(w: T) => w,
-    });
     let expandRedactor = false;
+    let redactUntrustedCalls = 0;
     const fake = createFakeCdpPort((_target, method) => {
       if (method === "Page.getFrameTree") {
         return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/fb8003` } } };
@@ -14300,9 +14296,16 @@ describe("TargetResolver", () => {
       debuggerTransport: fake.port,
       policy,
       redactor: {
-        redactUrl: (u) => makeRedactor(expandRedactor).redactUrl(u),
-        redactText: (t) => makeRedactor(expandRedactor).redactText(t),
-        redactUntrusted: (w) => makeRedactor(expandRedactor).redactUntrusted(w),
+        redactUrl: (u) => u,
+        redactText: (t) => t,
+        redactUntrusted: (w) => {
+          redactUntrustedCalls += 1;
+          // Expand ONLY inside redactUntrusted so Site 2 genuinely executes!
+          if (expandRedactor && w.content.includes("ExpandMe") && redactUntrustedCalls === 1) {
+            return { ...w, content: `${w.content} ${"R".repeat(400)}` };
+          }
+          return w;
+        },
       },
     });
 
@@ -14316,13 +14319,15 @@ describe("TargetResolver", () => {
     expect(site1.snapshot.content.content).not.toContain("Suppressed Shadow 8003");
     expect(site1.snapshot.content.content).not.toContain("[shadow]");
 
-    // Site 2: redactor expansion triggers post-primary rebuildInteractiveFallback.
+    // Site 2: redactUntrusted expansion triggers post-primary rebuildInteractiveFallback.
+    redactUntrustedCalls = 0;
     expandRedactor = true;
     const site2 = await resolver.captureSnapshot(1454, "1", {
       compact: true,
       maxSerializedContentBytes: 300,
       inlineFallbackInteractive: true,
     });
+    expect(redactUntrustedCalls).toBeGreaterThanOrEqual(2);
     expect(site2.snapshot.truncated).toBe(true);
     expect(site2.snapshot.content.content).not.toContain("Suppressed Shadow 8003");
     expect(site2.snapshot.content.content).not.toContain("[shadow]");
@@ -14350,8 +14355,8 @@ describe("TargetResolver", () => {
         if ((params as { frameId?: string } | undefined)?.frameId === "child") {
           return {
             nodes: [
-              { nodeId: "cr", role: { value: "RootWebArea" }, name: { value: "Child" }, frameId: "child", childIds: ["cb1"] },
-              { nodeId: "cb1", role: { value: "button" }, name: { value: "Child Button Extra Padding Text" }, frameId: "child", backendDOMNodeId: 201 },
+              { nodeId: "cr", role: { value: "generic" }, name: { value: "" }, frameId: "child", childIds: ["cb1"] },
+              { nodeId: "cb1", role: { value: "button" }, name: { value: "CHILD_EXPAND" }, frameId: "child", backendDOMNodeId: 201 },
             ],
           };
         }
@@ -14365,11 +14370,29 @@ describe("TargetResolver", () => {
       return {};
     });
 
-    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    let expandTriggered = 0;
+    const resolver = new TargetResolver({
+      debuggerTransport: fake.port,
+      policy,
+      redactor: {
+        redactUrl: (u) => u,
+        redactText: (t) => t,
+        redactUntrusted: (w) => {
+          // Force post-redaction expansion AFTER both frame blocks were admitted within budget
+          // so trimFinalLinesToBudget genuinely strips the orphan `# frame "child"` header.
+          if (w.content.includes("CHILD_EXPAND")) {
+            expandTriggered += 1;
+            return { ...w, content: `${w.content} ${"E".repeat(400)}` };
+          }
+          return w;
+        },
+      },
+    });
     const res = await resolver.captureSnapshot(1460, "1", {
       compact: true,
-      maxSerializedContentBytes: 120,
+      maxSerializedContentBytes: 300,
     });
+    expect(expandTriggered).toBeGreaterThan(0);
     expect(res.snapshot.truncated).toBe(true);
     expect(res.snapshot.content.content).not.toContain('# frame "child"');
     expect(res.snapshot.content.content).toContain("Keep");
@@ -14757,17 +14780,29 @@ describe("TargetResolver", () => {
               {
                 nodeId: 3,
                 nodeType: 1,
-                nodeName: "DIV",
+                nodeName: "IFRAME",
                 frameId: "child-other",
-                shadowRoots: [
-                  {
-                    nodeId: 4,
-                    shadowRootType: "open",
-                    children: [
-                      { nodeId: 5, backendNodeId: 8802, nodeType: 1, nodeName: "BUTTON", attributes: ["aria-label", "OtherFrame"] },
-                    ],
-                  },
-                ],
+                contentDocument: {
+                  nodeId: 4,
+                  nodeType: 9,
+                  nodeName: "#document",
+                  children: [
+                    {
+                      nodeId: 5,
+                      nodeType: 1,
+                      nodeName: "DIV",
+                      shadowRoots: [
+                        {
+                          nodeId: 6,
+                          shadowRootType: "open",
+                          children: [
+                            { nodeId: 7, backendNodeId: 8802, nodeType: 1, nodeName: "BUTTON", attributes: ["aria-label", "OtherFrame"] },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
               },
             ],
           },
@@ -14796,6 +14831,12 @@ describe("TargetResolver", () => {
     });
 
     const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const uncappedSnap = await resolver.captureSnapshot(1465, "1", {
+      compact: true,
+      frameId: "root",
+    });
+    expect(uncappedSnap.snapshot.truncated).toBe(false);
+    expect(uncappedSnap.snapshot.content.content).not.toContain("OtherFrame");
     const snap = await resolver.captureSnapshot(1465, "1", {
       compact: true,
       frameId: "root",
@@ -14803,6 +14844,7 @@ describe("TargetResolver", () => {
     });
     expect(snap.snapshot.content.content).toContain(`"${"Enter API key "}${"K".repeat(26)}\u2026"`);
     expect(snap.snapshot.content.content).toContain('value="[REDACTED]"');
+    expect(snap.snapshot.content.content).not.toContain("OtherFrame");
     const pwRef = snap.visibleRefs.find((r) => r.backendNodeId === 8801)!;
     expect(pwRef).toBeDefined();
 
@@ -14811,6 +14853,615 @@ describe("TargetResolver", () => {
     ).rejects.toThrow();
     expect(releaseCalls.length).toBe(1);
     expect(releaseCalls[0]!.signalAborted).toBe(false);
+    resolver.dispose();
+  });
+
+  it("Round 2 H5: does not inherit host label on non-button hosts or overwrite genuine button names, and deduplicates AX host+inner button refs", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r2-h5` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r2-h5`, title: "H5" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 10,
+                nodeType: 1,
+                nodeName: "CONFIRM-DIALOG",
+                attributes: ["aria-label", "Delete project"],
+                children: [
+                  {
+                    nodeId: 11,
+                    backendNodeId: 9001,
+                    nodeType: 1,
+                    nodeName: "BUTTON",
+                    children: [{ nodeId: 12, nodeType: 3, nodeValue: "Cancel" }],
+                  },
+                ],
+              },
+              {
+                nodeId: 20,
+                nodeType: 1,
+                nodeName: "ACCOUNT-PANEL",
+                attributes: ["aria-label", "Account settings"],
+                children: [
+                  {
+                    nodeId: 21,
+                    backendNodeId: 9002,
+                    nodeType: 1,
+                    nodeName: "BUTTON",
+                    children: [{ nodeId: 22, nodeType: 3, nodeValue: "Remove profile" }],
+                  },
+                ],
+              },
+              {
+                nodeId: 30,
+                backendNodeId: 9003,
+                nodeType: 1,
+                nodeName: "X-ICON-BUTTON",
+                attributes: ["role", "button", "aria-label", "Terminate scratchpad"],
+                children: [
+                  {
+                    nodeId: 31,
+                    backendNodeId: 9004,
+                    nodeType: 1,
+                    nodeName: "BUTTON",
+                    attributes: ["aria-label", ""],
+                    children: [{ nodeId: 32, nodeType: 3, nodeValue: "delete" }],
+                  },
+                ],
+              },
+              {
+                nodeId: 40,
+                backendNodeId: 9005,
+                nodeType: 1,
+                nodeName: "X-ICON-BUTTON",
+                attributes: ["role", "button", "aria-label", "Terminate shadow host"],
+                shadowRoots: [
+                  {
+                    nodeId: 41,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 42,
+                        backendNodeId: 9006,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-label", ""],
+                        children: [{ nodeId: 43, nodeType: 3, nodeValue: "close" }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, name: { value: "H5" }, childIds: ["b1", "b2", "h1", "h2"] },
+            { nodeId: "b1", role: { value: "button" }, name: { value: "Cancel" }, backendDOMNodeId: 9001 },
+            { nodeId: "b2", role: { value: "button" }, name: { value: "Remove profile" }, backendDOMNodeId: 9002 },
+            { nodeId: "h1", role: { value: "button" }, name: { value: "Terminate scratchpad" }, backendDOMNodeId: 9003, childIds: ["i1"] },
+            { nodeId: "i1", role: { value: "button" }, name: { value: "delete" }, backendDOMNodeId: 9004 },
+            { nodeId: "h2", role: { value: "button" }, name: { value: "Terminate shadow host" }, backendDOMNodeId: 9005, childIds: ["i2"] },
+            { nodeId: "i2", role: { value: "button" }, name: { value: "close" }, backendDOMNodeId: 9006 },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1470, "1", { compact: true });
+    expect(res.snapshot.content.content).toContain('button "Cancel"');
+    expect(res.snapshot.content.content).not.toContain("Delete project");
+    expect(res.snapshot.content.content).toContain('button "Remove profile"');
+    expect(res.snapshot.content.content).not.toContain("Account settings");
+    // Exactly 1 ref for light-DOM icon button (backend 9004), 1 ref for shadow icon button (backend 9006).
+    const lightRefs = res.visibleRefs.filter((r) => r.name === "Terminate scratchpad");
+    expect(lightRefs).toHaveLength(1);
+    expect(lightRefs[0]!.backendNodeId).toBe(9004);
+    const shadowRefs = res.visibleRefs.filter((r) => r.name === "Terminate shadow host");
+    expect(shadowRefs).toHaveLength(1);
+    expect(shadowRefs[0]!.backendNodeId).toBe(9006);
+    expect(res.visibleRefs).toHaveLength(4);
+    resolver.dispose();
+  });
+
+  it("Round 2 H6: blocks aria-labelledby leak from sensitive select option inside shadow root", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r2-h6` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r2-h6`, title: "H6" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 2,
+                nodeType: 1,
+                nodeName: "HOST-EL",
+                shadowRoots: [
+                  {
+                    nodeId: 3,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 4,
+                        nodeType: 1,
+                        nodeName: "SELECT",
+                        attributes: ["autocomplete", "cc-exp-month"],
+                        children: [
+                          {
+                            nodeId: 5,
+                            nodeType: 1,
+                            nodeName: "OPTION",
+                            attributes: ["id", "opt1"],
+                            children: [{ nodeId: 6, nodeType: 3, nodeValue: "CANARY" }],
+                          },
+                        ],
+                      },
+                      {
+                        nodeId: 7,
+                        backendNodeId: 9101,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-labelledby", "opt1"],
+                        children: [{ nodeId: 8, nodeType: 3, nodeValue: "SafeBtn" }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { border: [0, 0, 80, 24, 80, 24, 0, 24], content: [0, 0, 80, 24, 80, 24, 0, 24] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-9101" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "boolean", value: true } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return { nodes: [{ nodeId: "r", role: { value: "RootWebArea" }, name: { value: "H6" } }] };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1471, "1", { compact: true });
+    expect(res.snapshot.content.content).not.toContain("CANARY");
+    expect(res.snapshot.content.content).toContain("SafeBtn");
+    resolver.dispose();
+  });
+
+  it("Round 2 H4: enforces modal context budget on primary shadow headings and keeps shadow MODAL_ROLES non-ref under interactiveOnly", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const headings = Array.from({ length: 14 }, (_, idx) => ({
+      nodeId: 100 + idx,
+      backendNodeId: 9200 + idx,
+      nodeType: 1,
+      nodeName: "H2",
+      children: [{ nodeId: 200 + idx, nodeType: 3, nodeValue: `ShadowHeading ${idx + 1}` }],
+    }));
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r2-h4` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r2-h4`, title: "H4" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 2,
+                nodeType: 1,
+                nodeName: "DIV",
+                shadowRoots: [
+                  {
+                    nodeId: 3,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 4,
+                        backendNodeId: 9199,
+                        nodeType: 1,
+                        nodeName: "DIALOG",
+                        attributes: ["open", "", "aria-label", "Shadow Modal Title"],
+                        children: headings,
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { border: [0, 0, 200, 30, 200, 30, 0, 30], content: [0, 0, 200, 30, 200, 30, 0, 30] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-h4" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "boolean", value: true } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return { nodes: [{ nodeId: "r", role: { value: "RootWebArea" }, name: { value: "H4" } }] };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1472, "1", {
+      compact: true,
+      interactiveOnly: true,
+    });
+    expect(res.snapshot.truncated).toBe(true);
+    const content = res.snapshot.content.content;
+    // Named dialog is emitted as non-ref (no [@eN]) under interactiveOnly.
+    expect(content).toContain('dialog "Shadow Modal Title" [shadow]');
+    expect(content).not.toMatch(/\[@e\d+\]\s+dialog "Shadow Modal Title"/);
+    // Total modal context lines (dialog + headings) capped at 12.
+    const modalShadowLines = content.split("\n").filter((l) => l.includes("[shadow]"));
+    expect(modalShadowLines).toHaveLength(12);
+    expect(res.visibleRefs).toHaveLength(0);
+    resolver.dispose();
+  });
+
+  it("Round 2 H3: restores root # frame header before emitting root shadow button after child-frame AX block", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return {
+          frameTree: {
+            frame: { id: "root", url: `${ORIGIN_A}/r2-h3` },
+            childFrames: [{ frame: { id: "child-h3", parentId: "root", url: `${ORIGIN_A}/child` } }],
+          },
+        };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r2-h3`, title: "H3" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 2,
+                nodeType: 1,
+                nodeName: "HOST-EL",
+                shadowRoots: [
+                  {
+                    nodeId: 3,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 4,
+                        backendNodeId: 9301,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-label", "RootShadowAfterChild"],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { border: [0, 0, 100, 24, 100, 24, 0, 24], content: [0, 0, 100, 24, 100, 24, 0, 24] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-h3" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "boolean", value: true } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        if ((params as { frameId?: string } | undefined)?.frameId === "child-h3") {
+          return {
+            nodes: [
+              { nodeId: "cr", role: { value: "RootWebArea" }, name: { value: "Child" }, frameId: "child-h3", childIds: ["cb"] },
+              { nodeId: "cb", role: { value: "button" }, name: { value: "ChildAxBtn" }, frameId: "child-h3", backendDOMNodeId: 9300 },
+            ],
+          };
+        }
+        return {
+          nodes: [{ nodeId: "r", role: { value: "RootWebArea" }, name: { value: "H3" }, frameId: "root" }],
+        };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1473, "1", { compact: true });
+    const lines = res.snapshot.content.content.split("\n");
+    const childBtnIdx = lines.findIndex((l) => l.includes("ChildAxBtn"));
+    const restoredRootHeaderIdx = lines.findIndex((l, idx) => idx > childBtnIdx && l.startsWith('# frame "root"'));
+    const rootShadowIdx = lines.findIndex((l) => l.includes("RootShadowAfterChild"));
+    expect(childBtnIdx).toBeGreaterThan(-1);
+    expect(restoredRootHeaderIdx).toBeGreaterThan(childBtnIdx);
+    expect(rootShadowIdx).toBeGreaterThan(restoredRootHeaderIdx);
+    resolver.dispose();
+  });
+
+  it("Round 2 H2: retains all 64 cached modal shadow refs across Site 2 fallback and isolates AX box latency from shadow probe timer", async () => {
+    // (a) 64 AX-absent modal shadow buttons + Site 2 redaction fallback -> 64 probes total, all 64 retained!
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const modalButtons = Array.from({ length: 64 }, (_, idx) => ({
+      nodeId: 100 + idx,
+      backendNodeId: 9400 + idx,
+      nodeType: 1,
+      nodeName: "BUTTON",
+      attributes: ["aria-label", `MB${idx}`],
+    }));
+    let boxProbeCount = 0;
+    let expandInSite2 = false;
+    const fake64 = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r2-h2a` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r2-h2a`, title: "H2a" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 2,
+                nodeType: 1,
+                nodeName: "DIALOG",
+                attributes: ["open", ""],
+                shadowRoots: [{ nodeId: 3, shadowRootType: "open", children: modalButtons }],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        boxProbeCount += 1;
+        return { model: { border: [0, 0, 60, 24, 60, 24, 0, 24], content: [0, 0, 60, 24, 60, 24, 0, 24] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-h2a" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "boolean", value: true } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, name: { value: "H2a" }, childIds: ["noise"] },
+            { nodeId: "noise", role: { value: "StaticText" }, name: { value: "NOISE_H2A" } },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const resolver64 = new TargetResolver({
+      debuggerTransport: fake64.port,
+      policy,
+      redactor: {
+        redactUrl: (u) => u,
+        redactText: (t) => t,
+        redactUntrusted: (w) => {
+          if (expandInSite2 && w.content.includes("NOISE_H2A")) {
+            return { ...w, content: `${w.content} ${"Q".repeat(2000)}` };
+          }
+          return w;
+        },
+      },
+    });
+    expandInSite2 = true;
+    const res64 = await resolver64.captureSnapshot(1474, "1", {
+      compact: true,
+      maxSerializedContentBytes: 3000,
+      inlineFallbackInteractive: true,
+    });
+    expect(boxProbeCount).toBe(64);
+    expect(res64.visibleRefs).toHaveLength(64);
+    expect(res64.snapshot.content.content).not.toContain("NOISE_H2A");
+    resolver64.dispose();
+
+    // (b) Non-compact snapshot where AX box call takes >400 ms still recovers shadow control!
+    const fakeSlowAx = createFakeCdpPort(async (_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r2-h2b` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r2-h2b`, title: "H2b" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 2,
+                nodeType: 1,
+                nodeName: "HOST-EL",
+                shadowRoots: [
+                  {
+                    nodeId: 3,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 4,
+                        backendNodeId: 9502,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-label", "RecoveredAfterSlowAx"],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        if ((params as { backendNodeId?: number } | undefined)?.backendNodeId === 9501) {
+          await new Promise((resolve) => setTimeout(resolve, 450));
+        }
+        return { model: { border: [0, 0, 80, 24, 80, 24, 0, 24], content: [0, 0, 80, 24, 80, 24, 0, 24] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-h2b" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "boolean", value: true } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, name: { value: "H2b" }, childIds: ["axBtn"] },
+            { nodeId: "axBtn", role: { value: "button" }, name: { value: "SlowAxBtn" }, backendDOMNodeId: 9501 },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const resolverSlow = new TargetResolver({ debuggerTransport: fakeSlowAx.port, policy });
+    const resSlow = await resolverSlow.captureSnapshot(1475, "1", { compact: false });
+    expect(resSlow.snapshot.content.content).toContain("SlowAxBtn");
+    expect(resSlow.snapshot.content.content).toContain("RecoveredAfterSlowAx");
+    resolverSlow.dispose();
+  });
+
+  it("Round 2 slot dedup: prevents duplicate named slot reuse across sibling shadow buttons", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r2-slot` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r2-slot`, title: "Slot" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 2,
+                nodeType: 1,
+                nodeName: "MY-DUP-HOST",
+                children: [
+                  {
+                    nodeId: 3,
+                    nodeType: 1,
+                    nodeName: "SPAN",
+                    attributes: ["slot", "x"],
+                    children: [{ nodeId: 4, nodeType: 3, nodeValue: "Assigned" }],
+                  },
+                ],
+                shadowRoots: [
+                  {
+                    nodeId: 5,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 6,
+                        backendNodeId: 9601,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        children: [
+                          {
+                            nodeId: 7,
+                            nodeType: 1,
+                            nodeName: "SLOT",
+                            attributes: ["name", "x"],
+                            children: [{ nodeId: 8, nodeType: 3, nodeValue: "Fallback 1" }],
+                          },
+                        ],
+                      },
+                      {
+                        nodeId: 9,
+                        backendNodeId: 9602,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        children: [
+                          {
+                            nodeId: 10,
+                            nodeType: 1,
+                            nodeName: "SLOT",
+                            attributes: ["name", "x"],
+                            children: [{ nodeId: 11, nodeType: 3, nodeValue: "Fallback 2" }],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { border: [0, 0, 80, 24, 80, 24, 0, 24], content: [0, 0, 80, 24, 80, 24, 0, 24] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-slot" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "boolean", value: true } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return { nodes: [{ nodeId: "r", role: { value: "RootWebArea" }, name: { value: "Slot" } }] };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1476, "1", { compact: true });
+    expect(res.snapshot.content.content).toContain('button "Assigned" [shadow]');
+    expect(res.snapshot.content.content).toContain('button "Fallback 2" [shadow]');
     resolver.dispose();
   });
 });

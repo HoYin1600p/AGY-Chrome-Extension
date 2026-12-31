@@ -480,4 +480,166 @@ describe("dom-text-scripts", () => {
     expect(res.text).toContain("e f");
     expect(res.text).not.toContain("e   f");
   });
+
+  it("never leaks sensitive <select> option text via native innerText in page reads or text waits", () => {
+    const selectOnlyBody = el("BODY", {
+      innerText: "SECRET123",
+      childNodes: [
+        el("SELECT", {
+          attributes: { autocomplete: "cc-exp" },
+          childNodes: [el("OPTION", { childNodes: [text("SECRET123")] })],
+        }),
+      ],
+    });
+    expect(runScript(buildPageReadTextExpression(), selectOnlyBody)).toEqual({
+      text: "",
+      overflow: false,
+    });
+    expect(runScript(buildTextWaitExpression("SECRET123"), selectOnlyBody)).toEqual({
+      matched: false,
+      snippet: "",
+      overflow: false,
+    });
+
+    const mixedBody = el("BODY", {
+      innerText: "Card Expiry\nSECRET123",
+      childNodes: [
+        el("LABEL", { childNodes: [text("Card Expiry")] }),
+        el("SELECT", {
+          attributes: { autocomplete: "current-password" },
+          childNodes: [el("OPTION", { childNodes: [text("SECRET123")] })],
+        }),
+      ],
+    });
+    const mixedRead = runScript(buildPageReadTextExpression(), mixedBody) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(mixedRead.overflow).toBe(false);
+    expect(mixedRead.text).toContain("Card Expiry");
+    expect(mixedRead.text).not.toContain("SECRET123");
+    expect(runScript(buildTextWaitExpression("SECRET123"), mixedBody)).toEqual({
+      matched: false,
+      snippet: "",
+      overflow: false,
+    });
+    expect(runScript(buildTextWaitExpression("Card Expiry"), mixedBody)).toMatchObject({
+      matched: true,
+      snippet: "Card Expiry",
+      overflow: false,
+    });
+  });
+
+  it("makes zero getComputedStyle calls during the mark pass on a 15,000-element light-DOM page", () => {
+    const children: MockNode[] = new Array(15_000);
+    for (let i = 0; i < children.length; i += 1) {
+      children[i] = el("DIV", { childNodes: [el("SPAN", {})] });
+    }
+    const largeLightBody = el("BODY", {
+      innerText: "Plain 15k light-DOM page",
+      childNodes: children,
+    });
+
+    let gcsCalls = 0;
+    const throwingGcs = () => {
+      gcsCalls += 1;
+      throw new Error("getComputedStyle must not be called in mark pass");
+    };
+
+    const runWithGcs = (expr: string) => {
+      const fn = globalThis.Function(
+        "document",
+        "getComputedStyle",
+        `return (${expr});`,
+      ) as (doc: unknown, gcs: unknown) => unknown;
+      return fn({ body: largeLightBody, documentElement: largeLightBody }, throwingGcs);
+    };
+
+    expect(runWithGcs(buildPageReadTextExpression())).toEqual({
+      text: "Plain 15k light-DOM page",
+      overflow: false,
+    });
+    expect(gcsCalls).toBe(0);
+
+    expect(runWithGcs(buildTextWaitExpression("Plain 15k"))).toMatchObject({
+      matched: true,
+      snippet: "Plain 15k light-DOM page",
+      overflow: false,
+    });
+    expect(gcsCalls).toBe(0);
+  });
+
+  it("does not leak overlay text when markOverflow triggers", () => {
+    const spanCount = FLAT_DOM_TEXT_MAX_NODES + 5;
+    const startChildren: MockNode[] = [
+      el("DIV", { innerText: "Clean Start", childNodes: [text("Clean Start")] }),
+      el("AGY-CHROME-OVERLAY", {
+        innerText: "OVERLAY_SECRET_START",
+        childNodes: [text("OVERLAY_SECRET_START")],
+      }),
+    ];
+    for (let i = 0; i < spanCount; i += 1) {
+      startChildren.push(el("SPAN", {}));
+    }
+    const startOverlayBody = el("BODY", {
+      innerText: "Clean Start\nOVERLAY_SECRET_START",
+      childNodes: startChildren,
+    });
+    const startRes = runScript(buildPageReadTextExpression(), startOverlayBody) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(startRes.overflow).toBe(true);
+    expect(startRes.text).toContain("Clean Start");
+    expect(startRes.text).not.toContain("OVERLAY_SECRET_START");
+
+    const endChildren: MockNode[] = [
+      el("DIV", { innerText: "Clean End", childNodes: [text("Clean End")] }),
+    ];
+    for (let i = 0; i < spanCount; i += 1) {
+      endChildren.push(el("SPAN", {}));
+    }
+    endChildren.push(
+      el("DIV", {
+        attributes: { "data-agy-overlay": "1" },
+        innerText: "OVERLAY_SECRET_END",
+        childNodes: [text("OVERLAY_SECRET_END")],
+      }),
+    );
+    const endOverlayBody = el("BODY", {
+      innerText: "Clean End\nOVERLAY_SECRET_END",
+      childNodes: endChildren,
+    });
+    const endRes = runScript(buildPageReadTextExpression(), endOverlayBody) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(endRes.overflow).toBe(true);
+    expect(endRes.text).toContain("Clean End");
+    expect(endRes.text).not.toContain("OVERLAY_SECRET_END");
+  });
+
+  it("does not leak sensitive <select> text when markOverflow triggers", () => {
+    const children: MockNode[] = [
+      el("DIV", { innerText: "Clean Content", childNodes: [text("Clean Content")] }),
+      el("SELECT", {
+        attributes: { autocomplete: "cc-exp" },
+        childNodes: [el("OPTION", { childNodes: [text("CC_EXP_SECRET")] })],
+      }),
+    ];
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_NODES + 5; i += 1) {
+      children.push(el("SPAN", {}));
+    }
+    const body = el("BODY", {
+      innerText: "Clean Content\nCC_EXP_SECRET",
+      childNodes: children,
+    });
+    const res = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(true);
+    expect(res.text).toContain("Clean Content");
+    expect(res.text).not.toContain("CC_EXP_SECRET");
+  });
 });

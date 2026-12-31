@@ -949,9 +949,15 @@ function startColorServer() {
     `</body></html>`;
 
   const buildV017ColabSimHtml = ({ exhaustBudget = false } = {}) => {
-    const editorValues = Array.from({ length: 6 }, (_, i) =>
-      (`cell_${i + 1}_` + 'import torch; x = torch.randn(64, 64); '.repeat(10)).slice(0, 350),
-    );
+    const editorValues = Array.from({ length: 6 }, (_, i) => {
+      const base = `cell_${i + 1}_` + 'import torch; x = torch.randn(64, 64); '.repeat(10);
+      if (i === 0) {
+        // Place supplementary Unicode (UTF-16 surrogate pairs) across the 80-code-point
+        // boundary (code points 79, 80, 81; UTF-16 index 80 splits the second emoji).
+        return base.slice(0, 78) + '🚀🚀🚀' + base.slice(78, 344);
+      }
+      return base.slice(0, 350);
+    });
     const padBlock = exhaustBudget
       ? `<div id="v017-budget-pad">` +
         Array.from(
@@ -1026,9 +1032,7 @@ function startColorServer() {
       `  if (populateTimer !== null) clearTimeout(populateTimer);` +
       `  manageStatus.textContent = 'sessions_modal_open=true';` +
       `  const wrap = shadow.getElementById('shadow-root-wrap');` +
-      `  wrap.innerHTML = '<div role="dialog" aria-modal="true" aria-label="Active sessions"><h2>Active sessions</h2><p>Loading sessions…</p></div>';` +
-      `  populateTimer = setTimeout(() => {` +
-      `    populateTimer = null;` +
+      `  const populateSessionsModal = () => {` +
       `    wrap.innerHTML = ` +
       `      '<div role="dialog" aria-modal="true" aria-label="Active sessions">' +` +
       `      '<h2>Active sessions</h2>' +` +
@@ -1050,7 +1054,7 @@ function startColorServer() {
       `    const termShadowHost = shadow.getElementById('term-shadow-host');` +
       `    if (termShadowHost) {` +
       `      const btnShadow = termShadowHost.attachShadow({ mode: 'open' });` +
-      `      btnShadow.innerHTML = '<button id="term-shadow-btn" type="button" aria-label="Terminate scratchpad shadow">delete</button>';` +
+      `      btnShadow.innerHTML = '<button id="term-shadow-btn" type="button" aria-label="">delete</button>';` +
       `      const termShadowBtn = btnShadow.getElementById('term-shadow-btn');` +
       `      if (termShadowBtn) {` +
       `        termShadowBtn.addEventListener('click', () => {` +
@@ -1059,6 +1063,15 @@ function startColorServer() {
       `        });` +
       `      }` +
       `    }` +
+      `  };` +
+      `  if (${exhaustBudget ? 'true' : 'false'}) {` +
+      `    populateSessionsModal();` +
+      `    return;` +
+      `  }` +
+      `  wrap.innerHTML = '<div role="dialog" aria-modal="true" aria-label="Active sessions"><h2>Active sessions</h2><p>Loading sessions…</p></div>';` +
+      `  populateTimer = setTimeout(() => {` +
+      `    populateTimer = null;` +
+      `    populateSessionsModal();` +
       `  }, 160);` +
       `};` +
       `manageBtn.addEventListener('click', () => {` +
@@ -7165,10 +7178,12 @@ async function main() {
     })).json;
     const v017ModalRefs = parseCompactRefLines(v017ModalSnap);
     const v017LightTermRefs = v017ModalRefs.filter(
-      (r) => r.name.toLowerCase() === 'terminate scratchpad',
+      (r) => r.role.toLowerCase() === 'button' && r.name.toLowerCase() === 'terminate scratchpad',
     );
     const v017ShadowTermRefs = v017ModalRefs.filter(
-      (r) => r.name.toLowerCase() === 'terminate scratchpad shadow',
+      (r) =>
+        r.role.toLowerCase() === 'button' &&
+        r.name.toLowerCase() === 'terminate scratchpad shadow',
     );
     assert(
       v017LightTermRefs.length === 1,
@@ -7249,18 +7264,21 @@ async function main() {
       v017BudgetInlineText.includes('Active sessions'),
       `Check 48a (budget): expected delta.snapshot to retain Active sessions modal under AX budget exhaustion, content=${JSON.stringify(v017BudgetInlineText.slice(0, 1200))}`,
     );
-    if (v017BudgetInlineText.includes('Last execution')) {
-      assert(
-        v017BudgetInlineText.includes('Terminate scratchpad') &&
-          v017BudgetInlineText.includes('Terminate scratchpad shadow'),
-        `Check 48a (budget): expected populated delta.snapshot to retain both Terminate scratchpad actions, content=${JSON.stringify(v017BudgetInlineText.slice(0, 1200))}`,
+    assert(
+      v017BudgetInlineText.includes('Last execution'),
+      `Check 48a (budget): expected deterministically populated delta.snapshot to include "Last execution" (not "Loading sessions"), content=${JSON.stringify(v017BudgetInlineText.slice(0, 1200))}`,
+    );
+    const hasExactButtonName = (text, label) => {
+      const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`^\\s*(?:\\[@e\\d+\\]\\s+)?button\\s+"${escaped}"(?:\\s|$)`, 'im').test(
+        text,
       );
-    } else {
-      assert(
-        v017BudgetInlineText.includes('Loading sessions'),
-        `Check 48a (budget): expected pre-populate delta.snapshot to retain Loading sessions modal body, content=${JSON.stringify(v017BudgetInlineText.slice(0, 1200))}`,
-      );
-    }
+    };
+    assert(
+      hasExactButtonName(v017BudgetInlineText, 'Terminate scratchpad') &&
+        hasExactButtonName(v017BudgetInlineText, 'Terminate scratchpad shadow'),
+      `Check 48a (budget): expected populated delta.snapshot to retain exact button lines for both "Terminate scratchpad" and "Terminate scratchpad shadow", content=${JSON.stringify(v017BudgetInlineText.slice(0, 1200))}`,
+    );
     const v017BudgetWait = (await mcp.callToolOk('browser_wait', {
       tabId: redTabId,
       session: activeRedSession,
@@ -7286,10 +7304,12 @@ async function main() {
     })).json;
     const v017BudgetRefs = parseCompactRefLines(v017BudgetSnap);
     const v017BudgetLightTermRefs = v017BudgetRefs.filter(
-      (r) => r.name.toLowerCase() === 'terminate scratchpad',
+      (r) => r.role.toLowerCase() === 'button' && r.name.toLowerCase() === 'terminate scratchpad',
     );
     const v017BudgetShadowTermRefs = v017BudgetRefs.filter(
-      (r) => r.name.toLowerCase() === 'terminate scratchpad shadow',
+      (r) =>
+        r.role.toLowerCase() === 'button' &&
+        r.name.toLowerCase() === 'terminate scratchpad shadow',
     );
     assert(
       v017BudgetLightTermRefs.length === 1 && v017BudgetShadowTermRefs.length === 1,
@@ -7459,6 +7479,7 @@ async function main() {
       editorValueMatches.length === 6,
       `Check 48c: expected all 6 Editor content value="..." previews in delta.snapshot, got ${editorValueMatches.length}, content=${JSON.stringify(v017CapText.slice(0, 1600))}`,
     );
+    let sawBoundarySurrogatePair = false;
     for (const m of editorValueMatches) {
       let decoded = m[1];
       try {
@@ -7471,7 +7492,22 @@ async function main() {
         codePointLen === 81 && decoded.endsWith('…'),
         `Check 48c: expected inline value preview capped at 80 code points + '…' (81 total), got len=${codePointLen} val=${JSON.stringify(decoded)}`,
       );
+      assert(
+        !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(decoded),
+        `Check 48c: inline value preview must not contain lone UTF-16 surrogates, val=${JSON.stringify(decoded)}`,
+      );
+      if (decoded.endsWith('🚀🚀…')) {
+        assert(
+          decoded.length === 83,
+          `Check 48c: expected supplementary-Unicode preview to be 83 UTF-16 code units (81 code points), got ${decoded.length} val=${JSON.stringify(decoded)}`,
+        );
+        sawBoundarySurrogatePair = true;
+      }
     }
+    assert(
+      sawBoundarySurrogatePair,
+      `Check 48c: expected at least one Editor content preview to end with "🚀🚀…" across the 80-code-point cap boundary`,
+    );
     const v017RuntimeChip = findCompactRefByName(
       v017CapSnap,
       'L4 (Python 3)',
@@ -7545,8 +7581,11 @@ async function main() {
       reflowMeta.startEpoch > 0 &&
       v017ReflowClickSentEpoch >= reflowMeta.startEpoch &&
       v017ReflowClickSentEpoch < reflowMeta.endEpoch;
+    const v017ReflowNote = v017ReflowOverlapped
+      ? `dispatch_overlapped_hide=true, duration_ms=${reflowMeta.durationMs}`
+      : `WARNING: INCONCLUSIVE for retry proof (dispatch_overlapped_hide=false; click arrived after 200 ms hide window), duration_ms=${reflowMeta.durationMs}`;
     step(
-      `Check 48: v0.1.7 open-shadow dialog settle/piercing (light-DOM + shadow-nested icon button, +budget delta.snapshot), alertdialog interactiveOnly context (exclusive 3 refs), 6x 80+1 inline value cap (truncated=true), and 200 ms reflow retry (dispatch_overlapped_hide=${v017ReflowOverlapped}, duration_ms=${reflowMeta.durationMs})`,
+      `Check 48: v0.1.7 open-shadow dialog settle/piercing (light-DOM + shadow-nested icon button, +budget delta.snapshot), alertdialog interactiveOnly context (exclusive 3 refs), 6x 80+1 inline value cap (truncated=true, supplementary Unicode surrogate pair), and 200 ms reflow retry (${v017ReflowNote})`,
     );
 
     // Release primary tab cleanly.

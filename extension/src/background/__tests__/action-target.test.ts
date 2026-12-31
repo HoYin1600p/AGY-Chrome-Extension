@@ -8458,11 +8458,15 @@ describe("action-target", () => {
         ).rejects.toBe(transportErr);
       }
 
-      // (f) Benign box-model unavailable / missing-node scroll errors are ignored so settleRefBoundingBox classifies them.
-      {
+      // (f) Benign box-model unavailable / scroll-unavailable errors are ignored so settleRefBoundingBox classifies them.
+      for (const scrollMsg of [
+        "Could not compute box model.",
+        "Node does not have a layout object",
+        "Node is not an Element",
+      ]) {
         const fake = makeFakeCdp((_t, method) => {
           if (method === "DOM.scrollIntoViewIfNeeded") {
-            throw new Error("Could not compute box model.");
+            throw new Error(scrollMsg);
           }
           if (method === "DOM.getBoxModel") {
             throw new Error("Could not compute box model.");
@@ -8486,7 +8490,54 @@ describe("action-target", () => {
       }
     });
 
-    it("skips re-scroll when clock advances past visibilityDeadline during retry sleep", async () => {
+    it("recovers via transient visibility retry when BOTH initial and retry scroll throw 'Node does not have a layout object'", async () => {
+      let now = 3000;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        let scrollCalls = 0;
+        let boxCalls = 0;
+        const fake = makeFakeCdp((_t, method, params) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") {
+            scrollCalls += 1;
+            throw new Error("Node does not have a layout object");
+          }
+          if (method === "DOM.getBoxModel") {
+            boxCalls += 1;
+            if (boxCalls <= 2) {
+              throw new Error("Could not compute box model.");
+            }
+            return makeBox(80, 90);
+          }
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-scroll-retry" } };
+          if (method === "Runtime.callFunctionOn") {
+            if (params?.functionDeclaration === JS_IS_NODE_CONNECTED) {
+              return { result: { value: true } };
+            }
+            return { result: { type: "object", subtype: "null", value: null } };
+          }
+          if (method === "Runtime.releaseObject") return {};
+          if (method === "DOM.getNodeForLocation") return { backendNodeId: 100, frameId: "root" };
+          if (method === "DOM.describeNode") return { node: { backendNodeId: 100, nodeName: "BUTTON" } };
+          return {};
+        });
+        const { ctx, sleeps } = makeTrackedCtx(fake.port, {
+          now: () => now,
+          sleep: async (label) => {
+            now += label === "visibility_retry" ? TRANSIENT_VISIBILITY_POLL_MS : 16;
+          },
+        });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        const recipient = await target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx);
+        expect(recipient.backendNodeId).toBe(100);
+        expect(recipient.point).toEqual({ x: 100, y: 100 });
+        expect(scrollCalls).toBe(3); // 1 initial + 2 retries
+        expect(sleeps.filter((s) => s === "visibility_retry")).toHaveLength(2);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("skips re-scroll and extra DOM.getBoxModel when clock advances past visibilityDeadline during retry sleep", async () => {
       let now = 10_000;
       const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
       try {
@@ -8517,8 +8568,9 @@ describe("action-target", () => {
             err.protocolError.retryable === true,
         );
         expect(sleeps).toEqual(["visibility_retry"]);
-        // Only the initial pre-loop scrollIntoViewIfNeeded should have been called — zero post-sleep re-scrolls.
+        // Only the initial pre-loop scrollIntoViewIfNeeded and initial DOM.getBoxModel should have been called — zero post-deadline calls.
         expect(fake.calls.filter((c) => c.method === "DOM.scrollIntoViewIfNeeded")).toHaveLength(1);
+        expect(fake.calls.filter((c) => c.method === "DOM.getBoxModel")).toHaveLength(1);
       } finally {
         nowSpy.mockRestore();
       }

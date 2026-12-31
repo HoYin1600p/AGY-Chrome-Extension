@@ -36,6 +36,7 @@ import {
   boxesClose,
   isBoxModelUnavailableError,
   isMissingNodeError,
+  isScrollUnavailableError,
   makeTarget,
   quadToBoundingBox,
   requireAttachmentGen,
@@ -149,7 +150,7 @@ async function tryScrollIntoViewIfNeeded(
     if (err instanceof PolicyError) {
       throw err;
     }
-    if (!isMissingNodeError(err) && !isBoxModelUnavailableError(err)) {
+    if (!isMissingNodeError(err) && !isScrollUnavailableError(err)) {
       throw err;
     }
   }
@@ -295,7 +296,17 @@ async function settleRefBoundingBox(
         pinned,
         ctx,
       );
-      if (options.allowScroll && Date.now() < visibilityDeadline) {
+      if (Date.now() >= visibilityDeadline) {
+        throw new PolicyError(
+          makeProtocolError(
+            "ELEMENT_NOT_VISIBLE",
+            `Element ref "${pinned.ref}" has no visible layout box.`,
+            "not_started",
+            true,
+          ),
+        );
+      }
+      if (options.allowScroll) {
         await tryScrollIntoViewIfNeeded(ctx, tabId, attachmentGeneration, pinned);
         assertPinnedFrameStable(
           resolver,

@@ -75,6 +75,7 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
     var seenRoots = [];
     var rootStack = [document];
     var scannedRoots = 0;
+    var discoveryIncomplete = false;
     while (rootStack.length > 0 && scannedRoots < 64) {
       var root = rootStack.pop();
       if (!root || seenRoots.indexOf(root) !== -1) continue;
@@ -89,15 +90,26 @@ export const VISIBILITY_PROBE_FUNCTION = `function() {
         }
         var els = root.querySelectorAll("*");
         if (els) {
-          var elLimit = els.length < 2048 ? els.length : 2048;
-          for (var ei = 0; ei < elLimit; ei++) {
+          var minIndex = 0;
+          if (els.length > 2048) {
+            minIndex = els.length - 2048;
+            discoveryIncomplete = true;
+          }
+          var discovered = [];
+          for (var ei = els.length - 1; ei >= minIndex; ei--) {
             var sr = els[ei] && els[ei].shadowRoot;
             if (sr && seenRoots.indexOf(sr) === -1) {
-              rootStack.push(sr);
+              discovered.push(sr);
             }
+          }
+          for (var di = discovered.length - 1; di >= 0; di--) {
+            rootStack.push(discovered[di]);
           }
         }
       }
+    }
+    if (rootStack.length > 0 || discoveryIncomplete) {
+      return false;
     }
     if (modals.length > 0) {
       var insideModal = false;
@@ -429,40 +441,7 @@ export function orderShadowCandidates<T extends { inModalSubtree?: boolean }>(
 export function isCustomButtonHostWithInnerButton(node: ShadowDomNodeLike): boolean {
   const tag = (node.nodeName ?? "").toUpperCase();
   if (!tag.includes("-") || !tag.endsWith("-BUTTON")) return false;
-  if (!node.shadowRoots) return false;
-
-  const hasInnerButton = (cur: ShadowDomNodeLike, visited: Set<ShadowDomNodeLike>): boolean => {
-    if (visited.has(cur)) return false;
-    visited.add(cur);
-    const curTag = (cur.nodeName ?? "").toUpperCase();
-    const curAttrs = parseRawAttrs(cur.attributes);
-    if (curTag === "BUTTON" || (curAttrs.role ?? "").trim().toLowerCase() === "button") {
-      return true;
-    }
-    if (cur.children) {
-      for (const child of cur.children) {
-        if (hasInnerButton(child, visited)) return true;
-      }
-    }
-    if (cur.shadowRoots) {
-      for (const sr of cur.shadowRoots) {
-        if (sr.shadowRootType !== "open" || !sr.children) continue;
-        for (const child of sr.children) {
-          if (hasInnerButton(child, visited)) return true;
-        }
-      }
-    }
-    return false;
-  };
-
-  const visited = new Set<ShadowDomNodeLike>();
-  for (const sr of node.shadowRoots) {
-    if (sr.shadowRootType !== "open" || !sr.children) continue;
-    for (const child of sr.children) {
-      if (hasInnerButton(child, visited)) return true;
-    }
-  }
-  return false;
+  return findUnambiguousInnerButton(node) !== null;
 }
 
 export function shouldEmitNonRefShadowRole(
@@ -477,7 +456,134 @@ export function shouldEmitNonRefShadowRole(
   if (lower === "heading") {
     return interactiveOnly ? inModalSubtree : false;
   }
+  if (lower === "dialog" || lower === "alertdialog" || lower === "alert") {
+    return interactiveOnly;
+  }
   return false;
+}
+
+const KNOWN_ICON_LIGATURES = new Set<string>([
+  "delete",
+  "close",
+  "more_vert",
+  "more_horiz",
+  "add",
+  "edit",
+  "menu",
+  "check",
+  "clear",
+  "refresh",
+  "search",
+  "arrow_back",
+  "arrow_forward",
+  "expand_more",
+  "expand_less",
+  "chevron_left",
+  "chevron_right",
+  "cancel",
+  "done",
+  "info",
+  "warning",
+  "error",
+  "settings",
+  "copy",
+  "content_copy",
+  "visibility",
+  "visibility_off",
+  "play_arrow",
+  "stop",
+  "pause",
+]);
+
+export function isGenericIconLigatureText(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed === "") return true;
+  if (KNOWN_ICON_LIGATURES.has(trimmed)) return true;
+  return /^[a-z0-9_]{1,32}$/.test(trimmed);
+}
+
+/**
+ * Resolves whether a custom `*-BUTTON` host label may replace an inner button's
+ * own text/AX name. Returns `hostLabel` ONLY when the inner button's own text
+ * is empty or a generic Material icon ligature.
+ */
+export function resolveInheritedHostButtonLabel(
+  hostLabel: string | undefined,
+  ownText: string,
+): string | null {
+  if (!hostLabel) return null;
+  const trimmedHost = hostLabel.trim();
+  if (trimmedHost === "") return null;
+  return isGenericIconLigatureText(ownText) ? trimmedHost : null;
+}
+
+function hasMeaningfulTextOutsideNode(
+  host: ShadowDomNodeLike,
+  excludedNode: ShadowDomNodeLike,
+): boolean {
+  const openShadow = host.shadowRoots?.find((sr) => sr.shadowRootType === "open");
+  const lightPool = host.children ?? [];
+  const visited = new Set<ShadowDomNodeLike>();
+
+  const check = (cur: ShadowDomNodeLike): boolean => {
+    if (cur === excludedNode || visited.has(cur)) return false;
+    visited.add(cur);
+    if (cur.nodeType === 8) return false;
+    if (cur.nodeType === 3) {
+      return typeof cur.nodeValue === "string" && cur.nodeValue.trim() !== "";
+    }
+    const attrs = parseRawAttrs(cur.attributes);
+    const tag = (cur.nodeName ?? "").toUpperCase();
+    if (
+      tag !== "" &&
+      (NON_RENDERED_TEXT_TAGS.has(tag) ||
+        tag === "SVG" ||
+        isOverlayAttrs(tag, attrs) ||
+        isSensitiveInputAttrs(tag, attrs))
+    ) {
+      return false;
+    }
+    if (isHiddenByAttrs(attrs)) return false;
+    if (tag === "SLOT") {
+      const slotName = (attrs.name ?? "").trim();
+      let hasAssigned = false;
+      for (const lightChild of lightPool) {
+        if (lightChild.nodeType === 8) continue;
+        const lAttrs = parseRawAttrs(lightChild.attributes);
+        if ((lAttrs.slot ?? "").trim() === slotName) {
+          hasAssigned = true;
+          if (check(lightChild)) return true;
+        }
+      }
+      if (hasAssigned) return false;
+    }
+    if (cur.children) {
+      for (const child of cur.children) {
+        if (check(child)) return true;
+      }
+    }
+    return false;
+  };
+
+  const roots = openShadow ? (openShadow.children ?? []) : lightPool;
+  for (const child of roots) {
+    if (check(child)) return true;
+  }
+  return false;
+}
+
+/**
+ * Strictly matches icon-button-like custom element hosts (`*-BUTTON`) whose
+ * only meaningful content is a single unambiguous visible inner button.
+ * Rejects container/dialog/panel hosts like `<confirm-dialog>` or `<account-panel>`.
+ */
+export function findIconButtonHostTarget(host: ShadowDomNodeLike): ShadowDomNodeLike | null {
+  const hostTag = (host.nodeName ?? "").toUpperCase();
+  if (!hostTag.includes("-") || !hostTag.endsWith("-BUTTON")) return null;
+  const innerButton = findUnambiguousInnerButton(host);
+  if (!innerButton) return null;
+  if (hasMeaningfulTextOutsideNode(host, innerButton)) return null;
+  return innerButton;
 }
 
 /**
@@ -580,6 +686,15 @@ function collectScopeNodesById(root: ShadowDomNodeLike): Map<string, ShadowDomNo
   const byId = new Map<string, ShadowDomNodeLike>();
   const walk = (node: ShadowDomNodeLike): void => {
     const attrs = parseRawAttrs(node.attributes);
+    const tag = (node.nodeName ?? "").toUpperCase();
+    if (
+      tag !== "" &&
+      (NON_RENDERED_TEXT_TAGS.has(tag) ||
+        isOverlayAttrs(tag, attrs) ||
+        isSensitiveInputAttrs(tag, attrs))
+    ) {
+      return;
+    }
     const id = attrs.id?.trim();
     if (id && !byId.has(id)) {
       byId.set(id, node);

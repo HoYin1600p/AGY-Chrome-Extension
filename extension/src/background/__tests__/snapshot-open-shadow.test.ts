@@ -10,12 +10,16 @@ import {
   canRecoverShadowBackendId,
   createSessionShadowCache,
   extractCdpNodeText,
+  extractAriaLabelledByText,
+  findIconButtonHostTarget,
   findUnambiguousInnerButton,
   firstNonEmptyTrimmed,
   hasOwnButtonLabel,
   isCustomButtonHostWithInnerButton,
+  isGenericIconLigatureText,
   isShadowProbeResultVisible,
   orderShadowCandidates,
+  resolveInheritedHostButtonLabel,
   shouldEmitNonRefShadowRole,
   shouldMarkSkippedAxBackendId,
 } from "../snapshot-open-shadow.js";
@@ -314,6 +318,11 @@ describe("snapshot-open-shadow", () => {
     expect(shouldEmitNonRefShadowRole("columnheader", true, true)).toBe(true);
     expect(shouldEmitNonRefShadowRole("heading", true, true)).toBe(true);
     expect(shouldEmitNonRefShadowRole("heading", false, true)).toBe(false);
+    expect(shouldEmitNonRefShadowRole("dialog", false, false)).toBe(false);
+    expect(shouldEmitNonRefShadowRole("dialog", true, false)).toBe(false);
+    expect(shouldEmitNonRefShadowRole("dialog", true, true)).toBe(true);
+    expect(shouldEmitNonRefShadowRole("alertdialog", false, true)).toBe(true);
+    expect(shouldEmitNonRefShadowRole("alert", true, true)).toBe(true);
     expect(shouldEmitNonRefShadowRole("button", true)).toBe(false);
   });
 
@@ -474,5 +483,201 @@ describe("snapshot-open-shadow", () => {
       ],
     };
     expect(findUnambiguousInnerButton(twoBtnHost)).toBeNull();
+  });
+
+  it("Round 2: enforces strict icon-button host-label inheritance, blocks sensitive/overlay scopeById leaks, fails closed on visibility scan caps, and prevents sibling duplicate slot reuse", () => {
+    // 1. Strict *-BUTTON host matching and ligature gating (H5).
+    const dialogHost = {
+      nodeId: 10,
+      nodeName: "CONFIRM-DIALOG",
+      attributes: ["aria-label", "Delete project"],
+      children: [{ nodeId: 11, nodeName: "BUTTON", children: [{ nodeId: 12, nodeType: 3, nodeValue: "Cancel" }] }],
+    };
+    expect(findIconButtonHostTarget(dialogHost)).toBeNull();
+    expect(isCustomButtonHostWithInnerButton(dialogHost)).toBe(false);
+
+    const panelHost = {
+      nodeId: 13,
+      nodeName: "ACCOUNT-PANEL",
+      attributes: ["aria-label", "Account settings"],
+      children: [{ nodeId: 14, nodeName: "BUTTON", children: [{ nodeId: 15, nodeType: 3, nodeValue: "Remove profile" }] }],
+    };
+    expect(findIconButtonHostTarget(panelHost)).toBeNull();
+
+    const lightIconBtn = { nodeId: 16, nodeName: "BUTTON", attributes: ["aria-label", ""], children: [{ nodeId: 17, nodeType: 3, nodeValue: "delete" }] };
+    const lightIconHost = {
+      nodeId: 18,
+      nodeName: "X-ICON-BUTTON",
+      attributes: ["role", "button", "aria-label", "Terminate scratchpad"],
+      children: [lightIconBtn],
+    };
+    expect(findIconButtonHostTarget(lightIconHost)).toBe(lightIconBtn);
+    expect(isCustomButtonHostWithInnerButton(lightIconHost)).toBe(true);
+    expect(isGenericIconLigatureText("delete")).toBe(true);
+    expect(isGenericIconLigatureText("more_vert")).toBe(true);
+    expect(isGenericIconLigatureText("")).toBe(true);
+    expect(isGenericIconLigatureText("Cancel")).toBe(false);
+    expect(isGenericIconLigatureText("Remove profile")).toBe(false);
+    expect(resolveInheritedHostButtonLabel("Terminate scratchpad", "delete")).toBe("Terminate scratchpad");
+    expect(resolveInheritedHostButtonLabel("Terminate scratchpad", "Cancel")).toBeNull();
+    expect(resolveInheritedHostButtonLabel("Terminate scratchpad", "Remove profile")).toBeNull();
+
+    // Host with extra text outside inner button is rejected.
+    const noisyBtnHost = {
+      nodeId: 19,
+      nodeName: "X-ICON-BUTTON",
+      attributes: ["aria-label", "Wrapper"],
+      children: [
+        { nodeId: 20, nodeType: 3, nodeValue: "Extra context" },
+        { nodeId: 21, nodeName: "BUTTON", children: [{ nodeId: 22, nodeType: 3, nodeValue: "delete" }] },
+      ],
+    };
+    expect(findIconButtonHostTarget(noisyBtnHost)).toBeNull();
+
+    // 2. collectScopeNodesById skips sensitive & overlay subtrees (H6).
+    const sensRoot = {
+      nodeId: 30,
+      nodeType: 11,
+      shadowRootType: "open",
+      children: [
+        {
+          nodeId: 31,
+          nodeType: 1,
+          nodeName: "SELECT",
+          attributes: ["autocomplete", "cc-exp-month"],
+          children: [
+            {
+              nodeId: 32,
+              nodeType: 1,
+              nodeName: "OPTION",
+              attributes: ["id", "opt1"],
+              children: [{ nodeId: 33, nodeType: 3, nodeValue: "CANARY" }],
+            },
+          ],
+        },
+        {
+          nodeId: 34,
+          nodeType: 1,
+          nodeName: "DIV",
+          attributes: ["data-agy-overlay", "1"],
+          children: [
+            {
+              nodeId: 35,
+              nodeType: 1,
+              nodeName: "SPAN",
+              attributes: ["id", "ov1"],
+              children: [{ nodeId: 36, nodeType: 3, nodeValue: "OVERLAY_CANARY" }],
+            },
+          ],
+        },
+        {
+          nodeId: 37,
+          nodeType: 1,
+          nodeName: "BUTTON",
+          attributes: ["aria-labelledby", "opt1 ov1"],
+        },
+      ],
+    };
+    const scopeMap = buildShadowScopeNodesMap(sensRoot);
+    expect(scopeMap.has("opt1")).toBe(false);
+    expect(scopeMap.has("ov1")).toBe(false);
+    expect(
+      extractAriaLabelledByText(sensRoot.children[2]!, { scopeNodesById: scopeMap }),
+    ).toBe("");
+
+    // 3. VISIBILITY_PROBE_FUNCTION tail-backward scan & fail-closed on >2048 elements or >64 roots.
+    const runProbe = (target: unknown, mockDocument?: unknown): boolean =>
+      vm.runInNewContext(`(${VISIBILITY_PROBE_FUNCTION}).call(target)`, {
+        target,
+        document: mockDocument,
+      }) as boolean;
+
+    const accessOrder: number[] = [];
+    const earlyHost = {
+      nodeType: 1,
+      parentNode: null as unknown,
+      inert: false,
+      getAttribute: () => null,
+      get shadowRoot() {
+        accessOrder.push(0);
+        return null;
+      },
+    };
+    const lateModalHost = {
+      nodeType: 1,
+      parentNode: null as unknown,
+      inert: false,
+      getAttribute: () => null,
+      get shadowRoot() {
+        accessOrder.push(1);
+        return null;
+      },
+    };
+    const probeBtn = { nodeType: 1, parentNode: null as unknown, inert: false, getAttribute: () => null };
+    const orderDoc = {
+      nodeType: 9,
+      parentNode: null,
+      querySelectorAll: (sel: string) => (sel === "*" ? [earlyHost, lateModalHost] : []),
+    };
+    probeBtn.parentNode = orderDoc;
+    expect(runProbe(probeBtn, orderDoc)).toBe(true);
+    expect(accessOrder).toEqual([1, 0]);
+
+    // >2048 elements fails closed.
+    const hugeEls = Array.from({ length: 2049 }, () => ({ shadowRoot: null }));
+    const hugeDoc = {
+      nodeType: 9,
+      parentNode: null,
+      querySelectorAll: (sel: string) => (sel === "*" ? hugeEls : []),
+    };
+    expect(runProbe(probeBtn, hugeDoc)).toBe(false);
+
+    // >64 shadow roots fails closed.
+    const manyHosts = Array.from({ length: 65 }, () => {
+      const sr = {
+        nodeType: 11,
+        querySelectorAll: () => [],
+      };
+      return { shadowRoot: sr };
+    });
+    const manyRootsDoc = {
+      nodeType: 9,
+      parentNode: null,
+      querySelectorAll: (sel: string) => (sel === "*" ? manyHosts : []),
+    };
+    expect(runProbe(probeBtn, manyRootsDoc)).toBe(false);
+
+    // 4. Duplicate named slot consumed across sibling extractions when sharing sets.
+    const lightAssigned = {
+      nodeId: 401,
+      nodeType: 1,
+      nodeName: "SPAN",
+      attributes: ["slot", "x"],
+      children: [{ nodeId: 402, nodeType: 3, nodeValue: "Assigned" }],
+    };
+    const sibBtn1 = {
+      nodeId: 403,
+      nodeType: 1,
+      nodeName: "BUTTON",
+      children: [
+        { nodeId: 404, nodeType: 1, nodeName: "SLOT", attributes: ["name", "x"], children: [{ nodeId: 405, nodeType: 3, nodeValue: "Fallback 1" }] },
+      ],
+    };
+    const sibBtn2 = {
+      nodeId: 406,
+      nodeType: 1,
+      nodeName: "BUTTON",
+      children: [
+        { nodeId: 407, nodeType: 1, nodeName: "SLOT", attributes: ["name", "x"], children: [{ nodeId: 408, nodeType: 3, nodeValue: "Fallback 2" }] },
+      ],
+    };
+    const consumedNodes = new Set<typeof lightAssigned>();
+    const consumedNodeIds = new Set<number>();
+    expect(
+      extractCdpNodeText(sibBtn1, { hostLightChildren: [lightAssigned], consumedSlotNodes: consumedNodes, consumedSlotNodeIds: consumedNodeIds }),
+    ).toBe("Assigned");
+    expect(
+      extractCdpNodeText(sibBtn2, { hostLightChildren: [lightAssigned], consumedSlotNodes: consumedNodes, consumedSlotNodeIds: consumedNodeIds }),
+    ).toBe("Fallback 2");
   });
 });
