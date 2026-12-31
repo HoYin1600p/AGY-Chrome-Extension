@@ -3314,28 +3314,34 @@ describe("OPT-5 browser_tab_open includeSnapshot", () => {
       adoptPersistedDialog: vi.fn(async () => undefined),
     };
     const targetResolver = {
-      captureSnapshot: vi.fn(async (tabId: number, docGen: string) => {
-        const live = tabs.get(tabId);
-        const snapUrl = live?.url || "https://example.com/";
-        const snapTitle = live?.title ?? "Example";
-        return {
-          snapshot: {
-            tabId,
-            attachmentGeneration: "7",
-            documentGeneration: docGen,
-            url: snapUrl,
-            urlTruncated: false,
-            title: snapTitle,
-            titleTruncated: false,
-            nodeCount: 1,
-            truncated: false,
-            content: { origin: "https://example.com", boundary: "b", content: '[@e1] button "Go"' },
-            refs: [],
-          },
-          visibleRefs: [],
-          publish: () => true,
-        };
-      }),
+      captureSnapshot: vi.fn(
+        async (
+          tabId: number,
+          docGen: string,
+          _opts?: { maxSerializedContentBytes?: number },
+        ) => {
+          const live = tabs.get(tabId);
+          const snapUrl = live?.url || "https://example.com/";
+          const snapTitle = live?.title ?? "Example";
+          return {
+            snapshot: {
+              tabId,
+              attachmentGeneration: "7",
+              documentGeneration: docGen,
+              url: snapUrl,
+              urlTruncated: false,
+              title: snapTitle,
+              titleTruncated: false,
+              nodeCount: 1,
+              truncated: false,
+              content: { origin: "https://example.com", boundary: "b", content: '[@e1] button "Go"' },
+              refs: [],
+            },
+            visibleRefs: [],
+            publish: () => true,
+          };
+        },
+      ),
       getTabNavRevision: vi.fn(() => 1),
       hasFrameTree: vi.fn(() => true),
       onTabDetached: vi.fn(),
@@ -3362,10 +3368,10 @@ describe("OPT-5 browser_tab_open includeSnapshot", () => {
               }),
           ),
           getRuntimeStateSnapshot: vi.fn((tabId: number) => ({
-            execution: "idle" as const,
+            execution: "idle" as "idle" | "executing",
             state: {
               attachment: cdp.isAttached(tabId) ? ("attached" as const) : ("detached" as const),
-              execution: "idle" as const,
+              execution: "idle" as "idle" | "executing",
               humanAuthority: paused ? ("paused" as const) : ("active" as const),
               activeDialogGeneration: null,
             },
@@ -3945,5 +3951,155 @@ describe("OPT-5 browser_tab_open includeSnapshot", () => {
     expect(driftFix.attachmentCoordinator.ensureFullyPrepared).not.toHaveBeenCalled();
     expect(dDrift.snapshotSkippedReason).toBe("navigation_pending");
     driftFix.expectAllListenersCleaned();
+  });
+
+  it("accounts for refreshed snapshot emoji title growth in MCP byte budget and refreshes runtimeState after lane completion", async () => {
+    const clock = 2_000;
+    const growEmojiTitle = "😀".repeat(600);
+    const overflowEmojiTitle = "😀".repeat(1_500);
+    const measureMcpBytes = (data: unknown): number => {
+      const inner = JSON.stringify({
+        v: 1,
+        kind: "response",
+        id: "00000000-0000-4000-8000-000000000000",
+        body: { status: "ok", result: { tool: "browser_tab_open", data } },
+      });
+      return new TextEncoder().encode(
+        JSON.stringify({ content: [{ type: "text", text: inner }], isError: false }),
+      ).length;
+    };
+
+    // Case 1: Moderate emoji title (600 chars = 2,400 B each in tab + snapshot) grows between initial
+    // sampling (title: "") and snapshot serialization. First capture overflows because content ignores
+    // tab.title growth; recapture shrinks content to fit -> final MCP-wrapped response <= 10,240 B.
+    const growFix = makeOpt5Fixture(
+      { status: "complete", url: "https://example.com/", title: "" },
+      { withScheduler: true, now: () => clock },
+    );
+    let executing = false;
+    let sawExecuting = false;
+    growFix.tabScheduler!.runNormalLane.mockImplementationOnce(
+      async (tabId, _lease, _dl, signal, fn) => {
+        executing = true;
+        try {
+          return await fn({
+            tabId,
+            scopedCdp: growFix.cdp,
+            signal,
+            getAttachmentGeneration: () => growFix.cdp.getAttachmentGeneration(tabId) ?? "7",
+            assertActive: () => {},
+            isTerminated: () => false,
+          });
+        } finally {
+          executing = false;
+        }
+      },
+    );
+    growFix.tabScheduler!.getRuntimeStateSnapshot.mockImplementation((tabId: number) => {
+      if (executing) sawExecuting = true;
+      return {
+        execution: executing ? ("executing" as const) : ("idle" as const),
+        state: {
+          attachment: growFix.cdp.isAttached(tabId) ? ("attached" as const) : ("detached" as const),
+          execution: executing ? ("executing" as const) : ("idle" as const),
+          humanAuthority: "active" as const,
+          activeDialogGeneration: null,
+        },
+      };
+    });
+    growFix.targetResolver.captureSnapshot.mockImplementation(
+      async (
+        tabId: number,
+        docGen: string,
+        opts?: { maxSerializedContentBytes?: number },
+      ) => {
+        const cap = opts?.maxSerializedContentBytes ?? 1_000;
+        const contentStr = "a".repeat(Math.max(100, cap));
+        return {
+          snapshot: {
+            tabId,
+            attachmentGeneration: "7",
+            documentGeneration: docGen,
+            url: "https://example.com/",
+            urlTruncated: false,
+            title: growEmojiTitle,
+            titleTruncated: false,
+            nodeCount: 1,
+            truncated: true,
+            content: { origin: "https://example.com", boundary: "b", content: contentStr },
+            refs: [],
+          },
+          visibleRefs: [],
+          publish: () => true,
+        };
+      },
+    );
+
+    const dGrow = expectTabOpenOk(
+      await growFix.handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "opt5_emoji_grow",
+        clientSessionId: "cs_1",
+        connectionId: "conn_1",
+        deadlineMs: 10_000,
+        command: {
+          tool: "browser_tab_open",
+          params: { url: "https://example.com/", includeSnapshot: true },
+        },
+      }),
+    );
+    expect(sawExecuting).toBe(true);
+    expect(dGrow.tab.runtimeState.execution).toBe("idle");
+    expect(dGrow.snapshot).toBeDefined();
+    expect(dGrow.tab.title).toBe(dGrow.snapshot!.title);
+    const { resumeCredential: _rc, ...leaseWithoutCred } = dGrow.lease!;
+    const wrappedBytes = measureMcpBytes({ ...dGrow, lease: leaseWithoutCred });
+    expect(wrappedBytes).toBeLessThanOrEqual(10_240);
+    growFix.expectAllListenersCleaned();
+
+    // Case 2: Snapshot with 1,500 emoji title (6,000 B each in tab + snapshot) exceeds 10,240 B
+    // even with empty content -> skipped as output_budget_exceeded and runtimeState is idle.
+    const overflowFix = makeOpt5Fixture(
+      { status: "complete", url: "https://example.com/", title: "" },
+      { withScheduler: true, now: () => clock },
+    );
+    overflowFix.targetResolver.captureSnapshot.mockImplementation(
+      async (tabId: number, docGen: string) => ({
+        snapshot: {
+          tabId,
+          attachmentGeneration: "7",
+          documentGeneration: docGen,
+          url: "https://example.com/",
+          urlTruncated: false,
+          title: overflowEmojiTitle,
+          titleTruncated: false,
+          nodeCount: 1,
+          truncated: false,
+          content: { origin: "https://example.com", boundary: "b", content: "x".repeat(4_000) },
+          refs: [],
+        },
+        visibleRefs: [],
+        publish: () => true,
+      }),
+    );
+    const dOverflow = expectTabOpenOk(
+      await overflowFix.handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "opt5_emoji_overflow",
+        clientSessionId: "cs_1",
+        connectionId: "conn_1",
+        deadlineMs: 10_000,
+        command: {
+          tool: "browser_tab_open",
+          params: { url: "https://example.com/", includeSnapshot: true },
+        },
+      }),
+    );
+    expect(dOverflow.snapshot).toBeUndefined();
+    expect(dOverflow.snapshotSkippedReason).toBe("output_budget_exceeded");
+    expect(dOverflow.tab.runtimeState.execution).toBe("idle");
+    overflowFix.expectAllListenersCleaned();
   });
 });

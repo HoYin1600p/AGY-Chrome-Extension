@@ -309,11 +309,32 @@ async function captureBoundedSnapshot(options: {
   readonly captureDeadlineAtMs: number;
   readonly nowFn: () => number;
   readonly signal: AbortSignal;
+  readonly parentSignal: AbortSignal;
+  readonly didTimeout: () => boolean;
 }): Promise<
   | { readonly ok: true; readonly sanitized: SnapshotOutput; readonly publish?: () => boolean }
   | { readonly ok: false; readonly reason: SnapshotSkipReason }
 > {
-  const { input, fence, liveMeta, settled, captureDeadlineAtMs, nowFn, signal } = options;
+  const {
+    input,
+    fence,
+    liveMeta,
+    settled,
+    captureDeadlineAtMs,
+    nowFn,
+    signal,
+    parentSignal,
+    didTimeout,
+  } = options;
+  const classifyAbortOrDeadline = (): SnapshotSkipReason => {
+    if (fence.isDialogOpened() || input.deps.dialogCoordinator.hasActiveDialog(input.tabId)) {
+      return "dialog_active";
+    }
+    if (didTimeout() || (!parentSignal.aborted && nowFn() >= captureDeadlineAtMs)) {
+      return "deadline_insufficient";
+    }
+    return "capture_failed";
+  };
   const invokeCapture = (budget: number) =>
     input.deps.targetResolver.captureSnapshot(
       input.tabId,
@@ -356,11 +377,11 @@ async function captureBoundedSnapshot(options: {
     return { ok: false, reason: "output_budget_exceeded" };
   }
   if (signal.aborted || nowFn() >= captureDeadlineAtMs) {
-    return { ok: false, reason: "deadline_insufficient" };
+    return { ok: false, reason: classifyAbortOrDeadline() };
   }
   const retryRes = await invokeCapture(tighterBudget);
   if (signal.aborted || nowFn() >= captureDeadlineAtMs) {
-    return { ok: false, reason: "deadline_insufficient" };
+    return { ok: false, reason: classifyAbortOrDeadline() };
   }
   const retrySanitized = sanitizeInlineSnapshot(retryRes.snapshot, input.deps.redactor);
   if (retrySanitized.tabId !== input.tabId || retrySanitized.documentGeneration !== fence.docGen) {
@@ -461,6 +482,8 @@ async function runSingleCaptureAttempt(options: {
       captureDeadlineAtMs,
       nowFn,
       signal: dl.signal,
+      parentSignal,
+      didTimeout: dl.didTimeout,
     });
     if (!bounded.ok) {
       return { snapshotSkippedReason: dialogFired ? "dialog_active" : bounded.reason };

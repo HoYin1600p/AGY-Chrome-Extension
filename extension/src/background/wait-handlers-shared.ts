@@ -14,7 +14,6 @@ import {
 import {
   DEADLINE_RESERVE_MS,
   delayWithAbort,
-  readTabMetadataSafe,
   resolveLiveDocGen,
 } from "./action-dispatch.js";
 import type { CdpPort } from "./debugger-transport.js";
@@ -40,6 +39,7 @@ import {
 import type { PostActionSnapshotSettleConfig } from "./post-action-snapshot-settle.js";
 import type { WebNavigationCommittedEventLike } from "./navigation-wait-types.js";
 import type { TabsApiLike } from "./tab-handlers.js";
+import { getDisplayTabUrl, validateTabUrls } from "./tab-handlers-helpers.js";
 
 export const DEFAULT_POLL_INTERVAL_MS = 100;
 export const DIALOG_INTERRUPTED_SUMMARY = "Wait interrupted: dialog active";
@@ -230,6 +230,40 @@ export function redactTextSnippet(
   return snippet;
 }
 
+export interface ValidatedWaitTabMeta {
+  readonly url: string;
+  readonly title: string;
+  readonly blocked: boolean;
+}
+
+/**
+ * Reads tab metadata and validates BOTH committed `url` and `pendingUrl` against
+ * origin policy. Returns the safe `fallback` with `blocked: true` whenever policy
+ * validation fails or the tab cannot be verified.
+ */
+export async function readValidatedWaitTabMeta(
+  deps: Pick<WaitHandlersDeps, "policy" | "tabsApi">,
+  tabId: number,
+  fallback: { readonly url: string; readonly title: string } = { url: "", title: "" },
+): Promise<ValidatedWaitTabMeta> {
+  if (!deps.tabsApi) {
+    return { url: fallback.url, title: fallback.title, blocked: false };
+  }
+  try {
+    const tab = await deps.tabsApi.get(tabId);
+    if (!tab || !validateTabUrls(deps.policy, tab, true).ok) {
+      return { url: fallback.url, title: fallback.title, blocked: true };
+    }
+    return {
+      url: getDisplayTabUrl(tab, fallback.url),
+      title: tab.title ?? fallback.title,
+      blocked: false,
+    };
+  } catch {
+    return { url: fallback.url, title: fallback.title, blocked: false };
+  }
+}
+
 export async function buildWaitDelta(
   deps: WaitHandlersDeps,
   tabId: number,
@@ -245,11 +279,24 @@ export async function buildWaitDelta(
     readonly url: string;
     readonly title: string;
     readonly docGen?: import("../shared/generated/protocol.js").DocumentGeneration;
+    readonly urlTruncated?: boolean;
+    readonly titleTruncated?: boolean;
   },
+  fallbackMeta: { readonly url: string; readonly title: string } = { url: "", title: "" },
 ): Promise<ActionDelta> {
   const meta = metadataOverride
-    ? { url: metadataOverride.url, title: metadataOverride.title }
-    : await readTabMetadataSafe(deps.tabsApi, tabId, { url: "", title: "" });
+    ? {
+        url: metadataOverride.url,
+        title: metadataOverride.title,
+        urlTruncated: metadataOverride.urlTruncated,
+        titleTruncated: metadataOverride.titleTruncated,
+        blocked: false,
+      }
+    : {
+        ...(await readValidatedWaitTabMeta(deps, tabId, fallbackMeta)),
+        urlTruncated: undefined,
+        titleTruncated: undefined,
+      };
   const dialog = deps.dialogCoordinator.getDialogInfoForRequester(tabId, requester);
   const runtimeState = deps.scheduler.getRuntimeStateSnapshot(tabId).state;
   const attachmentGeneration = deps.attachmentCoordinator.getAttachmentGeneration(tabId) ?? null;
@@ -259,7 +306,9 @@ export async function buildWaitDelta(
     documentGeneration:
       metadataOverride?.docGen ?? resolveLiveDocGen(deps.policy, tabId, lease.documentGeneration),
     url: meta.url,
+    urlTruncated: meta.urlTruncated,
     title: meta.title,
+    titleTruncated: meta.titleTruncated,
     focusedRef: null,
     runtimeState,
     dialog,

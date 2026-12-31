@@ -186,7 +186,7 @@ function makeWaitHarness(options?: {
   };
 
   const waitHandlers = createWaitHandlers({
-    policy: {} as never,
+    policy: { checkUrlAllowed: () => ({ ok: true }) } as never,
     cdp: cdp as never,
     tabsApi: tabsApi as never,
     targetResolver: targetResolver as never,
@@ -330,7 +330,7 @@ describe("wait-handlers", () => {
       })),
     };
     const wh = createWaitHandlers({
-      policy: {} as never,
+      policy: { checkUrlAllowed: () => ({ ok: true }) } as never,
       cdp: { onEvent: () => () => {} } as never,
       tabsApi: { get: vi.fn().mockResolvedValue({ url: "https://example.com", title: "T" }) } as never,
       targetResolver: h.targetResolver as never,
@@ -639,7 +639,10 @@ describe("wait-handlers", () => {
       }),
     };
     const wh = (await import("../wait-handlers.js")).createWaitHandlers({
-      policy: { getDocumentGeneration: () => liveDocGen } as never,
+      policy: {
+        getDocumentGeneration: () => liveDocGen,
+        checkUrlAllowed: () => ({ ok: true }),
+      } as never,
       cdp: { onEvent: () => () => {} } as never,
       tabsApi: { get: vi.fn().mockResolvedValue({ url: "https://example.com", title: "T" }) } as never,
       targetResolver: customTargetResolver as never,
@@ -683,6 +686,7 @@ describe("wait-handlers", () => {
       makeOwnershipToken: vi.fn(() => token),
       isLeaseCurrent: vi.fn(() => leaseActive),
       getDocumentGeneration: vi.fn(() => "9"),
+      checkUrlAllowed: vi.fn(() => ({ ok: true })),
     };
     const wh = (await import("../wait-handlers.js")).createWaitHandlers({
       policy: policy as never,
@@ -775,6 +779,7 @@ describe("wait-handlers", () => {
         makeOwnershipToken: () => ({ tabId: 6, session: "s", connectionId: "c", leaseGeneration: "1" }),
         isLeaseCurrent: () => true,
         getDocumentGeneration: () => liveDocGen,
+        checkUrlAllowed: () => ({ ok: true }),
       } as never,
       cdp: { onEvent: () => () => {} } as never,
       tabsApi: { get: vi.fn().mockResolvedValue({ url: "https://example.com", title: "T" }) } as never,
@@ -818,6 +823,7 @@ describe("wait-handlers", () => {
         makeOwnershipToken: () => ({ tabId: 6, session: "s", connectionId: "c", leaseGeneration: "1" }),
         isLeaseCurrent: () => true,
         getDocumentGeneration: () => "3",
+        checkUrlAllowed: () => ({ ok: true }),
       } as never,
       cdp: { onEvent: () => () => {} } as never,
       tabsApi: {
@@ -881,6 +887,7 @@ describe("wait-handlers", () => {
         makeOwnershipToken: () => ({ tabId: 6, session: "s", connectionId: "c", leaseGeneration: "1" }),
         isLeaseCurrent: () => true,
         getDocumentGeneration: () => "3",
+        checkUrlAllowed: () => ({ ok: true }),
       } as never,
       cdp: { onEvent: () => () => {} } as never,
       tabsApi: {
@@ -1222,5 +1229,202 @@ describe("wait-handlers", () => {
     await expect(waitPromise).rejects.toMatchObject({
       protocolError: { code: "CANCELLED", outcome: "not_started" },
     });
+  });
+
+  it("blocks leaked URL, title, focusedRef, and matchedValue on blocked redirects during URL and load_state waits", async () => {
+    const blockedCheck = (url: string) =>
+      url.startsWith("chrome://") || url.startsWith("https://blocked.example")
+        ? {
+            ok: false as const,
+            error: {
+              code: "PROTECTED_ORIGIN" as const,
+              message: "Blocked",
+              outcome: "not_started" as const,
+              retryable: false,
+            },
+          }
+        : { ok: true as const };
+
+    // (a) Satisfied URL wait matching a blocked URL (chrome://settings/passwords)
+    {
+      let currentTab: chrome.tabs.Tab = {
+        id: 6,
+        url: "https://example.com/start",
+        title: "Safe Start",
+      } as chrome.tabs.Tab;
+      const h = makeWaitHarness();
+      const captureSnapshot = vi.fn();
+      const wh = createWaitHandlers({
+        policy: {
+          checkUrlAllowed: blockedCheck,
+          getDocumentGeneration: () => "3",
+        } as never,
+        cdp: { onEvent: () => () => {} } as never,
+        tabsApi: {
+          get: vi.fn(async () => currentTab),
+          onUpdated: {
+            addListener: (cb: (t: number, c: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void) => {
+              setTimeout(() => {
+                currentTab = {
+                  id: 6,
+                  url: "chrome://settings/passwords",
+                  title: "Passwords Secret",
+                } as chrome.tabs.Tab;
+                cb(6, { url: currentTab.url }, currentTab);
+              }, 10);
+            },
+            removeListener: () => {},
+          },
+        } as never,
+        targetResolver: { ...h.targetResolver, captureSnapshot } as never,
+        actionTarget: h.actionTarget as never,
+        attachmentCoordinator: h.attachmentCoordinator as never,
+        dialogCoordinator: h.dialogCoordinator as never,
+        lifecycleTracker: h.lifecycleTracker as never,
+        scheduler: {
+          getExecutionState: () => "idle",
+          getRuntimeStateSnapshot: () => ({
+            execution: "idle",
+            activeDialogGeneration: null,
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+          runNormalLane: vi.fn(),
+        } as never,
+        pollIntervalMs: 5,
+      });
+
+      const res = await wh.wait(
+        ENV,
+        {
+          tabId: 6,
+          condition: { kind: "url", pattern: "passwords" },
+          timeoutMs: 1000,
+          includeSnapshot: true,
+        },
+        LEASE,
+        Date.now() + 30_000,
+        new AbortController().signal,
+      );
+      expect(res.satisfied).toBe(true);
+      expect(res.matchedValue).toBeNull();
+      expect(res.delta?.url).toBe("https://example.com/start");
+      expect(res.delta?.title).toBe("Safe Start");
+      expect(res.delta && "focusedRef" in res.delta).toBe(false);
+      expect(res.delta?.snapshot).toBeUndefined();
+      expect(res.delta?.snapshotSkippedReason).toBe("blocked_origin");
+      expect(captureSnapshot).not.toHaveBeenCalled();
+      const serialized = JSON.stringify(res);
+      expect(serialized).not.toContain("chrome://settings");
+      expect(serialized).not.toContain("Passwords Secret");
+    }
+
+    // (b) Satisfied load_state wait where tab has a blocked pendingUrl redirect
+    {
+      let currentTab: chrome.tabs.Tab = {
+        id: 6,
+        url: "https://example.com/start",
+        title: "Safe Start",
+      } as chrome.tabs.Tab;
+      const h = makeWaitHarness({
+        waitLoad: async () => {
+          currentTab = {
+            id: 6,
+            url: "https://example.com/ok",
+            pendingUrl: "chrome://settings/private",
+            title: "Private Settings",
+          } as chrome.tabs.Tab;
+          return { satisfied: true, loaderId: "loader-1" };
+        },
+      });
+      const captureSnapshot = vi.fn();
+      const wh = createWaitHandlers({
+        policy: {
+          checkUrlAllowed: blockedCheck,
+          getDocumentGeneration: () => "3",
+        } as never,
+        cdp: { onEvent: () => () => {} } as never,
+        tabsApi: {
+          get: vi.fn(async () => currentTab),
+        } as never,
+        targetResolver: { ...h.targetResolver, captureSnapshot } as never,
+        actionTarget: h.actionTarget as never,
+        attachmentCoordinator: h.attachmentCoordinator as never,
+        dialogCoordinator: h.dialogCoordinator as never,
+        lifecycleTracker: h.lifecycleTracker as never,
+        scheduler: {
+          getExecutionState: () => "idle",
+          getRuntimeStateSnapshot: () => ({
+            execution: "idle",
+            activeDialogGeneration: null,
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+          runNormalLane: vi.fn(),
+        } as never,
+        pollIntervalMs: 5,
+      });
+
+      // Without includeSnapshot
+      currentTab = {
+        id: 6,
+        url: "https://example.com/start",
+        title: "Safe Start",
+      } as chrome.tabs.Tab;
+      const resNoSnap = await wh.wait(
+        ENV,
+        {
+          tabId: 6,
+          condition: { kind: "load_state", state: "load" },
+          timeoutMs: 1000,
+          includeSnapshot: false,
+        },
+        LEASE,
+        Date.now() + 30_000,
+        new AbortController().signal,
+      );
+      expect(resNoSnap.satisfied).toBe(true);
+      expect(resNoSnap.delta?.url).toBe("https://example.com/start");
+      expect(resNoSnap.delta?.title).toBe("Safe Start");
+      expect(resNoSnap.delta && "focusedRef" in resNoSnap.delta).toBe(false);
+      expect(JSON.stringify(resNoSnap)).not.toContain("chrome://settings");
+      expect(JSON.stringify(resNoSnap)).not.toContain("Private Settings");
+
+      // With includeSnapshot
+      currentTab = {
+        id: 6,
+        url: "https://example.com/start",
+        title: "Safe Start",
+      } as chrome.tabs.Tab;
+      const resSnap = await wh.wait(
+        ENV,
+        {
+          tabId: 6,
+          condition: { kind: "load_state", state: "load" },
+          timeoutMs: 1000,
+          includeSnapshot: true,
+        },
+        LEASE,
+        Date.now() + 30_000,
+        new AbortController().signal,
+      );
+      expect(resSnap.satisfied).toBe(true);
+      expect(resSnap.delta?.url).toBe("https://example.com/start");
+      expect(resSnap.delta?.title).toBe("Safe Start");
+      expect(resSnap.delta && "focusedRef" in resSnap.delta).toBe(false);
+      expect(resSnap.delta?.snapshot).toBeUndefined();
+      expect(resSnap.delta?.snapshotSkippedReason).toBe("blocked_origin");
+      expect(captureSnapshot).not.toHaveBeenCalled();
+      expect(JSON.stringify(resSnap)).not.toContain("chrome://settings");
+      expect(JSON.stringify(resSnap)).not.toContain("Private Settings");
+    }
   });
 });

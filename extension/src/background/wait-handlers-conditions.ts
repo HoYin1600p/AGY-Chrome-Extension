@@ -152,10 +152,12 @@ export async function waitForUrlCondition(
     if (matchedUrl === null) {
       await awaitMatchOrAbort(matchPromise, waitSignal);
     }
+    const safeMatchedUrl =
+      matchedUrl !== null && deps.policy.checkUrlAllowed(matchedUrl).ok ? matchedUrl : null;
     return await makeResult(
       true,
       "URL condition matched",
-      redactMatchedUrl(deps.redactor, matchedUrl),
+      redactMatchedUrl(deps.redactor, safeMatchedUrl),
     );
   } finally {
     unbind();

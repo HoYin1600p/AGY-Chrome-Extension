@@ -485,13 +485,13 @@ Before inline capture (unless `skipSnapshotSettle` is set for `scroll`, `wait`, 
 | --- | --- | --- |
 | `INLINE_TARGET_RESPONSE_BYTES` | `9,472` | Target full serialized inline MCP response budget (adaptive inner sizing) |
 | `INLINE_SPILL_CUTOFF_BYTES` | `10,240` | Spill cutoff: first capture accepted directly when `<= 10,240 B`; above it retries or degrades to `output_budget_exceeded` |
-| `INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES` | `8,192` | Initial soft escaped UTF-8 serialized `content.content` byte cap |
-| `INLINE_DOUBLE_ESCAPE_DIVISOR` | `1.3` | Headroom divisor reserving space for the second JSON escaping pass (`CallToolResult` text wrapper) |
+| `INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES` | `8,192` | Upper cap on the inner escaped UTF-8 `content.content` budget (first capture uses `min(8,192, floor(available / INLINE_DOUBLE_ESCAPE_DIVISOR))`, where `available = 9,472 - measuredEnvelopeBytes`) |
+| `INLINE_DOUBLE_ESCAPE_DIVISOR` | `1.3` | Divisor applied to `available` before capping at `INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES` to reserve headroom for the second JSON escaping pass (`CallToolResult` text wrapper; short links expand up to ~1.29x) |
 | `INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS` | `160` | Per-node `StaticText` character cap for inline snapshots |
 | `INLINE_SNAPSHOT_MAX_NODES` | `400` | Maximum emitted nodes per inline snapshot |
 | `MIN_INLINE_SNAPSHOT_DEADLINE_MS` | `750` | Minimum remaining command deadline required to attempt capture |
-| `MAX_INLINE_SNAPSHOT_TIMEOUT_MS` | `2,500` | Hard cap on inline capture duration (reserving `500 ms` for caller reply) |
-| `POST_ACTION_PIPELINE_MAX_MS` | `4,000` | Shared post-action deadline across settle, nav auto-follow, and recapture |
+| `MAX_INLINE_SNAPSHOT_TIMEOUT_MS` | `2,500` | Hard cap on inline capture duration when `allowNavigationFollow` is disabled (reserving `500 ms` for caller reply) |
+| `POST_ACTION_PIPELINE_MAX_MS` | `4,000` | Hard cap when `allowNavigationFollow` is enabled (shared across settle, nav auto-follow, and recapture; reserves `500 ms` for caller reply) |
 | `NAV_AUTO_FOLLOW_MAX_MS` | `1,800` | Hard cap on single post-action navigation auto-follow wait |
 | `IDLE_FALLBACK_DEBOUNCE_MS` | `50` | Debounce for stop-only (`Page.frameStoppedLoading`) same-doc idle fallback |
 | `TAB_OPEN_INITIAL_LOAD_MAX_MS` | `2,000` | Initial-load wait cap for `browser_tab_open(includeSnapshot: true)` |

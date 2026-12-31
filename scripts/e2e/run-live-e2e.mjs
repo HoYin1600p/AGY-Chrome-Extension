@@ -871,6 +871,14 @@ function startColorServer() {
   const v014DataFavicon =
     'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
+  const v014StaticTextCapHtml =
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+    `<link rel="icon" href="${v014DataFavicon}">` +
+    `<title>v0.1.4 StaticText Cap Fixture</title></head><body>` +
+    `<h1>v0.1.4 StaticText Cap Fixture</h1>` +
+    `<p id="verbose-copy">${'VERBOSE_TEXT_'.repeat(30)}</p>` +
+    `</body></html>`;
+
   const v014AxModalHtml =
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<link rel="icon" href="${v014DataFavicon}">` +
@@ -1055,6 +1063,8 @@ function startColorServer() {
       body = Buffer.from(m5SrcdocDialogHtml, 'utf8');
     } else if (reqPath === '/v013-inline-compact') {
       body = Buffer.from(v013InlineCompactHtml, 'utf8');
+    } else if (reqPath === '/v014-static-text-cap') {
+      body = Buffer.from(v014StaticTextCapHtml, 'utf8');
     } else if (reqPath === '/v014-ax-modal') {
       body = Buffer.from(v014AxModalHtml, 'utf8');
     } else if (reqPath === '/v014-nav-origin') {
@@ -6511,15 +6521,44 @@ async function main() {
     // Check 46: v0.1.4 AX pruning + modal fallback, click/dialog nav auto-follow
     // + slow-nav + blocked-origin, browser_tab_open(includeSnapshot: true) +
     // claim: false rejection, and favIconUrl omission.
-    // (46a) AX StaticText cap + adaptive budget + modal-first interactive fallback.
-    const v014AxNav = (await mcp.callToolOk('browser_navigate', {
+    // (46a) Independent non-overflow StaticText cap + overflow modal-first interactive fallback.
+    const v014CapRes = await mcp.callToolOk('browser_navigate', {
+      tabId: redTabId,
+      session: activeRedSession,
+      action: 'goto',
+      url: `${colorServer.origin}/v014-static-text-cap`,
+      waitUntil: 'load',
+      includeSnapshot: true,
+    });
+    const v014CapNav = v014CapRes.json;
+    const v014CapSnap = v014CapNav?.delta?.snapshot;
+    assert(
+      v014CapSnap && v014CapNav?.delta?.snapshotSkippedReason === undefined,
+      `Check 46a: expected inline snapshot on /v014-static-text-cap, got: ${JSON.stringify(v014CapNav?.delta)}`,
+    );
+    const v014CapBytes = Buffer.byteLength(JSON.stringify(v014CapRes.raw), 'utf8');
+    assert(
+      v014CapBytes <= 10_240,
+      `Check 46a: expected MCP-wrapped /v014-static-text-cap response <= 10240 B spill cutoff, got ${v014CapBytes} B`,
+    );
+    const v014CapPrefix = 'VERBOSE_TEXT_'.repeat(30).slice(0, 160);
+    const v014CapText = String(v014CapSnap.content?.content || '');
+    assert(
+      v014CapSnap.truncated === true &&
+        v014CapText.includes(`${v014CapPrefix}…`) &&
+        !v014CapText.includes('VERBOSE_TEXT_'.repeat(16)),
+      `Check 46a: expected retained 160-char StaticText truncation with '…' and truncated=true on /v014-static-text-cap, got truncated=${v014CapSnap.truncated} content=${JSON.stringify(v014CapText)}`,
+    );
+
+    const v014AxRes = await mcp.callToolOk('browser_navigate', {
       tabId: redTabId,
       session: activeRedSession,
       action: 'goto',
       url: `${colorServer.origin}/v014-ax-modal`,
       waitUntil: 'load',
       includeSnapshot: true,
-    })).json;
+    });
+    const v014AxNav = v014AxRes.json;
     const v014AxSnap = v014AxNav?.delta?.snapshot;
     assert(
       v014AxSnap && v014AxNav?.delta?.snapshotSkippedReason === undefined,
@@ -6529,15 +6568,10 @@ async function main() {
       Array.isArray(v014AxSnap.refs) && v014AxSnap.refs.length === 0,
       `Check 46a: expected refs=[] on inline snapshot`,
     );
-    const v014AxBytes = Buffer.byteLength(JSON.stringify(v014AxNav), 'utf8');
+    const v014AxBytes = Buffer.byteLength(JSON.stringify(v014AxRes.raw), 'utf8');
     assert(
       v014AxBytes <= 10_240,
-      `Check 46a: expected inline response <= 10240 B spill cutoff, got ${v014AxBytes} B`,
-    );
-    const v014AxText = String(v014AxSnap.content?.content || '');
-    assert(
-      !v014AxText.includes('VERBOSE_TEXT_'.repeat(16)),
-      `Check 46a: expected StaticText capping (<= 160 chars) on /v014-ax-modal`,
+      `Check 46a: expected MCP-wrapped inline response <= 10240 B spill cutoff, got ${v014AxBytes} B`,
     );
     const modalConfirmRef = findCompactRefByName(v014AxSnap, 'Modal Confirm Action', { role: 'button' });
     assert(

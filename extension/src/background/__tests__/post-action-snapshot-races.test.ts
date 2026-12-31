@@ -22,8 +22,11 @@ import type {
 import { MinPolicy, PolicyError } from "../min-policy.js";
 import {
   INLINE_SNAPSHOT_MAX_NODES,
+  INLINE_SNAPSHOT_PLACEHOLDER_ID,
+  INLINE_SPILL_CUTOFF_BYTES,
   capturePostActionSnapshot,
 } from "../post-action-snapshot.js";
+import { buildActionDelta } from "../action-delta.js";
 import { waitForDomQuiet } from "../post-action-snapshot-settle.js";
 import { handleSnapshot } from "../read-handlers.js";
 import { prepareScreenshotAnnotations } from "../read-handlers-screenshot-prep.js";
@@ -2285,5 +2288,315 @@ describe("OPT-3 safe navigation auto-follow", () => {
       expect(delta.title, tc.name).toBe("Allowed Start");
       expect(getFocusedRef, tc.name).not.toHaveBeenCalled();
     }
+  });
+
+  it("bounds hanging tabs.get inside handleDialogCommand to min(500ms, remainingReserve) and falls back cleanly", async () => {
+    vi.useFakeTimers();
+    try {
+      const { policy, lease } = await makePolicyAndLease(10);
+      const dialogs = makeDialogCoordinator();
+      const attach = makeAttachmentCoordinator();
+      const cdp = makeFakeCdpPort(async () => ({}));
+      cdp.setAttached(10, "1");
+      const scheduler = createTabScheduler({
+        cdp: cdp.port,
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        isPaused: () => false,
+        isLeaseCurrent: () => true,
+        getDocumentGeneration: (id) => policy.getDocumentGeneration(id),
+      });
+
+      const sharedDeps = {
+        policy,
+        debuggerTransport: cdp.port,
+        targetResolver: {
+          captureSnapshot: vi.fn(),
+          getTabNavRevision: vi.fn(() => 0),
+          hasFrameTree: vi.fn(() => true),
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        tabScheduler: scheduler,
+        tabsApi: { get: vi.fn(() => new Promise<chrome.tabs.Tab>(() => {})) },
+        isEffectivelyPaused: () => false,
+        navigationTimeoutMs: 5_000,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+        now: () => Date.now(),
+      } as unknown as M1SharedDeps;
+
+      const makeDialogEnv = (id: string) =>
+        ({
+          v: 1,
+          kind: "request",
+          id,
+          clientSessionId: "client-1",
+          connectionId: "conn-1",
+          session: lease.session,
+          deadlineMs: 5_000,
+          command: {
+            tool: "browser_dialog",
+            params: { tabId: 10, dialogGeneration: "1", action: "dismiss", includeSnapshot: false },
+          },
+        }) as Extract<Envelope, { kind: "request" }>;
+
+      // Case 1: Plenty of deadline -> capped at 500ms.
+      dialogs.setActive({
+        dialogGeneration: "1",
+        dialogType: "alert",
+        hasBrowserHandler: false,
+        message: { origin: ORIGIN_A, boundary: "b", content: "dlg1" },
+        url: ORIGIN_A,
+      });
+      let done1 = false;
+      const p1 = handleDialogCommand(
+        sharedDeps,
+        makeDialogEnv("d-hang-500"),
+        { tabId: 10, dialogGeneration: "1", action: "dismiss", includeSnapshot: false },
+        new AbortController().signal,
+        Date.now() + 5_000,
+      ).then((r) => {
+        done1 = true;
+        return r;
+      });
+      await vi.advanceTimersByTimeAsync(400);
+      expect(done1).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      const res1 = await p1;
+      expect(done1).toBe(true);
+      expect(res1.handled).toBe(true);
+      expect(res1.delta.url).toBe("about:blank");
+      expect(res1.delta.title).toBe("");
+
+      // Case 2: Tight deadline (120ms) -> capped at 120ms.
+      dialogs.setActive({
+        dialogGeneration: "2",
+        dialogType: "alert",
+        hasBrowserHandler: false,
+        message: { origin: ORIGIN_A, boundary: "b", content: "dlg2" },
+        url: ORIGIN_A,
+      });
+      let done2 = false;
+      const p2 = handleDialogCommand(
+        sharedDeps,
+        makeDialogEnv("d-hang-120"),
+        { tabId: 10, dialogGeneration: "2", action: "dismiss", includeSnapshot: false },
+        new AbortController().signal,
+        Date.now() + 120,
+      ).then((r) => {
+        done2 = true;
+        return r;
+      });
+      await vi.advanceTimersByTimeAsync(119);
+      expect(done2).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const res2 = await p2;
+      expect(done2).toBe(true);
+      expect(res2.handled).toBe(true);
+      expect(res2.delta.url).toBe("about:blank");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("accepts exact 10,240 B MCP-wrapped response in 1 capture and retries/skips at 10,241 B", async () => {
+    const encoder = new TextEncoder();
+    const focusedRefMarginBytes = 256;
+    const measureMcpWrappedWithMargin = (contentText: string): number => {
+      const snap = makeSnapshot({
+        content: {
+          origin: ORIGIN_A,
+          boundary: "agy-untrusted-0123456789abcdef",
+          content: contentText,
+        },
+      });
+      const candidateDelta = buildActionDelta({
+        attachmentGeneration: "1",
+        documentGeneration: "1",
+        url: snap.url,
+        urlTruncated: snap.urlTruncated,
+        title: snap.title,
+        titleTruncated: snap.titleTruncated,
+        focusedRef: null,
+        runtimeState: IDLE_STATE,
+        dialog: null,
+        summary: "Clicked (left)",
+        snapshot: snap,
+        snapshotSettled: false,
+      });
+      const envelope = {
+        v: 1,
+        kind: "response",
+        id: INLINE_SNAPSHOT_PLACEHOLDER_ID,
+        body: {
+          status: "ok",
+          result: { tool: "browser_action", data: { tabId: 10, delta: candidateDelta } },
+        },
+      };
+      const innerJson = JSON.stringify(envelope);
+      const mcpRawBytes = encoder.encode(
+        JSON.stringify({
+          content: [{ type: "text", text: innerJson }],
+          isError: false,
+        }),
+      ).byteLength;
+      return mcpRawBytes + focusedRefMarginBytes;
+    };
+
+    const emptyBytes = measureMcpWrappedWithMargin("");
+    const exactLen = INLINE_SPILL_CUTOFF_BYTES - emptyBytes;
+    expect(exactLen).toBeGreaterThan(0);
+    const exactContent = "a".repeat(exactLen);
+    const overContent = "a".repeat(exactLen + 1);
+    expect(measureMcpWrappedWithMargin(exactContent)).toBe(10_240);
+    expect(measureMcpWrappedWithMargin(overContent)).toBe(10_241);
+
+    const runScenario = async (returnedContents: string[]) => {
+      const { policy, lease } = await makePolicyAndLease(10);
+      const dialogs = makeDialogCoordinator();
+      const attach = makeAttachmentCoordinator();
+      const cdp = makeFakeCdpPort(async () => ({}));
+      cdp.setAttached(10, "1");
+      let callIdx = 0;
+      const publish = vi.fn(() => true);
+      const captureSnapshot = vi.fn(async () => {
+        const text = returnedContents[Math.min(callIdx, returnedContents.length - 1)]!;
+        callIdx += 1;
+        return {
+          snapshot: makeSnapshot({
+            content: {
+              origin: ORIGIN_A,
+              boundary: "agy-untrusted-0123456789abcdef",
+              content: text,
+            },
+          }),
+          visibleRefs: [],
+          publish,
+        };
+      });
+      const outcome = await capturePostActionSnapshot({
+        deps: {
+          policy,
+          tabsApi: {
+            get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/page`, title: "Page" })),
+          } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+          targetResolver: { captureSnapshot, getTabNavRevision: vi.fn(() => 0) } as unknown as ActionTargetResolverPort,
+          attachmentCoordinator: attach,
+          dialogCoordinator: dialogs.coordinator,
+          scheduler: {
+            getRuntimeStateSnapshot: vi.fn(() => ({ state: IDLE_STATE })),
+          } as unknown as Parameters<typeof capturePostActionSnapshot>[0]["deps"]["scheduler"],
+          now: () => Date.now(),
+        },
+        tabId: 10,
+        lease,
+        deadlineAtMs: Date.now() + 5_000,
+        signal: new AbortController().signal,
+        summary: "Clicked (left)",
+        url: `${ORIGIN_A}/page`,
+        title: "Page",
+        runtimeState: IDLE_STATE,
+        skipSnapshotSettle: true,
+        ctx: makeOperationContext(10, cdp.port, Date.now() + 5_000),
+      });
+      return { outcome, captureSnapshot, publish };
+    };
+
+    const accepted = await runScenario([exactContent]);
+    expect("snapshot" in accepted.outcome).toBe(true);
+    expect(accepted.captureSnapshot).toHaveBeenCalledTimes(1);
+    expect(accepted.publish).toHaveBeenCalledTimes(1);
+
+    const skipped = await runScenario([overContent, overContent]);
+    expect(skipped.captureSnapshot).toHaveBeenCalledTimes(2);
+    expect("snapshotSkippedReason" in skipped.outcome && skipped.outcome.snapshotSkippedReason).toBe(
+      "output_budget_exceeded",
+    );
+    expect(skipped.publish).not.toHaveBeenCalled();
+
+    const retriedOk = await runScenario([overContent, exactContent]);
+    expect(retriedOk.captureSnapshot).toHaveBeenCalledTimes(2);
+    expect("snapshot" in retriedOk.outcome).toBe(true);
+    expect(retriedOk.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns capture_failed (not deadline_insufficient) on caller parentSignal abort during recapture, preserving dialog_active priority", async () => {
+    const runAbortDuringRecapture = async (triggerDialog: boolean) => {
+      const { policy, lease } = await makePolicyAndLease(10);
+      const dialogs = makeDialogCoordinator();
+      const attach = makeAttachmentCoordinator();
+      const cdp = makeFakeCdpPort(async () => ({}));
+      cdp.setAttached(10, "1");
+      const parentController = new AbortController();
+      const oversized = "x".repeat(12_000);
+      let callCount = 0;
+      const publish = vi.fn(() => true);
+      const captureSnapshot = vi.fn(async () => {
+        callCount += 1;
+        if (callCount === 2) {
+          if (triggerDialog) {
+            dialogs.fireOpening({
+              dialogGeneration: "9",
+              dialogType: "alert",
+              hasBrowserHandler: false,
+              message: { origin: ORIGIN_A, boundary: "b", content: "hi" },
+              url: ORIGIN_A,
+            });
+          }
+          parentController.abort(new DOMException("Caller cancelled", "AbortError"));
+        }
+        return {
+          snapshot: makeSnapshot({
+            content: {
+              origin: ORIGIN_A,
+              boundary: "agy-untrusted-0123456789abcdef",
+              content: callCount === 1 ? oversized : '[@e1] button "Ok"',
+            },
+          }),
+          visibleRefs: [],
+          publish,
+        };
+      });
+      const outcome = await capturePostActionSnapshot({
+        deps: {
+          policy,
+          tabsApi: {
+            get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/page`, title: "Page" })),
+          } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+          targetResolver: { captureSnapshot, getTabNavRevision: vi.fn(() => 0) } as unknown as ActionTargetResolverPort,
+          attachmentCoordinator: attach,
+          dialogCoordinator: dialogs.coordinator,
+          scheduler: {
+            getRuntimeStateSnapshot: vi.fn(() => ({ state: IDLE_STATE })),
+          } as unknown as Parameters<typeof capturePostActionSnapshot>[0]["deps"]["scheduler"],
+          now: () => 1_000,
+        },
+        tabId: 10,
+        lease,
+        deadlineAtMs: 10_000,
+        signal: parentController.signal,
+        summary: "Clicked (left)",
+        url: `${ORIGIN_A}/page`,
+        title: "Page",
+        runtimeState: IDLE_STATE,
+        skipSnapshotSettle: true,
+        ctx: makeOperationContext(10, cdp.port, 10_000),
+      });
+      return { outcome, callCount, publish };
+    };
+
+    const callerAbort = await runAbortDuringRecapture(false);
+    expect(callerAbort.callCount).toBe(2);
+    expect("snapshotSkippedReason" in callerAbort.outcome && callerAbort.outcome.snapshotSkippedReason).toBe(
+      "capture_failed",
+    );
+    expect(callerAbort.publish).not.toHaveBeenCalled();
+
+    const dialogWins = await runAbortDuringRecapture(true);
+    expect(dialogWins.callCount).toBe(2);
+    expect("snapshotSkippedReason" in dialogWins.outcome && dialogWins.outcome.snapshotSkippedReason).toBe(
+      "dialog_active",
+    );
+    expect(dialogWins.publish).not.toHaveBeenCalled();
   });
 });

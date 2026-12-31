@@ -277,7 +277,7 @@ export interface StrictViewportMetrics {
   readonly viewportHeight: number;
   readonly pageX: number;
   readonly pageY: number;
-  /** Optional; M2 removes the DPR evaluation from `getStrictViewport` (until then the resolver still evaluates DPR). */
+  /** Optional; `getStrictViewport` omits DPR evaluation. */
   readonly devicePixelRatio?: number;
   readonly zoom: number;
 }

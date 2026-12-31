@@ -24,8 +24,11 @@ import {
   captureOptionalPostActionSnapshotFields,
   resolvePostActionRuntimeState,
 } from "./post-action-snapshot.js";
+import { readTabWithAbort } from "./post-action-snapshot-guards.js";
 import { normalizeIncludeSnapshot } from "./post-action-snapshot-validate.js";
 import { getDisplayTabUrl, validateTabUrls } from "./tab-handlers-helpers.js";
+
+const SKIP_META_READ_CAP_MS = 500;
 
 const SKIP_FOCUSED_REF_REASONS: ReadonlySet<SnapshotSkipReason> = new Set([
   "blocked_origin",
@@ -289,22 +292,41 @@ export async function buildPostActionDelta(
     if (snapshotFields.snapshotSkippedReason === "blocked_origin") {
       metaBlocked = true;
     } else if (deps.tabsApi) {
-      try {
-        const tab = ctx.trackRawOperation
-          ? await ctx.trackRawOperation("tabs.get", () => deps.tabsApi!.get(ctx.tabId), { kind: "other" })
-          : await deps.tabsApi.get(ctx.tabId);
-        if (tab && validateTabUrls(deps.policy, tab, true).ok) {
-          finalUrl = getDisplayTabUrl(tab, cachedMeta.url);
-          finalTitle = tab.title ?? cachedMeta.title;
-        } else {
-          metaBlocked = true;
-          finalUrl = cachedMeta.url;
-          finalTitle = cachedMeta.title;
-        }
-      } catch {
-        // Fall back to approved pre-action cachedMeta if tab read fails.
+      const nowFn = deps.now ?? Date.now;
+      const remainingMs = ctx.deadlineAtMs - nowFn();
+      if (remainingMs <= 0 || ctx.signal.aborted) {
         finalUrl = cachedMeta.url;
         finalTitle = cachedMeta.title;
+      } else {
+        const readController = new AbortController();
+        const onParentAbort = (): void => readController.abort();
+        ctx.signal.addEventListener("abort", onParentAbort, { once: true });
+        const timer = setTimeout(
+          () => readController.abort(),
+          Math.min(SKIP_META_READ_CAP_MS, remainingMs),
+        );
+        try {
+          const readRes = await readTabWithAbort(deps.tabsApi, ctx.tabId, readController.signal);
+          if (readRes.aborted) {
+            // Fall back to approved pre-action cachedMeta on timeout/abort without registering lane work.
+            finalUrl = cachedMeta.url;
+            finalTitle = cachedMeta.title;
+          } else if (readRes.tab && validateTabUrls(deps.policy, readRes.tab, true).ok) {
+            finalUrl = getDisplayTabUrl(readRes.tab, cachedMeta.url);
+            finalTitle = readRes.tab.title ?? cachedMeta.title;
+          } else {
+            metaBlocked = true;
+            finalUrl = cachedMeta.url;
+            finalTitle = cachedMeta.title;
+          }
+        } catch {
+          // Fall back to approved pre-action cachedMeta if tab read fails.
+          finalUrl = cachedMeta.url;
+          finalTitle = cachedMeta.title;
+        } finally {
+          clearTimeout(timer);
+          ctx.signal.removeEventListener("abort", onParentAbort);
+        }
       }
     }
   }

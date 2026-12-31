@@ -263,9 +263,12 @@ Optional flags:
     `refs: []`, equal `nodeCount`, and `>55%` payload shrink (syntax-verified
     pending live CfT run when the HKCU NMH registry key is free).
 46. v0.1.4 AX pruning, modal-first fallback, nav auto-follow,
-    `browser_tab_open(includeSnapshot: true)`, and `favIconUrl` omission:
-    - **46a:** `/v014-ax-modal` verifies inline `StaticText` capping (`<= 160`
-      chars), adaptive response budget (`<= 10,240 B` spill cutoff), and
+    `browser_tab_open(includeSnapshot: true)`, and `favIconUrl` omission
+    (syntax-verified pending live CfT run):
+    - **46a:** `/v014-static-text-cap` (non-overflow single paragraph) asserts
+      retained `160`-char `StaticText` truncation (`…` + `truncated: true`) and
+      MCP-wrapped `.raw` payload `<= 10,240 B`; separate overflow fixture
+      `/v014-ax-modal` asserts MCP-wrapped `.raw` payload `<= 10,240 B` and
       modal-first interactive fallback keeping `Modal Confirm Action` reachable.
     - **46b:** Click nav auto-follow (`/v014-nav-origin` -> `/v014-nav-dest`),
       dialog accept nav auto-follow (`/v014-dlg-nav-dest`), slow-nav (`2,500 ms`

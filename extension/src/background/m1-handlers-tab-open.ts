@@ -58,6 +58,21 @@ function buildReturnedLease(
   return lease;
 }
 
+function buildRefreshedTabSummary(
+  baseTab: TabSummary,
+  snapshot: Pick<TabSummary, "url" | "urlTruncated" | "title" | "titleTruncated">,
+  runtimeState: TabRuntimeState,
+): TabSummary {
+  return {
+    ...baseTab,
+    runtimeState,
+    url: snapshot.url,
+    urlTruncated: snapshot.urlTruncated,
+    title: snapshot.title,
+    titleTruncated: snapshot.titleTruncated,
+  };
+}
+
 function redactBlockedTabSummary(baseTab: TabSummary, runtimeState: TabRuntimeState): TabSummary {
   return {
     tabId: baseTab.tabId,
@@ -421,7 +436,11 @@ async function prepareAndCaptureTabOpen(options: {
         result: {
           tool: "browser_tab_open",
           data: {
-            tab: liveTabSummary,
+            tab: buildRefreshedTabSummary(
+              liveTabSummary,
+              candidateDelta.snapshot ?? candidateDelta,
+              buildTabRuntimeState(deps, tabId),
+            ),
             lease: estimateLease,
             snapshot: candidateDelta.snapshot,
             snapshotSettled: candidateDelta.snapshotSettled,
@@ -432,16 +451,12 @@ async function prepareAndCaptureTabOpen(options: {
   });
 
   if ("snapshot" in outcome) {
-    const refreshedTab: TabSummary = {
-      ...liveTabSummary,
-      runtimeState: buildTabRuntimeState(deps, tabId),
-      url: outcome.snapshot.url,
-      urlTruncated: outcome.snapshot.urlTruncated,
-      title: outcome.snapshot.title,
-      titleTruncated: outcome.snapshot.titleTruncated,
-    };
     return {
-      tab: refreshedTab,
+      tab: buildRefreshedTabSummary(
+        liveTabSummary,
+        outcome.snapshot,
+        buildTabRuntimeState(deps, tabId),
+      ),
       lease: returnedLease,
       snapshot: outcome.snapshot,
       snapshotSettled: outcome.snapshotSettled,
@@ -562,7 +577,7 @@ export async function handleTabOpenCommand(
         laneCtx,
         opSignal,
       });
-    return deps.tabScheduler
+    const result = deps.tabScheduler
       ? await deps.tabScheduler.runNormalLane(
           tabId,
           matchedLease,
@@ -571,6 +586,13 @@ export async function handleTabOpenCommand(
           (ctx) => runWithLane(ctx, ctx.signal),
         )
       : await runWithLane(undefined, enrichController.signal);
+    return {
+      ...result,
+      tab: {
+        ...result.tab,
+        runtimeState: buildTabRuntimeState(deps, tabId),
+      },
+    };
   } catch (err) {
     const reason =
       checkAuthorityAndDialog(deps, tabId, baseLease, env, authorityRev) ??

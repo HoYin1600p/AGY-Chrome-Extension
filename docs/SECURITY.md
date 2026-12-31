@@ -61,7 +61,7 @@ AI agents and web pages **must never** be able to approve their own sensitive ac
 - **`strict` mode behavior:**
   - Unbound `browser_tab_open` (non-`about:blank`) requires human approval with `tabId: 0` (`UNBOUND_TAB_ID`) before creating the tab.
   - Dialog handling (`browser_dialog`) requires approval while active.
-  - Hover-induced label drift during `browser_click` post-`mouseMoved` or post-modifier/repeat revalidation (for example, `"Following"` changing to `"Unfollow"` or an icon button dropping its `title` attribute) is rejected with `STALE_ELEMENT_REF` (`outcome: "not_started"`), preventing a human-approved click from executing on a mutated control label.
+  - Hover-induced label drift during `browser_click` post-`mouseMoved` or post-modifier/repeat revalidation (for example, `"Following"` changing to `"Unfollow"` or an icon button dropping its `title` attribute) is rejected with `STALE_ELEMENT_REF` (`outcome: "not_started"` before the first mutating dispatch, and `outcome: "unknown"` once the first click has already been dispatched), preventing a human-approved click from executing on a mutated control label.
   - A single-use approval grant is consumed even if a post-approval drift check rejects execution, preventing stale grant replay.
 
 ## 5. Domain Policy & Embedded Frame Limitations
