@@ -2399,7 +2399,7 @@ describe("OPT-3 safe navigation auto-follow", () => {
     }
   });
 
-  it("accepts exact 10,240 B MCP-wrapped response in 1 capture and retries/skips at 10,241 B", async () => {
+  it("accepts exact 10,240 B and retries/skips at 10,241 B at the estimator's MCP-wrapper cutoff (including 256 B margin)", async () => {
     const encoder = new TextEncoder();
     const focusedRefMarginBytes = 256;
     const measureMcpWrappedWithMargin = (contentText: string): number => {

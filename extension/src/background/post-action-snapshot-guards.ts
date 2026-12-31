@@ -153,6 +153,46 @@ export async function readTabWithAbort(
   }
 }
 
+/**
+ * Fetches a tab via `tabsApi.get` bounded by `capMs` and optional `deadlineAtMs`,
+ * linked to `parentSignal`. Swallows late rejections when abort wins and cleans
+ * up timer + abort listener deterministically in `finally`.
+ */
+export async function readTabWithBoundedAbort(
+  tabsApi: TabsApiLike,
+  tabId: number,
+  parentSignal: AbortSignal | undefined,
+  capMs: number,
+  deadlineAtMs?: number,
+  now: () => number = Date.now,
+): Promise<{ readonly aborted: true } | { readonly aborted: false; readonly tab: chrome.tabs.Tab }> {
+  if (parentSignal?.aborted || capMs <= 0) {
+    return { aborted: true };
+  }
+  const remainingMs = deadlineAtMs !== undefined ? deadlineAtMs - now() : capMs;
+  if (remainingMs <= 0) {
+    return { aborted: true };
+  }
+  const timeoutMs = Math.min(capMs, remainingMs);
+  const childController = new AbortController();
+  let onParentAbort: (() => void) | undefined;
+  if (parentSignal) {
+    onParentAbort = () => childController.abort(parentSignal.reason);
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    childController.abort(new DOMException("Tab metadata read timed out", "AbortError"));
+  }, timeoutMs);
+  try {
+    return await readTabWithAbort(tabsApi, tabId, childController.signal);
+  } finally {
+    clearTimeout(timer);
+    if (onParentAbort) {
+      parentSignal?.removeEventListener("abort", onParentAbort);
+    }
+  }
+}
+
 export async function checkReadAuthorityFence(
   deps: PostActionSnapshotDeps,
   fence: BaselineFence,

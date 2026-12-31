@@ -58,7 +58,7 @@ Optional flags:
   deletes temporary directories, and emits the final JSON pass summary only
   after teardown succeeds.
 
-## Verified Checks (46 checks)
+## Checks (46; Checks 45–46 pending live CfT run)
 
 1. `agy-chrome doctor --json` returns `ok: true` with `warnings: []`.
 2. Native host connects and publishes a live profile descriptor with `profileId` and `browserSessionId`.

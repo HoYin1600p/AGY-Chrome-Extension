@@ -19,10 +19,8 @@ import {
   capturePostActionSnapshot,
   capturePreActionNavState,
 } from "./post-action-snapshot.js";
-import { readTabWithAbort } from "./post-action-snapshot-guards.js";
+import { readTabWithBoundedAbort } from "./post-action-snapshot-guards.js";
 import { normalizeIncludeSnapshot, validateOptionalBoolean } from "./post-action-snapshot-validate.js";
-
-const DIALOG_META_READ_CAP_MS = 500;
 import { buildTabSummary, getDisplayTabUrl, validateTabUrls } from "./tab-handlers.js";
 import {
   type M1SharedDeps,
@@ -35,6 +33,8 @@ import {
   makeRequesterContext,
   originFromUrlString,
 } from "./m1-handlers-shared.js";
+
+const DIALOG_META_READ_CAP_MS = 500;
 
 async function resolveDialogOriginPolicy(
   deps: M1SharedDeps,
@@ -134,24 +134,21 @@ async function fetchDialogTabMetadata(
   tabId: number,
   fallback: { readonly url: string; readonly title: string },
   signal?: AbortSignal,
-  remainingMs?: number,
+  deadlineAtMs?: number,
+  nowFn?: () => number,
 ): Promise<{ readonly url: string; readonly title: string; readonly blocked: boolean }> {
   if (!tabsApi) {
     return { ...fallback, blocked: false };
   }
-  if (signal?.aborted || (remainingMs !== undefined && remainingMs <= 0)) {
-    return { ...fallback, blocked: false };
-  }
-  const readController = new AbortController();
-  const onParentAbort = (): void => readController.abort();
-  signal?.addEventListener("abort", onParentAbort, { once: true });
-  const timeoutMs =
-    remainingMs !== undefined
-      ? Math.min(DIALOG_META_READ_CAP_MS, remainingMs)
-      : DIALOG_META_READ_CAP_MS;
-  const timer = setTimeout(() => readController.abort(), timeoutMs);
   try {
-    const readRes = await readTabWithAbort(tabsApi, tabId, readController.signal);
+    const readRes = await readTabWithBoundedAbort(
+      tabsApi,
+      tabId,
+      signal,
+      DIALOG_META_READ_CAP_MS,
+      deadlineAtMs,
+      nowFn,
+    );
     if (readRes.aborted) {
       return { ...fallback, blocked: false };
     }
@@ -166,9 +163,6 @@ async function fetchDialogTabMetadata(
   } catch {
     // Best-effort metadata fetch; never attach debugger.
     return { ...fallback, blocked: false };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onParentAbort);
   }
 }
 
@@ -232,7 +226,8 @@ export async function handleDialogCommand(
     params.tabId,
     approvedFallbackMeta,
     signal,
-    effectiveDeadlineAt - deps.now(),
+    effectiveDeadlineAt,
+    deps.now,
   );
   let url = fetchedMeta.url;
   let title = fetchedMeta.title;

@@ -34,6 +34,7 @@ import {
   type ActiveWaitContext,
   DEFAULT_POLL_INTERVAL_MS,
   DIALOG_INTERRUPTED_SUMMARY,
+  WAIT_META_READ_CAP_MS,
   type WaitCondition,
   type WaitHandlersDeps,
   buildWaitDelta,
@@ -181,7 +182,26 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
           : undefined;
 
       const wantsSnapshot = normalizeIncludeSnapshot(params.includeSnapshot);
+      const preWaitMetaController = new AbortController();
+      const onWaitAbortForMeta = (): void => {
+        preWaitMetaController.abort(waitController.signal.reason);
+      };
+      if (waitController.signal.aborted) {
+        onWaitAbortForMeta();
+      } else {
+        waitController.signal.addEventListener("abort", onWaitAbortForMeta, { once: true });
+      }
+      let waitSettled = false;
+      const stopPreWaitMeta = (): void => {
+        waitSettled = true;
+        preWaitMetaController.abort();
+      };
       let cachedMeta: { readonly url: string; readonly title: string } = { url: "", title: "" };
+      const recordCachedMeta = (meta: { readonly url: string; readonly title: string }): void => {
+        if (!waitSettled && !waitController.signal.aborted) {
+          cachedMeta = { url: meta.url, title: meta.title };
+        }
+      };
       const makeResult = async (
         satisfied: boolean,
         summary: string,
@@ -190,6 +210,15 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
         assertLeaseCurrent();
         // Record elapsed wait time BEFORE any optional post-wait snapshot capture.
         const elapsedMs = budget.elapsedMs();
+        // Post-satisfaction reads use caller signal + full command deadline (reply reserve)
+        // so cancellation during optional snapshot enrichment preserves confirmed results.
+        // Interrupted/timed-out unsatisfied waits abort immediately via waitController.signal.
+        const usePromptFallback = !satisfied && (timedOut || interruptedByDialog);
+        const resultMetaOptions = {
+          signal: usePromptFallback ? waitController.signal : signal,
+          capMs: WAIT_META_READ_CAP_MS,
+          deadlineAtMs,
+        };
         let snapshot: SnapshotOutput | undefined;
         let snapshotSettled: boolean | undefined;
         let snapshotSkippedReason: SnapshotSkipReason | undefined;
@@ -208,15 +237,24 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
             interruptedByDialog ||
             (satisfied && condition.kind === "dialog" && condition.active === true);
           if (dialogActiveOutcome) {
+            stopPreWaitMeta();
             snapshotSkippedReason = "dialog_active";
           } else if (satisfied) {
-            const meta = await readValidatedWaitTabMeta(deps, tabId, cachedMeta);
+            const meta = await readValidatedWaitTabMeta(
+              deps,
+              tabId,
+              { url: "", title: "" },
+              resultMetaOptions,
+            );
+            stopPreWaitMeta();
             const docGen = resolveLiveDocGen(deps.policy, tabId, lease.documentGeneration);
-            if (meta.blocked) {
+            if (meta.status === "blocked") {
               snapshotSkippedReason = "blocked_origin";
               sampledMeta = { url: cachedMeta.url, title: cachedMeta.title, docGen };
             } else {
-              sampledMeta = { url: meta.url, title: meta.title, docGen };
+              const safeUrl = meta.status === "verified" ? meta.url : cachedMeta.url;
+              const safeTitle = meta.status === "verified" ? meta.title : cachedMeta.title;
+              sampledMeta = { url: safeUrl, title: safeTitle, docGen };
               const outcome = await capturePostActionSnapshot({
                 deps: {
                   policy: deps.policy,
@@ -238,8 +276,8 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
                 deadlineAtMs,
                 signal,
                 summary,
-                url: meta.url,
-                title: meta.title,
+                url: safeUrl,
+                title: safeTitle,
                 runtimeState: deps.scheduler.getRuntimeStateSnapshot(tabId).state,
                 skipSnapshotSettle: true,
                 acquireNormalLane: true,
@@ -296,8 +334,10 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
             snapshotSkippedReason,
           },
           sampledMeta,
-          cachedMeta,
+          () => cachedMeta,
+          resultMetaOptions,
         );
+        stopPreWaitMeta();
         assertLeaseCurrent();
         return {
           tabId,
@@ -323,6 +363,7 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
         isLeaseCurrent,
         assertLeaseCurrent,
         abortWait: (reason: unknown) => waitController.abort(reason),
+        recordCachedMeta,
         makeResult,
       };
 
@@ -334,14 +375,22 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
         if (signal.aborted) {
           throw makeCancelledError();
         }
-        // Snapshot policy-validated pre-wait metadata before wait redirects occur.
-        cachedMeta = await readValidatedWaitTabMeta(deps, tabId, cachedMeta);
-        if (condition.kind !== "dialog" && deps.dialogCoordinator.hasActiveDialog(tabId)) {
-          interruptedByDialog = true;
-          return await makeResult(false, DIALOG_INTERRUPTED_SUMMARY);
-        }
-        if (signal.aborted) {
-          throw makeCancelledError();
+        // For non-URL waits, sample policy-validated pre-wait metadata asynchronously
+        // without blocking observer registration. URL waits handle current-URL sampling
+        // after synchronously binding URL listeners.
+        if (condition.kind !== "url" && deps.tabsApi) {
+          void readValidatedWaitTabMeta(deps, tabId, cachedMeta, {
+            signal: preWaitMetaController.signal,
+            capMs: WAIT_META_READ_CAP_MS,
+            deadlineAtMs: budget.wallDeadlineAtMs,
+          }).then(
+            (meta) => {
+              if (meta.status === "verified") {
+                recordCachedMeta(meta);
+              }
+            },
+            () => undefined,
+          );
         }
         return await dispatchActiveWait(activeCtx, condition);
       } catch (err) {
@@ -363,6 +412,8 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
         }
         throw err;
       } finally {
+        stopPreWaitMeta();
+        waitController.signal.removeEventListener("abort", onWaitAbortForMeta);
         clearTimeout(timer);
         signal.removeEventListener("abort", onCallerAbort);
         unsubscribeDialogOpen?.();

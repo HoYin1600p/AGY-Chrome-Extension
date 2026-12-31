@@ -24,7 +24,7 @@ import {
   captureOptionalPostActionSnapshotFields,
   resolvePostActionRuntimeState,
 } from "./post-action-snapshot.js";
-import { readTabWithAbort } from "./post-action-snapshot-guards.js";
+import { readTabWithBoundedAbort } from "./post-action-snapshot-guards.js";
 import { normalizeIncludeSnapshot } from "./post-action-snapshot-validate.js";
 import { getDisplayTabUrl, validateTabUrls } from "./tab-handlers-helpers.js";
 
@@ -278,6 +278,7 @@ export async function buildPostActionDelta(
   // Sync outer metadata from the captured snapshot, or validate the refreshed tab
   // against URL policy (both committed and pending URLs) for EVERY skip reason so
   // blocked destination URLs/titles are never leaked and getFocusedRef is skipped.
+  const nowFn = deps.now ?? Date.now;
   let finalUrl = preMeta.url;
   let finalUrlTruncated: boolean | undefined;
   let finalTitle = preMeta.title;
@@ -292,41 +293,34 @@ export async function buildPostActionDelta(
     if (snapshotFields.snapshotSkippedReason === "blocked_origin") {
       metaBlocked = true;
     } else if (deps.tabsApi) {
-      const nowFn = deps.now ?? Date.now;
-      const remainingMs = ctx.deadlineAtMs - nowFn();
-      if (remainingMs <= 0 || ctx.signal.aborted) {
-        finalUrl = cachedMeta.url;
-        finalTitle = cachedMeta.title;
-      } else {
-        const readController = new AbortController();
-        const onParentAbort = (): void => readController.abort();
-        ctx.signal.addEventListener("abort", onParentAbort, { once: true });
-        const timer = setTimeout(
-          () => readController.abort(),
-          Math.min(SKIP_META_READ_CAP_MS, remainingMs),
+      try {
+        const readRes = await readTabWithBoundedAbort(
+          deps.tabsApi,
+          ctx.tabId,
+          ctx.signal,
+          SKIP_META_READ_CAP_MS,
+          ctx.deadlineAtMs,
+          nowFn,
         );
-        try {
-          const readRes = await readTabWithAbort(deps.tabsApi, ctx.tabId, readController.signal);
-          if (readRes.aborted) {
-            // Fall back to approved pre-action cachedMeta on timeout/abort without registering lane work.
-            finalUrl = cachedMeta.url;
-            finalTitle = cachedMeta.title;
-          } else if (readRes.tab && validateTabUrls(deps.policy, readRes.tab, true).ok) {
-            finalUrl = getDisplayTabUrl(readRes.tab, cachedMeta.url);
-            finalTitle = readRes.tab.title ?? cachedMeta.title;
-          } else {
-            metaBlocked = true;
-            finalUrl = cachedMeta.url;
-            finalTitle = cachedMeta.title;
-          }
-        } catch {
-          // Fall back to approved pre-action cachedMeta if tab read fails.
+        if (readRes.aborted || !readRes.tab) {
+          // Unverified metadata on timeout/abort/missing tab: fall back to approved
+          // pre-action cachedMeta and suppress focusedRef without registering lane work.
+          metaBlocked = true;
           finalUrl = cachedMeta.url;
           finalTitle = cachedMeta.title;
-        } finally {
-          clearTimeout(timer);
-          ctx.signal.removeEventListener("abort", onParentAbort);
+        } else if (validateTabUrls(deps.policy, readRes.tab, true).ok) {
+          finalUrl = getDisplayTabUrl(readRes.tab, cachedMeta.url);
+          finalTitle = readRes.tab.title ?? cachedMeta.title;
+        } else {
+          metaBlocked = true;
+          finalUrl = cachedMeta.url;
+          finalTitle = cachedMeta.title;
         }
+      } catch {
+        // Unverified metadata on read failure: fall back to cachedMeta and suppress focusedRef.
+        metaBlocked = true;
+        finalUrl = cachedMeta.url;
+        finalTitle = cachedMeta.title;
       }
     }
   }
@@ -336,8 +330,10 @@ export async function buildPostActionDelta(
   const dialog = resolveDialog();
   const hasDialog = dialog !== null || deps.dialogCoordinator.hasActiveDialog(ctx.tabId);
   const liveDocGen = resolveLiveDocGen(deps.policy, ctx.tabId, lease.documentGeneration);
+  const deadlineExpired = ctx.deadlineAtMs - nowFn() <= 0;
   const skipFocusedRef =
     metaBlocked ||
+    deadlineExpired ||
     (snapshotFields.snapshotSkippedReason !== undefined &&
       SKIP_FOCUSED_REF_REASONS.has(snapshotFields.snapshotSkippedReason));
 

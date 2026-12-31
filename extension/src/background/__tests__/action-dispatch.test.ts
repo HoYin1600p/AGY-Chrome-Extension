@@ -2728,4 +2728,138 @@ describe("HeldInputTracker & dialog witness", () => {
       vi.useRealTimers();
     }
   });
+
+  it("suppresses getFocusedRef when skip-path metadata verification times out even with published refs and remaining deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const { buildPostActionDelta } = await import("../action-dispatch.js");
+      const { MinPolicy } = await import("../min-policy.js");
+      const policy = new MinPolicy({
+        storage: { get: async () => ({}), set: async () => {} },
+        ownExtensionId: "abcdefghijklmnopabcdefghijklmnop",
+      });
+      const lease = await policy.createLease({
+        session: "sess-1",
+        tabId: 1,
+        clientSessionId: "client-1",
+        ownerConnectionId: "conn-1",
+        attachmentGeneration: "1",
+        documentGeneration: "1",
+      });
+      const getFocusedRef = vi.fn().mockResolvedValue("@e1");
+      const baseNow = Date.now();
+      let getCalls = 0;
+      const ctx = {
+        tabId: 1,
+        physicalAttachId: "phys-1",
+        getAttachmentGeneration: () => "1",
+        scopedCdp: { sendCommand: vi.fn(), onEvent: vi.fn(() => () => {}) } as never,
+        signal: new AbortController().signal,
+        progress: {
+          ...createInitialProgress(),
+          phase: "confirmed" as const,
+          mutatingDispatched: true,
+          decisiveDispatched: true,
+          confirmed: true,
+        },
+        deadlineAtMs: baseNow + 10_000,
+        trackRawOperation: vi.fn(async (_l: string, fn: () => Promise<unknown>) => fn()),
+        isTerminated: () => false,
+        assertActive: () => {},
+        registerCleanup: vi.fn(),
+        unregisterCleanup: vi.fn(),
+      } as unknown as OperationContext;
+      const deps = {
+        policy,
+        // Succeed for the capture authority-fence read(s), then hang on the skip-path metadata read.
+        tabsApi: {
+          get: vi.fn(() => {
+            getCalls += 1;
+            if (getCalls <= 2) {
+              return Promise.resolve({
+                id: 1,
+                url: "https://safe.example/page",
+                title: "Page",
+              } as chrome.tabs.Tab);
+            }
+            return new Promise<chrome.tabs.Tab>(() => {});
+          }),
+        },
+        targetResolver: {
+          captureSnapshot: vi.fn(async () => ({
+            snapshot: {
+              tabId: 1,
+              attachmentGeneration: "1",
+              documentGeneration: "1",
+              url: "https://safe.example/page",
+              urlTruncated: false,
+              title: "Page",
+              titleTruncated: false,
+              nodeCount: 1,
+              truncated: false,
+              content: {
+                origin: "https://safe.example",
+                boundary: "agy-untrusted-0123456789abcdef",
+                content: "x".repeat(12_000),
+              },
+              refs: [{ ref: "@e1", role: "button", name: "Ok" }],
+            },
+            visibleRefs: ["@e1"],
+            publish: () => true,
+          })),
+          getTabNavRevision: vi.fn(() => 0),
+        },
+        actionTarget: { getFocusedRef },
+        attachmentCoordinator: {
+          getAttachmentGeneration: () => "1",
+          getPhysicalAttachId: () => "phys-1",
+        },
+        dialogCoordinator: {
+          hasActiveDialog: () => false,
+          getActiveDialog: () => undefined,
+          getDialogInfoForRequester: () => null,
+          subscribeDialogOpening: () => () => {},
+        },
+        scheduler: {
+          getRuntimeStateSnapshot: () => ({
+            state: {
+              attachment: "attached",
+              execution: "idle",
+              humanAuthority: "active",
+              activeDialogGeneration: null,
+            },
+          }),
+        },
+        now: () => Date.now(),
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      } as never;
+
+      let settled = false;
+      const deltaPromise = buildPostActionDelta(
+        deps,
+        ctx,
+        lease,
+        { clientSessionId: "client-1" },
+        { url: "https://safe.example/start", title: "Safe Start" },
+        "Clicked (left)",
+        { includeSnapshot: true },
+      ).then((d) => {
+        settled = true;
+        return d;
+      });
+
+      await vi.advanceTimersByTimeAsync(400);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      const delta = await deltaPromise;
+
+      expect(settled).toBe(true);
+      expect(delta.snapshotSkippedReason).toBe("output_budget_exceeded");
+      expect(delta.url).toBe("https://safe.example/start");
+      expect(delta.title).toBe("Safe Start");
+      expect(getFocusedRef).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
