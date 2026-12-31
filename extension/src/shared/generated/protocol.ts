@@ -11,8 +11,30 @@ export interface ActionDelta {
   documentGeneration: DocumentGeneration;
   focusedRef?: ElementRef | null;
   runtimeState: TabRuntimeState;
+  /**
+   * Optional inline post-action snapshot captured when `includeSnapshot: true` succeeded.
+   *
+   * Three-state producer contract (enforced producer-side; explicit JSON `null` deserializes to
+   * `None` and is omitted on re-serialization):
+   * - Unrequested (`includeSnapshot` omitted/`false`/`null`, or approval waits): `snapshot`,
+   *   `snapshot_settled`, and `snapshot_skipped_reason` are all `None`.
+   * - Captured: `snapshot` is `Some`, `snapshot_settled` is `Some(true | false)`, and
+   *   `snapshot_skipped_reason` is `None`.
+   * - Skipped: `snapshot` and `snapshot_settled` are `None`, and `snapshot_skipped_reason` is
+   *   `Some(...)`.
+   *
+   * `snapshot` and `snapshot_skipped_reason` are mutually exclusive.
+   */
   snapshot?: SnapshotOutput | null;
+  /**
+   * Whether the DOM settled before `snapshot` was captured (`false` = bounded settle timer
+   * expired before the DOM quieted). Present (`Some`) only when `snapshot` is `Some`.
+   */
   snapshotSettled?: boolean | null;
+  /**
+   * Reason an optional post-action inline snapshot (`includeSnapshot: true`) was skipped.
+   * Mutually exclusive with `snapshot` and `snapshot_settled`.
+   */
   snapshotSkippedReason?: SnapshotSkipReason | null;
   summary: string;
   title: string;
@@ -1368,6 +1390,10 @@ export type WaitCondition =
 
 export interface WaitInput {
   condition: WaitCondition;
+  /**
+   * Request an optional post-wait inline snapshot on `delta`.
+   * Ignored when `condition.kind == "approval"` (no normal lease / `delta` is `None`).
+   */
   includeSnapshot?: boolean | null;
   tabId: number;
   timeoutMs?: SafeU64 | null;

@@ -796,5 +796,93 @@
       },
       "tool": "browser_click"
     }
+  },
+  {
+    "id": "include_snapshot_rejected_on_eval",
+    "reason": "includeSnapshot is rejected on non-ActionDelta tools such as browser_eval",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "expression": "document.title",
+        "includeSnapshot": true,
+        "tabId": 1
+      },
+      "tool": "browser_eval"
+    }
+  },
+  {
+    "id": "upload_dispatch_include_snapshot_non_boolean",
+    "reason": "UploadDispatchEnvelope.includeSnapshot must be a boolean",
+    "schema": "envelope.output",
+    "value": {
+      "clientSessionId": "client_01",
+      "connectionId": "conn_01",
+      "deadlineMs": 30000,
+      "id": "req_upload_bad",
+      "includeSnapshot": "yes",
+      "kind": "upload_dispatch",
+      "profileId": "default",
+      "resolvedFiles": [
+        {
+          "byteSize": 1024,
+          "fileName": "report.pdf",
+          "stagedPath": "/var/lib/agy-chrome/staging/conn_01/stg_01",
+          "stagingId": "stg_01"
+        }
+      ],
+      "session": "sess_01",
+      "stagingIds": ["stg_01"],
+      "tabId": 42,
+      "target": {
+        "expectedAttachmentGeneration": "2",
+        "ref": "@e6",
+        "type": "ref"
+      },
+      "v": 1
+    }
+  },
+  {
+    "id": "action_delta_snapshot_missing_refs",
+    "reason": "ActionDelta.snapshot requires the refs array",
+    "schema": "commands.output",
+    "value": {
+      "data": {
+        "delta": {
+          "documentGeneration": "1",
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "snapshot": {
+            "attachmentGeneration": "1",
+            "content": {
+              "boundary": "untrusted_bad_snap_02",
+              "content": "[@e1] button \"Ok\"",
+              "origin": "https://example.com"
+            },
+            "documentGeneration": "1",
+            "nodeCount": 1,
+            "tabId": 1,
+            "title": "Example",
+            "titleTruncated": false,
+            "truncated": false,
+            "url": "https://example.com/",
+            "urlTruncated": false
+          },
+          "summary": "Clicked",
+          "title": "Example",
+          "titleTruncated": false,
+          "url": "https://example.com/",
+          "urlTruncated": false
+        },
+        "hitPoint": {
+          "x": 10.0,
+          "y": 20.0
+        },
+        "tabId": 1
+      },
+      "tool": "browser_click"
+    }
   }
 ]

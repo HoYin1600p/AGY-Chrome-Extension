@@ -255,10 +255,26 @@ pub struct ActionDelta {
     pub dialog: Option<DialogInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_ref: Option<ElementRef>,
+    /// Optional inline post-action snapshot captured when `includeSnapshot: true` succeeded.
+    ///
+    /// Three-state producer contract (enforced producer-side; explicit JSON `null` deserializes to
+    /// `None` and is omitted on re-serialization):
+    /// - Unrequested (`includeSnapshot` omitted/`false`/`null`, or approval waits): `snapshot`,
+    ///   `snapshot_settled`, and `snapshot_skipped_reason` are all `None`.
+    /// - Captured: `snapshot` is `Some`, `snapshot_settled` is `Some(true | false)`, and
+    ///   `snapshot_skipped_reason` is `None`.
+    /// - Skipped: `snapshot` and `snapshot_settled` are `None`, and `snapshot_skipped_reason` is
+    ///   `Some(...)`.
+    ///
+    /// `snapshot` and `snapshot_skipped_reason` are mutually exclusive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Box<SnapshotOutput>>,
+    /// Whether the DOM settled before `snapshot` was captured (`false` = bounded settle timer
+    /// expired before the DOM quieted). Present (`Some`) only when `snapshot` is `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_settled: Option<bool>,
+    /// Reason an optional post-action inline snapshot (`includeSnapshot: true`) was skipped.
+    /// Mutually exclusive with `snapshot` and `snapshot_settled`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_skipped_reason: Option<SnapshotSkipReason>,
     pub runtime_state: TabRuntimeState,
@@ -1359,6 +1375,8 @@ pub struct WaitInput {
     pub condition: WaitCondition,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<SafeU64>,
+    /// Request an optional post-wait inline snapshot on `delta`.
+    /// Ignored when `condition.kind == "approval"` (no normal lease / `delta` is `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_snapshot: Option<bool>,
 }

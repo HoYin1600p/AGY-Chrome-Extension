@@ -911,8 +911,9 @@
     "response": {
       "data": {
         "delta": {
+          "attachmentGeneration": "2",
           "documentGeneration": "6",
-          "focusedRef": "@e2",
+          "focusedRef": "@e1",
           "runtimeState": {
             "attachment": "attached",
             "execution": "idle",
