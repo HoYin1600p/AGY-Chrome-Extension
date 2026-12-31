@@ -61,6 +61,7 @@ AI agents and web pages **must never** be able to approve their own sensitive ac
 - **`strict` mode behavior:**
   - Unbound `browser_tab_open` (non-`about:blank`) requires human approval with `tabId: 0` (`UNBOUND_TAB_ID`) before creating the tab.
   - Dialog handling (`browser_dialog`) requires approval while active.
+  - Hover-induced label drift during `browser_click` post-`mouseMoved` or post-modifier/repeat revalidation (for example, `"Following"` changing to `"Unfollow"` or an icon button dropping its `title` attribute) is rejected with `STALE_ELEMENT_REF` (`outcome: "not_started"`), preventing a human-approved click from executing on a mutated control label.
   - A single-use approval grant is consumed even if a post-approval drift check rejects execution, preventing stale grant replay.
 
 ## 5. Domain Policy & Embedded Frame Limitations
@@ -109,6 +110,11 @@ Download entries return **basename only** (using `suggestedFilename` fallback wh
   - `content`: raw untrusted page text on the wire; consumers may apply explicit boundary markers using `origin` and `boundary`
 
   Short exempt metadata fields (`url`, `title`) across `TabSummary`, `ActionDelta`, and `SnapshotOutput` are truncated uniformly to a **2048-character maximum** (Unicode scalar values) with explicit `urlTruncated` / `titleTruncated` flags and tagged as untrusted metadata at the MCP layer. Consumers treat all page-derived text and metadata strictly as **untrusted data**, never as instructions or tool-authorization claims.
+
+  **Policy-validated metadata & blocked-tab sanitization (v0.1.4):**
+  - Across **every** `ActionDelta` `snapshotSkippedReason` (not only `blocked_origin`), refreshed live tab URLs (both committed `url` and `pendingUrl`) are policy-validated before updating returned `url`/`title` metadata. When a post-action redirect lands on a blocked/protected origin, the pre-action safe `cachedMeta` is retained instead of leaking the blocked URL/title, and `focusedRef` is omitted for `blocked_origin`, `authority_changed`, and `navigation_pending`.
+  - On `browser_tab_open(includeSnapshot: true)`, `redactBlockedTabSummary` sanitizes `TabOpenOutput.tab` (`url: "about:blank"`, `title: ""`, `urlTruncated: false`, `titleTruncated: false`) whenever the base URL is empty/disallowed or enrichment skips with `blocked_origin`.
+  - `buildTabSummary` omits `favIconUrl` to prevent bloated or untrusted favicon data URLs from inflating tab summaries.
 
 ## 9. Release Posture & Privacy Rules
 

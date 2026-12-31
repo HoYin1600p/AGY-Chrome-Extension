@@ -3390,7 +3390,7 @@ describe("OPT-5 browser_tab_open includeSnapshot", () => {
         profileId: "prof_1",
         browserSessionId: "bs_1",
         instanceId: "inst_1",
-        extensionVersion: "0.1.3",
+        extensionVersion: "0.1.4",
       }),
       getHostGeneration: () => "3",
       isConnected: () => true,

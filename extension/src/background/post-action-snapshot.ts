@@ -36,10 +36,8 @@ export { NAV_AUTO_FOLLOW_MAX_MS, POST_ACTION_PIPELINE_MAX_MS, capturePreActionNa
 export const INLINE_TARGET_RESPONSE_BYTES = 9_472;
 export const INLINE_SPILL_CUTOFF_BYTES = 10_240;
 export const INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS = 160;
-export const INLINE_SNAPSHOT_MIN_CONTENT_BYTES = 2_048;
 export const INLINE_SNAPSHOT_MAX_NODES = 400;
 export const INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES = 8_192;
-export const INLINE_ACTION_MAX_RESPONSE_BYTES = 40_960;
 export const MIN_INLINE_SNAPSHOT_DEADLINE_MS = 750;
 export const MAX_INLINE_SNAPSHOT_TIMEOUT_MS = 2_500;
 export const DIALOG_LANE_WAIT_MS = 400;
@@ -50,6 +48,9 @@ export const INLINE_SNAPSHOT_PLACEHOLDER_ID = "00000000-0000-4000-8000-000000000
 const DEADLINE_RESERVE_MS = 500;
 // Covers hitPoint + startPoint + endPoint + focusedRef (~256 B); late post-capture dialogs are excluded.
 const FOCUSED_REF_MARGIN_BYTES = 256;
+// Accounts for the second JSON escaping pass in the MCP CallToolResult text wrapper:
+// short links (e.g. `[@e1] link ""\n`) expand by up to ~1.29x vs single-pass JSON.
+const INLINE_DOUBLE_ESCAPE_DIVISOR = 1.3;
 
 export interface InlineSnapshotDeltaFields {
   readonly snapshot?: SnapshotOutput;
@@ -230,7 +231,11 @@ function computeAdaptiveContentBudgetBytes(
   if (available <= 0) {
     return 0;
   }
-  return Math.min(INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES, available);
+  const conservativeBudget = Math.floor(available / INLINE_DOUBLE_ESCAPE_DIVISOR);
+  if (conservativeBudget <= 0) {
+    return 0;
+  }
+  return Math.min(INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES, conservativeBudget);
 }
 
 function computeTighterRecaptureBudget(options: {
@@ -335,7 +340,7 @@ async function captureBoundedSnapshot(options: {
     return { ok: false, reason: "navigation_pending" };
   }
   const actualBytes = measureResponseBytesWithSnapshot(input, sanitized, settled, fence);
-  if (actualBytes <= INLINE_TARGET_RESPONSE_BYTES) {
+  if (actualBytes <= INLINE_SPILL_CUTOFF_BYTES) {
     return { ok: true, sanitized, publish: captureRes.publish };
   }
 
@@ -354,6 +359,9 @@ async function captureBoundedSnapshot(options: {
     return { ok: false, reason: "deadline_insufficient" };
   }
   const retryRes = await invokeCapture(tighterBudget);
+  if (signal.aborted || nowFn() >= captureDeadlineAtMs) {
+    return { ok: false, reason: "deadline_insufficient" };
+  }
   const retrySanitized = sanitizeInlineSnapshot(retryRes.snapshot, input.deps.redactor);
   if (retrySanitized.tabId !== input.tabId || retrySanitized.documentGeneration !== fence.docGen) {
     return { ok: false, reason: "navigation_pending" };
@@ -455,7 +463,7 @@ async function runSingleCaptureAttempt(options: {
       signal: dl.signal,
     });
     if (!bounded.ok) {
-      return { snapshotSkippedReason: bounded.reason };
+      return { snapshotSkippedReason: dialogFired ? "dialog_active" : bounded.reason };
     }
     const postCapture = await checkFence();
     if (postCapture.reason !== null) {
@@ -477,7 +485,12 @@ async function runSingleCaptureAttempt(options: {
     return {
       snapshotSkippedReason: dialogFired
         ? "dialog_active"
-        : mapFailureReason(err, input.deps, fence, dl.didTimeout()),
+        : mapFailureReason(
+            err,
+            input.deps,
+            fence,
+            dl.didTimeout() || (!parentSignal.aborted && nowFn() >= captureDeadlineAtMs),
+          ),
     };
   } finally {
     unsubDialog();

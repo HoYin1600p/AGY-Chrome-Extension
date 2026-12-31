@@ -868,6 +868,59 @@ function startColorServer() {
     `});` +
     `</script></body></html>`;
 
+  const v014DataFavicon =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  const v014AxModalHtml =
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+    `<link rel="icon" href="${v014DataFavicon}">` +
+    `<title>v0.1.4 AX Modal Fixture</title></head><body>` +
+    `<h1>v0.1.4 AX Modal Fixture</h1>` +
+    `<p id="verbose-copy">${'VERBOSE_TEXT_'.repeat(30)}</p>` +
+    `<div id="modal-pad">` +
+    Array.from(
+      { length: 180 },
+      (_, i) => `<button id="v014-pad-${i}" type="button">Padding Control Item ${i + 1}</button>`,
+    ).join('') +
+    `</div>` +
+    `<div role="dialog" aria-modal="true" aria-label="Confirm Modal">` +
+    `<button id="modal-confirm-btn" type="button">Modal Confirm Action</button>` +
+    `</div>` +
+    `</body></html>`;
+
+  const v014NavOriginHtml =
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+    `<link rel="icon" href="${v014DataFavicon}">` +
+    `<title>v0.1.4 Nav Origin</title></head><body>` +
+    `<h1>v0.1.4 Nav Origin</h1>` +
+    `<p><a id="nav-fast-link" href="/v014-nav-dest">Go Fast Dest</a></p>` +
+    `<p><button id="nav-dlg-btn" type="button">Confirm And Go</button></p>` +
+    `<p><a id="nav-slow-link" href="/v014-slow-nav">Go Slow Dest</a></p>` +
+    `<p><a id="nav-blocked-link" href="/m4-redirect-to-blocked">Go Blocked Dest</a></p>` +
+    `<script>` +
+    `document.getElementById('nav-dlg-btn').addEventListener('click', () => {` +
+    `  if (confirm('Navigate to v014 dialog dest?')) window.location.href = '/v014-dlg-nav-dest';` +
+    `});` +
+    `</script></body></html>`;
+
+  const v014NavDestHtml =
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+    `<link rel="icon" href="${v014DataFavicon}">` +
+    `<title>v0.1.4 Fast Nav Dest</title></head><body>` +
+    `<h1>v0.1.4 Fast Nav Dest</h1><p>NAV_DEST_READY</p>` +
+    `<button id="nav-dest-btn" type="button">Dest OK</button></body></html>`;
+
+  const v014DlgNavDestHtml =
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+    `<title>v0.1.4 Dialog Nav Dest</title></head><body>` +
+    `<h1>v0.1.4 Dialog Nav Dest</h1><p>DLG_NAV_DEST_READY</p>` +
+    `<button id="dlg-nav-dest-btn" type="button">Dialog Dest OK</button></body></html>`;
+
+  const v014SlowNavHtml =
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+    `<title>v0.1.4 Slow Nav Dest</title></head><body>` +
+    `<h1>v0.1.4 Slow Nav Dest</h1><p>SLOW_NAV_READY</p></body></html>`;
+
   const m4R14Html =
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>M4 R14 Fixture</title>` +
     `<style>` +
@@ -1002,6 +1055,27 @@ function startColorServer() {
       body = Buffer.from(m5SrcdocDialogHtml, 'utf8');
     } else if (reqPath === '/v013-inline-compact') {
       body = Buffer.from(v013InlineCompactHtml, 'utf8');
+    } else if (reqPath === '/v014-ax-modal') {
+      body = Buffer.from(v014AxModalHtml, 'utf8');
+    } else if (reqPath === '/v014-nav-origin') {
+      body = Buffer.from(v014NavOriginHtml, 'utf8');
+    } else if (reqPath === '/v014-nav-dest') {
+      body = Buffer.from(v014NavDestHtml, 'utf8');
+    } else if (reqPath === '/v014-dlg-nav-dest') {
+      body = Buffer.from(v014DlgNavDestHtml, 'utf8');
+    } else if (reqPath === '/v014-slow-nav') {
+      const slowBody = Buffer.from(v014SlowNavHtml, 'utf8');
+      const timer = setTimeout(() => {
+        if (res.writableEnded || res.destroyed) return;
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': String(slowBody.byteLength),
+          'Cache-Control': 'no-store',
+        });
+        res.end(slowBody);
+      }, 2500);
+      res.on('close', () => clearTimeout(timer));
+      return;
     } else if (reqPath === '/health') {
       contentType = 'application/json; charset=utf-8';
       body = Buffer.from(JSON.stringify({ ok: true }), 'utf8');
@@ -6433,6 +6507,221 @@ async function main() {
       `Check 45a: expected compact snapshot to shrink payload >55% (full=${fullSnapBytes}B, compact=${compactSnapBytes}B, shrink=${(shrinkRatio * 100).toFixed(1)}%)`,
     );
     step(`Check 45: v0.1.3 compact snapshot (${(shrinkRatio * 100).toFixed(1)}% smaller), inline navigate/fill_form/click, quiet-DOM settle, and confirm dialog_active/accept`);
+
+    // Check 46: v0.1.4 AX pruning + modal fallback, click/dialog nav auto-follow
+    // + slow-nav + blocked-origin, browser_tab_open(includeSnapshot: true) +
+    // claim: false rejection, and favIconUrl omission.
+    // (46a) AX StaticText cap + adaptive budget + modal-first interactive fallback.
+    const v014AxNav = (await mcp.callToolOk('browser_navigate', {
+      tabId: redTabId,
+      session: activeRedSession,
+      action: 'goto',
+      url: `${colorServer.origin}/v014-ax-modal`,
+      waitUntil: 'load',
+      includeSnapshot: true,
+    })).json;
+    const v014AxSnap = v014AxNav?.delta?.snapshot;
+    assert(
+      v014AxSnap && v014AxNav?.delta?.snapshotSkippedReason === undefined,
+      `Check 46a: expected inline snapshot on /v014-ax-modal, got: ${JSON.stringify(v014AxNav?.delta)}`,
+    );
+    assert(
+      Array.isArray(v014AxSnap.refs) && v014AxSnap.refs.length === 0,
+      `Check 46a: expected refs=[] on inline snapshot`,
+    );
+    const v014AxBytes = Buffer.byteLength(JSON.stringify(v014AxNav), 'utf8');
+    assert(
+      v014AxBytes <= 10_240,
+      `Check 46a: expected inline response <= 10240 B spill cutoff, got ${v014AxBytes} B`,
+    );
+    const v014AxText = String(v014AxSnap.content?.content || '');
+    assert(
+      !v014AxText.includes('VERBOSE_TEXT_'.repeat(16)),
+      `Check 46a: expected StaticText capping (<= 160 chars) on /v014-ax-modal`,
+    );
+    const modalConfirmRef = findCompactRefByName(v014AxSnap, 'Modal Confirm Action', { role: 'button' });
+    assert(
+      modalConfirmRef,
+      `Check 46a: expected modal-first fallback to retain Modal Confirm Action ref`,
+    );
+
+    // (46b) Click nav auto-follow, dialog accept nav auto-follow, slow-nav cap,
+    // and blocked-origin redirect metadata protection.
+    const navOrigin1 = (await mcp.callToolOk('browser_navigate', {
+      tabId: redTabId,
+      session: activeRedSession,
+      action: 'goto',
+      url: `${colorServer.origin}/v014-nav-origin`,
+      waitUntil: 'load',
+      includeSnapshot: true,
+    })).json;
+    const fastLinkRef = findCompactRefByName(navOrigin1?.delta?.snapshot, 'Go Fast Dest', { role: 'link' });
+    assert(fastLinkRef, `Check 46b: missing Go Fast Dest link ref`);
+    const fastClickRes = (await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(navOrigin1.delta.snapshot, fastLinkRef),
+      includeSnapshot: true,
+    })).json;
+    assert(
+      fastClickRes?.delta?.snapshot &&
+        String(fastClickRes.delta.snapshot.content?.content || '').includes('NAV_DEST_READY') &&
+        String(fastClickRes.delta.url || '').includes('/v014-nav-dest'),
+      `Check 46b: expected click nav auto-follow to /v014-nav-dest, got: ${JSON.stringify(fastClickRes?.delta)}`,
+    );
+
+    const navOrigin2 = (await mcp.callToolOk('browser_navigate', {
+      tabId: redTabId,
+      session: activeRedSession,
+      action: 'goto',
+      url: `${colorServer.origin}/v014-nav-origin`,
+      waitUntil: 'load',
+      includeSnapshot: true,
+    })).json;
+    const dlgNavBtnRef = findCompactRefByName(navOrigin2?.delta?.snapshot, 'Confirm And Go', { role: 'button' });
+    assert(dlgNavBtnRef, `Check 46b: missing Confirm And Go button ref`);
+    const dlgNavClick = (await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(navOrigin2.delta.snapshot, dlgNavBtnRef),
+      includeSnapshot: true,
+    })).json;
+    const dlgNavGen = dlgNavClick?.delta?.dialog?.dialogGeneration;
+    assert(
+      dlgNavGen && dlgNavClick?.delta?.snapshotSkippedReason === 'dialog_active',
+      `Check 46b: expected dialog_active + dialogGeneration, got: ${JSON.stringify(dlgNavClick?.delta)}`,
+    );
+    const dlgNavAccept = (await mcp.callToolOk('browser_dialog', {
+      tabId: redTabId,
+      session: activeRedSession,
+      dialogGeneration: dlgNavGen,
+      action: 'accept',
+      includeSnapshot: true,
+    })).json;
+    if (dlgNavAccept?.delta?.snapshot) {
+      assert(
+        String(dlgNavAccept.delta.snapshot.content?.content || '').includes('DLG_NAV_DEST_READY') &&
+          String(dlgNavAccept.delta.url || '').includes('/v014-dlg-nav-dest'),
+        `Check 46b: expected dialog accept nav auto-follow to /v014-dlg-nav-dest, got: ${JSON.stringify(dlgNavAccept.delta)}`,
+      );
+    } else {
+      assert(
+        dlgNavAccept?.delta?.snapshotSkippedReason === 'tab_busy',
+        `Check 46b: expected dialog accept inline snapshot or tab_busy, got: ${JSON.stringify(dlgNavAccept?.delta)}`,
+      );
+      const dlgDestText = await pollForText(mcp, redTabId, activeRedSession, 'DLG_NAV_DEST_READY', 8_000);
+      assert(dlgDestText.includes('DLG_NAV_DEST_READY'), `Check 46b: expected DLG_NAV_DEST_READY after dialog accept`);
+    }
+
+    const navOrigin3 = (await mcp.callToolOk('browser_navigate', {
+      tabId: redTabId,
+      session: activeRedSession,
+      action: 'goto',
+      url: `${colorServer.origin}/v014-nav-origin`,
+      waitUntil: 'load',
+      includeSnapshot: true,
+    })).json;
+    const slowLinkRef = findCompactRefByName(navOrigin3?.delta?.snapshot, 'Go Slow Dest', { role: 'link' });
+    assert(slowLinkRef, `Check 46b: missing Go Slow Dest link ref`);
+    const slowClickRes = (await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(navOrigin3.delta.snapshot, slowLinkRef),
+      includeSnapshot: true,
+    })).json;
+    assert(
+      slowClickRes?.delta?.snapshot === undefined &&
+        (slowClickRes?.delta?.snapshotSkippedReason === 'navigation_pending' ||
+          slowClickRes?.delta?.snapshotSkippedReason === 'deadline_insufficient'),
+      `Check 46b: expected slow nav to skip with navigation_pending/deadline_insufficient, got: ${JSON.stringify(slowClickRes?.delta)}`,
+    );
+    const slowText = await pollForText(mcp, redTabId, activeRedSession, 'SLOW_NAV_READY', 8_000);
+    assert(slowText.includes('SLOW_NAV_READY'), `Check 46b: expected slow nav to finish loading`);
+
+    const navOrigin4 = (await mcp.callToolOk('browser_navigate', {
+      tabId: redTabId,
+      session: activeRedSession,
+      action: 'goto',
+      url: `${colorServer.origin}/v014-nav-origin`,
+      waitUntil: 'load',
+      includeSnapshot: true,
+    })).json;
+    const blockedLinkRef = findCompactRefByName(navOrigin4?.delta?.snapshot, 'Go Blocked Dest', { role: 'link' });
+    assert(blockedLinkRef, `Check 46b: missing Go Blocked Dest link ref`);
+    try {
+      await updateSettingsViaSidePanel({
+        allow: [colorServer.origin],
+        block: [colorServer.churnChildOrigin],
+      });
+      const blockedClickRes = (await mcp.callToolOk('browser_click', {
+        tabId: redTabId,
+        session: activeRedSession,
+        target: targetFromRef(navOrigin4.delta.snapshot, blockedLinkRef),
+        includeSnapshot: true,
+      })).json;
+      assert(
+        blockedClickRes?.delta?.snapshot === undefined &&
+          blockedClickRes?.delta?.snapshotSkippedReason === 'blocked_origin',
+        `Check 46b: expected blocked_origin skip on redirect to blocked origin, got: ${JSON.stringify(blockedClickRes?.delta)}`,
+      );
+      assert(
+        !String(blockedClickRes?.delta?.url || '').includes(colorServer.churnChildOrigin),
+        `Check 46b: blocked origin URL leaked into delta.url: ${blockedClickRes?.delta?.url}`,
+      );
+    } finally {
+      await updateSettingsViaSidePanel({ allow: [], block: [] });
+    }
+
+    // (46c) browser_tab_open(includeSnapshot: true) + claim: false rejection.
+    await mcp.callToolExpectError(
+      'browser_tab_open',
+      {
+        url: `${colorServer.origin}/v014-nav-dest`,
+        claim: false,
+        includeSnapshot: true,
+      },
+      'INVALID_PARAMS',
+    );
+    const tabOpenSnapRes = (await mcp.callToolOk('browser_tab_open', {
+      url: `${colorServer.origin}/v014-nav-dest`,
+      claim: true,
+      includeSnapshot: true,
+    })).json;
+    try {
+      assert(tabOpenSnapRes?.lease?.sessionHandle, `Check 46c: expected lease from browser_tab_open`);
+      assert(
+        !('resumeCredential' in tabOpenSnapRes.lease),
+        `Check 46c: resumeCredential must be stripped from MCP browser_tab_open response`,
+      );
+      assert(
+        tabOpenSnapRes?.snapshot &&
+          Array.isArray(tabOpenSnapRes.snapshot.refs) &&
+          tabOpenSnapRes.snapshot.refs.length === 0 &&
+          typeof tabOpenSnapRes.snapshotSettled === 'boolean' &&
+          tabOpenSnapRes.snapshotSkippedReason === undefined &&
+          String(tabOpenSnapRes.snapshot.content?.content || '').includes('NAV_DEST_READY'),
+        `Check 46c: expected compact inline snapshot from browser_tab_open, got: ${JSON.stringify(tabOpenSnapRes)}`,
+      );
+      // (46d) favIconUrl omission on tab_open summary and tab_list summaries.
+      assert(
+        !('favIconUrl' in (tabOpenSnapRes.tab || {})),
+        `Check 46d: expected favIconUrl omitted from browser_tab_open tab summary`,
+      );
+      const tabListRes = (await mcp.callToolOk('browser_tab_list', { includeAll: true })).json;
+      assert(
+        Array.isArray(tabListRes?.tabs) && tabListRes.tabs.every((t) => !('favIconUrl' in t)),
+        `Check 46d: expected favIconUrl omitted from all browser_tab_list entries`,
+      );
+    } finally {
+      if (tabOpenSnapRes?.tab?.tabId && tabOpenSnapRes?.lease?.sessionHandle) {
+        await mcp.callToolOk('browser_tab_release', {
+          tabId: tabOpenSnapRes.tab.tabId,
+          session: tabOpenSnapRes.lease.sessionHandle,
+          closeTab: true,
+        });
+      }
+    }
+    step('Check 46: v0.1.4 AX pruning/modal fallback, click+dialog nav auto-follow/slow-nav/blocked-origin, tab_open(includeSnapshot: true)+claim:false rejection, and favIconUrl omission');
 
     // Release primary tab cleanly.
     const redRelease = await mcp.callToolOk('browser_tab_release', {

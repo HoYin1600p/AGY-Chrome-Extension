@@ -99,12 +99,18 @@ function evaluateFollowLoadResult(options: {
   }
   const liveDocGen = getLiveDocGen(deps.policy, fence.tabId, preState.docGen);
   const liveNavRev = deps.targetResolver.getTabNavRevision?.(fence.tabId);
+  const isIdleSameDoc =
+    !deps.lifecycleTracker?.hasUnresolvedNavigation(fence.tabId) &&
+    liveDocGen === preState.docGen;
   if (loadRes.satisfied) {
     if (abortReason !== null && abortReason !== "navigation_pending") {
       return { kind: "skip", reason: abortReason };
     }
-    return hasQualifyingTransition(deps, fence.tabId, preState, loadRes.loaderId)
-      ? { kind: "followed", docGen: liveDocGen, navRev: liveNavRev }
+    if (hasQualifyingTransition(deps, fence.tabId, preState, loadRes.loaderId)) {
+      return { kind: "followed", docGen: liveDocGen, navRev: liveNavRev };
+    }
+    return isIdleSameDoc
+      ? { kind: "idle_fallback", docGen: liveDocGen, navRev: liveNavRev }
       : { kind: "skip", reason: "navigation_pending" };
   }
   // Authoritative aborts (dialog, authority loss, caller cancel, hard deadline) win.
@@ -113,9 +119,6 @@ function evaluateFollowLoadResult(options: {
   }
   // Evaluate verified same-doc idle BEFORE timer-originated `navigation_pending` so
   // download/204 stop-only aborts always resolve cleanly as idle fallback.
-  const isIdleSameDoc =
-    !deps.lifecycleTracker?.hasUnresolvedNavigation(fence.tabId) &&
-    liveDocGen === preState.docGen;
   if (isIdleSameDoc) {
     return { kind: "idle_fallback", docGen: liveDocGen, navRev: liveNavRev };
   }

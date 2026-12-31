@@ -21,7 +21,6 @@ import type {
 } from "../m3-ports.js";
 import { MinPolicy, PolicyError } from "../min-policy.js";
 import {
-  INLINE_ACTION_MAX_RESPONSE_BYTES,
   INLINE_SNAPSHOT_MAX_NODES,
   capturePostActionSnapshot,
 } from "../post-action-snapshot.js";
@@ -734,7 +733,7 @@ describe("M2 Triple Review #2 regression tests", () => {
     cdp.setAttached(10, "1");
     const publishSpy = vi.fn(() => true);
 
-    const largeMatch = "x".repeat(INLINE_ACTION_MAX_RESPONSE_BYTES - 500);
+    const largeMatch = "x".repeat(40_960 - 500);
     const waitHandlers = createWaitHandlers({
       policy,
       cdp: cdp.port,
@@ -1649,6 +1648,58 @@ describe("OPT-3 safe navigation auto-follow", () => {
     });
 
     expect("snapshot" in res).toBe(true);
+    expect(publishSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns idle_fallback and recaptures when fresh load satisfies with no unresolved nav and unchanged docGen", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({ result: { value: { settled: true } } }));
+    cdp.setAttached(10, "1");
+    const preDocGen = policy.getDocumentGeneration(10);
+    let navPending = true;
+    const publishSpy = vi.fn(() => true);
+    const captureSpy = vi.fn(async () => ({
+      snapshot: makeSnapshot({ documentGeneration: preDocGen }),
+      visibleRefs: [],
+      publish: publishSpy,
+    }));
+
+    const res = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        targetResolver: {
+          captureSnapshot: captureSpy,
+          getTabNavRevision: () => 1,
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        lifecycleTracker: {
+          hasUnresolvedNavigation: () => navPending,
+          getCurrentLoaderId: () => "loader-1",
+          waitForLoadState: vi.fn(async () => {
+            navPending = false;
+            return { satisfied: true, loaderId: "loader-1" };
+          }),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["lifecycleTracker"]>,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: Date.now() + 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/page`,
+      title: "Page",
+      runtimeState: IDLE_STATE,
+      allowNavigationFollow: true,
+      preActionNavState: { loaderId: "loader-1", docGen: preDocGen, navRev: 1, dispatchTs: Date.now() },
+    });
+
+    expect("snapshot" in res).toBe(true);
+    expect(captureSpy).toHaveBeenCalledTimes(1);
     expect(publishSpy).toHaveBeenCalledTimes(1);
   });
 

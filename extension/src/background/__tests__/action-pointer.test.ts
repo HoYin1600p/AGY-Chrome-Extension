@@ -4860,7 +4860,7 @@ describe("action-pointer", () => {
     expect(okRes.value.hitPoint).toEqual({ x: 50, y: 60 });
   });
 
-  it("M4-R15: hover label changes ('Following'->'Unfollow', icon title removal), fill_form submit text change ('Pay $0'->'Pay $50'), and scrollable <label for> ref succeed across all 3 modes", async () => {
+  it("M4-R15: hover label changes ('Following'->'Unfollow', icon title removal) reject with STALE_ELEMENT_REF in strict mode while fill_form submit text change ('Pay $0'->'Pay $50') and scrollable <label for> ref succeed", async () => {
     const makeMemoryStorage = (): SessionStorageLike => {
       const data = new Map<string, unknown>();
       return {

@@ -401,27 +401,35 @@ If navigation, frame replacement, or detach invalidates any generation field **b
   3. Perform hit-test verification with `ignorePointerEventsNone: false` so occluded elements return `ELEMENT_OCCLUDED` instead of clicking the wrong target.
 - **Screenshot DPR separation:** Screenshot bitmap dimensions scale by device pixel ratio (`devicePixelRatio`) and any downscaling factor applied by `screenshotMaxDimension`. Coordinate math always converts screenshot pixels back to root visual-viewport CSS pixels before dispatching CDP input.
 
-## 9. Compact & Inline Post-Action Snapshots (v0.1.3)
+## 9. Compact & Inline Post-Action Snapshots (v0.1.4)
 
-Version `0.1.3` extends the frozen v1 wire contract with optional, backwards-compatible fields (coordinated upgrade: **upgrade the v0.1.3 MV3 extension and native host together** so both sides honor `compact`, `includeSnapshot`, `UploadDispatchEnvelope.includeSnapshot`, and the 3-state `ActionDelta` snapshot fields).
+Version `0.1.4` extends the frozen v1 wire contract with optional, backwards-compatible fields (coordinated upgrade: **upgrade the v0.1.4 MV3 extension and native host together** so both sides honor `compact`, `includeSnapshot` on actions and `browser_tab_open`, `UploadDispatchEnvelope.includeSnapshot`, adaptive inline budgets, single-hop navigation auto-follow, `favIconUrl` omission, and the 3-state `ActionDelta` / `TabOpenOutput` snapshot fields).
 
-### `SnapshotInput.compact`
+### `SnapshotInput.compact` & Adaptive AX Pruning
 
 - Optional boolean on `browser_snapshot` (wire default remains `false` when omitted).
 - When `compact: true`:
   - Returns `refs: []` in `SnapshotOutput` while keeping full fenced `@eN` entries in `content.content` alongside `attachmentGeneration` and `documentGeneration`.
   - Skips unused sequential AX `getNodeBox` CDP calls (while preserving open-shadow `premeasuredBox` visibility checks and `refreshRefBoxes`).
   - Non-boolean values fail closed with `INVALID_PARAMS`.
+- Inline captures pass `maxStaticTextChars: 160` (`INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS`) to cap verbose `StaticText` nodes while preserving redaction masks, and enable `inlineFallbackInteractive: true` so byte- or node-budget exhaustion triggers modal-first interactive fallback (`snapshot-fallback.ts`) — prioritizing active modal/dialog content, focused controls, and reachable interactive refs before dropping non-interactive padding.
 
-### `includeSnapshot` & `UploadDispatchEnvelope`
+### `includeSnapshot`, `TabOpenOutput` & `UploadDispatchEnvelope`
 
 - Optional boolean (`includeSnapshot`) accepted on all 10 `ActionDelta`-returning commands:
-  `browser_navigate`, `browser_click`, `browser_type`, `browser_press_key`, `browser_fill_form`, `browser_pointer`, `browser_scroll`, `browser_dialog`, `browser_upload_files`, and `browser_wait`.
+  `browser_navigate`, `browser_click`, `browser_type`, `browser_press_key`, `browser_fill_form`, `browser_pointer`, `browser_scroll`, `browser_dialog`, `browser_upload_files`, and `browser_wait`, as well as `browser_tab_open`.
 - The MCP server normalizes `includeSnapshot` with `normalize_true_flag` (only `true` is forwarded; `false`/`null`/omitted are dropped).
+- For `browser_tab_open`:
+  - `includeSnapshot: true` with `claim: false` is rejected with `INVALID_PARAMS`.
+  - After claiming, enrichment runs under a bounded deadline capped at `min(effectiveDeadlineAt - ENRICH_REPLY_RESERVE_MS, startNow + TAB_OPEN_ENRICH_CAP_MS)` (`500 ms` reply reserve, `4,000 ms` enrich cap), waiting up to `2,000 ms` (`TAB_OPEN_INITIAL_LOAD_MAX_MS`) for initial load (`status === "complete"` with a committed URL for non-blank targets).
+  - `TabOpenOutput` mirrors the three-state contract (`snapshot`, `snapshotSettled`, `snapshotSkippedReason`, mutually exclusive) and never throws away the created `{ tab, lease }` if enrichment skips or fails.
+  - `resumeCredential` is preserved on the extension→host wire for `TabOpenOutput.lease` while ownership is intact so `agy-mcp`'s `ClientPool` captures it into `resume_store` and strips it before MCP callers see the response (and `stripResumeCredential` is still applied during inline budget sizing).
+  - On snapshot capture success, `TabOpenOutput.tab` is refreshed from the live tab summary; on `blocked_origin`, `TabOpenOutput.tab` is sanitized (`url: "about:blank"`, `title: ""`, `urlTruncated: false`, `titleTruncated: false`).
 - For `browser_upload_files`, the native host forwards `includeSnapshot` inside `UploadDispatchEnvelope` (`kind: "upload_dispatch"`, host→extension only) and hashes staged source paths in the staging cache; upload approval-hash binding (including `includeSnapshot` in `normalizedParamsHash`) is performed in the extension (`upload-handler.ts`, `m1-handlers-upload.ts`).
 - For `browser_wait`:
   - `approval` waits ignore `includeSnapshot` (`delta` is `null` / omitted).
   - Unsatisfied non-dialog timeouts and unsatisfied dialog waits (without dialog interruption) omit all three snapshot fields.
+- **`favIconUrl` omission:** `buildTabSummary` omits `favIconUrl` (avoiding large `data:` favicon payloads in tab listings and action summaries). The schema field remains optional/nullable for wire compatibility.
 
 ### `ActionDelta` Three-State Contract & `SnapshotSkipReason`
 
@@ -434,19 +442,26 @@ Producer-side three-state invariant (`snapshot` and `snapshotSkippedReason` are 
 1. **Unrequested** (`includeSnapshot` omitted/`false`/`null`, `approval` waits, unsatisfied non-dialog `browser_wait` timeouts, or unsatisfied dialog waits without dialog interruption): all three fields are omitted.
 2. **Captured**: `snapshot` is present, `snapshotSettled` is `true` or `false`, and `snapshotSkippedReason` is omitted.
    - `snapshotSettled: false` means the DOM did not quiet within the bounded settle window, **or** settle was skipped (`browser_scroll`, `browser_wait`, or `browser_navigate` with `waitUntil != "commit"`).
-   - If `snapshot.truncated` is `true` (node cap `400` or serialized content byte cap `28,672` B reached), fall back to a standalone/narrowed `browser_snapshot` (e.g., `compact: true, interactiveOnly: true` or scoped with `maxDepth`/`maxNodes`/`frameId`).
+   - If `snapshot.truncated` is `true` (node cap `400` or adaptive serialized content budget reached), fall back to a standalone/narrowed `browser_snapshot` (e.g., `compact: true, interactiveOnly: true` or scoped with `maxDepth`/`maxNodes`/`frameId`).
 3. **Skipped**: `snapshot` and `snapshotSettled` are omitted, and `snapshotSkippedReason` is one of the 8 `snake_case` values:
 
 | `snapshotSkippedReason` | Cause |
 | --- | --- |
 | `dialog_active` | A JavaScript dialog opened before or during settle/capture. |
-| `navigation_pending` | Unresolved navigation, document generation change, or tab nav-revision bump occurred. |
+| `navigation_pending` | Unresolved navigation, document generation change, or tab nav-revision bump occurred (and did not finish within the bounded `<= 1,800 ms` auto-follow window when enabled). |
 | `deadline_insufficient` | Remaining command budget fell below `MIN_INLINE_SNAPSHOT_DEADLINE_MS` (`750 ms`) or expired during capture. |
 | `blocked_origin` | Live tab URL (including `pendingUrl`) failed origin policy validation. |
 | `authority_changed` | Lease conflict/takeover, pause, active human handoff (`humanAuthority !== "active"` / handoff blocked), authority revision change, or attachment change occurred. |
 | `tab_busy` | Out-of-lane capture (`browser_dialog` / `browser_wait`) could not acquire the normal action lane within its bounded wait (`400 ms` / `250 ms`). |
-| `output_budget_exceeded` | Candidate serialized response exceeded the inline budget cap. |
+| `output_budget_exceeded` | Candidate serialized response exceeded the inline spill cutoff (`10,240 B`). |
 | `capture_failed` | User detach, missing attachment/coordinators, superseded prepare-and-publish commit, or transient CDP/capture error. |
+
+### Navigation Auto-Follow (`post-action-nav-follow.ts`)
+
+When an action enables `allowNavigationFollow` (`browser_click`, form/type submit, `Enter`/`alt+ArrowLeft`/`alt+ArrowRight`, and `browser_dialog` `accept`) and the initial capture skips with `navigation_pending`:
+- A single bounded auto-follow runs for up to **`1,800 ms`** (`NAV_AUTO_FOLLOW_MAX_MS`), clamped by the shared **`4,000 ms`** post-action pipeline deadline (`POST_ACTION_PIPELINE_MAX_MS`).
+- Verifies a fresh post-dispatch load via `loaderId` / `docGen` / `navRev` transition before recapturing; exits immediately on dialog open, pause, handoff, lease loss, or attachment drift.
+- For `204 No Content` / attachment downloads where Chrome sends only `Page.frameStoppedLoading` without `webNavigation.onErrorOccurred`, a **`50 ms` debounced** same-document idle fallback (`IDLE_FALLBACK_DEBOUNCE_MS`) lets the pipeline recapture on the unchanged document instead of hanging until the `1,800 ms` cap.
 
 ### Prepare-and-Publish Superseding Semantics
 
@@ -468,11 +483,19 @@ Before inline capture (unless `skipSnapshotSettle` is set for `scroll`, `wait`, 
 
 | Constant | Value | Purpose |
 | --- | --- | --- |
+| `INLINE_TARGET_RESPONSE_BYTES` | `9,472` | Target full serialized inline MCP response budget (adaptive inner sizing) |
+| `INLINE_SPILL_CUTOFF_BYTES` | `10,240` | Spill cutoff: first capture accepted directly when `<= 10,240 B`; above it retries or degrades to `output_budget_exceeded` |
+| `INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES` | `8,192` | Initial soft escaped UTF-8 serialized `content.content` byte cap |
+| `INLINE_DOUBLE_ESCAPE_DIVISOR` | `1.3` | Headroom divisor reserving space for the second JSON escaping pass (`CallToolResult` text wrapper) |
+| `INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS` | `160` | Per-node `StaticText` character cap for inline snapshots |
 | `INLINE_SNAPSHOT_MAX_NODES` | `400` | Maximum emitted nodes per inline snapshot |
-| `INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES` | `28,672` | Inner escaped UTF-8 serialized `content.content` byte cap |
-| `INLINE_ACTION_MAX_RESPONSE_BYTES` | `40,960` | Full serialized JSON response envelope byte cap (with `256` B margin covering `hitPoint`, `startPoint`, `endPoint`, and `focusedRef`; late post-capture dialogs are excluded) |
 | `MIN_INLINE_SNAPSHOT_DEADLINE_MS` | `750` | Minimum remaining command deadline required to attempt capture |
 | `MAX_INLINE_SNAPSHOT_TIMEOUT_MS` | `2,500` | Hard cap on inline capture duration (reserving `500 ms` for caller reply) |
+| `POST_ACTION_PIPELINE_MAX_MS` | `4,000` | Shared post-action deadline across settle, nav auto-follow, and recapture |
+| `NAV_AUTO_FOLLOW_MAX_MS` | `1,800` | Hard cap on single post-action navigation auto-follow wait |
+| `IDLE_FALLBACK_DEBOUNCE_MS` | `50` | Debounce for stop-only (`Page.frameStoppedLoading`) same-doc idle fallback |
+| `TAB_OPEN_INITIAL_LOAD_MAX_MS` | `2,000` | Initial-load wait cap for `browser_tab_open(includeSnapshot: true)` |
+| `TAB_OPEN_ENRICH_CAP_MS` / `ENRICH_REPLY_RESERVE_MS` | `4,000` / `500` | Overall `browser_tab_open` enrichment cap and reply headroom reserve |
 | `DIALOG_LANE_WAIT_MS` / `WAIT_LANE_WAIT_MS` | `400` / `250` | Bounded normal-lane wait for out-of-lane post-dialog / post-wait captures |
 | `DEFAULT_FORCED_DETACH_CEILING_MS` | `10,000` | Forced-detach ceiling when an unresolved raw CDP command keeps the lane `draining` |
 

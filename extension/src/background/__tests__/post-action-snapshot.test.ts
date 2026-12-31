@@ -25,11 +25,9 @@ import type { M4GatePort } from "../m4-ports.js";
 import { MinPolicy, PolicyError, makeProtocolError } from "../min-policy.js";
 import { computeNormalizedParamsHash } from "../policy-engine.js";
 import {
-  INLINE_ACTION_MAX_RESPONSE_BYTES,
   INLINE_SNAPSHOT_MAX_NODES,
   INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES,
   INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS,
-  INLINE_SNAPSHOT_MIN_CONTENT_BYTES,
   INLINE_SPILL_CUTOFF_BYTES,
   INLINE_TARGET_RESPONSE_BYTES,
   capturePostActionSnapshot,
@@ -735,13 +733,13 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
     expect(published).not.toHaveBeenCalled();
     dialogs.setActive(null);
 
-    // Output budget exceeded (> 40_960 B) -> publish() NOT called
+    // Output budget exceeded (> 40,960 B) -> publish() NOT called
     captureBehavior = async () => ({
       snapshot: makeSnapshot({
         content: {
           origin: ORIGIN_A,
           boundary: "b",
-          content: "\\".repeat(INLINE_ACTION_MAX_RESPONSE_BYTES / 2 + 100),
+          content: "\\".repeat(40_960 / 2 + 100),
         },
       }),
       visibleRefs: [],
@@ -750,7 +748,8 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
     expect(await run()).toEqual({ snapshotSkippedReason: "output_budget_exceeded" });
     expect(published).not.toHaveBeenCalled();
 
-    // Happy path commits publish()
+    // Happy path commits publish() with conservative double-escape budget
+    (baseDeps.targetResolver.captureSnapshot as ReturnType<typeof vi.fn>).mockClear();
     captureBehavior = async () => ({
       snapshot: makeSnapshot(),
       visibleRefs: [],
@@ -768,13 +767,19 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
       {
         compact: true,
         maxNodes: INLINE_SNAPSHOT_MAX_NODES,
-        maxSerializedContentBytes: INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES,
+        maxSerializedContentBytes: expect.any(Number),
         maxStaticTextChars: 160,
         inlineFallbackInteractive: true,
         deferPublish: true,
       },
       expect.any(AbortSignal),
       cdp.port,
+    );
+    const happyOpts = (baseDeps.targetResolver.captureSnapshot as ReturnType<typeof vi.fn>).mock
+      .calls[0]?.[2] as { maxSerializedContentBytes: number };
+    expect(happyOpts.maxSerializedContentBytes).toBeGreaterThan(0);
+    expect(happyOpts.maxSerializedContentBytes).toBeLessThan(
+      INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES,
     );
   });
 
@@ -844,7 +849,7 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
     expect(opts.maxStaticTextChars).toBe(160);
     expect(opts.inlineFallbackInteractive).toBe(true);
     expect(opts.maxSerializedContentBytes).toBeGreaterThan(0);
-    expect(opts.maxSerializedContentBytes).toBeLessThan(INLINE_SNAPSHOT_MIN_CONTENT_BYTES);
+    expect(opts.maxSerializedContentBytes).toBeLessThan(2_048);
   });
 
   it("truncates long data: URL in placeholder estimate and enforces 10,240 B spill cutoff on recapture", async () => {
@@ -1059,6 +1064,225 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
     expect(overflowCalls).toBe(2);
     expect(overflowOutcome).toEqual({ snapshotSkippedReason: "output_budget_exceeded" });
     expect(publishOverflow).not.toHaveBeenCalled();
+  });
+
+  it("captures a large ordinary page of short links in a single real TargetResolver pass within 10,240 B", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const nodes = Array.from({ length: 400 }, (_, i) => ({
+      nodeId: `lnk-${i + 1}`,
+      backendDOMNodeId: 1_000 + i,
+      role: { value: "link" },
+      name: { value: i % 3 === 0 ? "" : i % 3 === 1 ? "A" : "Go" },
+      frameId: "root",
+      childIds: [],
+    }));
+    const cdp = makeFakeCdpPort(async (_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/links` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/links`, title: "Links" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return { root: { nodeId: 1, backendNodeId: 1, nodeName: "#document", children: [] } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              nodeId: "r",
+              role: { value: "RootWebArea" },
+              name: { value: "Links" },
+              frameId: "root",
+              childIds: nodes.map((n) => n.nodeId),
+            },
+            ...nodes,
+          ],
+        };
+      }
+      return {};
+    });
+    cdp.setAttached(10, "1");
+    await policy.updateAttachmentGeneration(10, "1");
+
+    const resolver = new TargetResolver({
+      debuggerTransport: cdp.port,
+      policy,
+      storage: createMemoryStorage(),
+      redactor: defaultRedactor,
+    });
+    const captureSpy = vi.spyOn(resolver, "captureSnapshot");
+
+    const outcome = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        tabsApi: {
+          get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/links`, title: "Links" })),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+        targetResolver: resolver,
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        now: () => 1_000,
+        redactor: defaultRedactor,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/links`,
+      title: "Links",
+      runtimeState: IDLE_STATE,
+      skipSnapshotSettle: true,
+    });
+
+    expect(captureSpy).toHaveBeenCalledTimes(1);
+    expect("snapshot" in outcome).toBe(true);
+    if ("snapshot" in outcome) {
+      expect(outcome.snapshot.truncated).toBe(true);
+      expect(outcome.snapshot.content.content.length).toBeGreaterThan(0);
+      const inner = JSON.stringify({
+        v: 1,
+        kind: "response",
+        id: "00000000-0000-4000-8000-000000000000",
+        body: {
+          status: "ok",
+          result: {
+            tool: "browser_action",
+            data: {
+              tabId: 10,
+              delta: {
+                documentGeneration: "1",
+                runtimeState: IDLE_STATE,
+                summary: "Clicked",
+                title: outcome.snapshot.title,
+                titleTruncated: outcome.snapshot.titleTruncated,
+                url: outcome.snapshot.url,
+                urlTruncated: outcome.snapshot.urlTruncated,
+                attachmentGeneration: "1",
+                snapshot: outcome.snapshot,
+                snapshotSettled: outcome.snapshotSettled,
+              },
+            },
+          },
+        },
+      });
+      const mcpBytes = new TextEncoder().encode(
+        JSON.stringify({ content: [{ type: "text", text: inner }], isError: false }),
+      ).byteLength;
+      expect(mcpBytes).toBeLessThanOrEqual(INLINE_SPILL_CUTOFF_BYTES);
+    }
+  });
+
+  it("skips or aborts recapture cleanly when captureDeadlineAtMs expires between first and second capture", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({}));
+    cdp.setAttached(10, "1");
+
+    // Case 1: deadline expires during first oversized capture -> second capture is skipped.
+    let clock = 1_000;
+    const publishFirst = vi.fn(() => true);
+    const captureBeforeRetry = vi.fn(async () => {
+      clock = 1_600; // >= captureDeadlineAtMs (2_000 - 500 = 1_500)
+      return {
+        snapshot: makeSnapshot({
+          content: { origin: ORIGIN_A, boundary: "b", content: '\\"'.repeat(1_800) },
+        }),
+        visibleRefs: [],
+        publish: publishFirst,
+      };
+    });
+    const skippedRes = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        tabsApi: {
+          get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/ok`, title: "OK" })),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+        targetResolver: {
+          captureSnapshot: captureBeforeRetry,
+          getTabNavRevision: vi.fn(() => 0),
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        now: () => clock,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: 2_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/ok`,
+      title: "OK",
+      runtimeState: IDLE_STATE,
+      skipSnapshotSettle: true,
+    });
+    expect(captureBeforeRetry).toHaveBeenCalledTimes(1);
+    expect(skippedRes).toEqual({ snapshotSkippedReason: "deadline_insufficient" });
+    expect(publishFirst).not.toHaveBeenCalled();
+
+    // Case 2: deadline expires while second capture is running (resolve and throw).
+    for (const mode of ["resolve", "throw"] as const) {
+      clock = 1_000;
+      const publishSecond = vi.fn(() => true);
+      let calls = 0;
+      const res = await capturePostActionSnapshot({
+        deps: {
+          policy,
+          tabsApi: {
+            get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/ok`, title: "OK" })),
+          } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+          targetResolver: {
+            captureSnapshot: vi.fn(async () => {
+              calls += 1;
+              if (calls === 1) {
+                return {
+                  snapshot: makeSnapshot({
+                    content: { origin: ORIGIN_A, boundary: "b", content: '\\"'.repeat(1_800) },
+                  }),
+                  visibleRefs: [],
+                  publish: publishSecond,
+                };
+              }
+              clock = 1_600;
+              if (mode === "throw") {
+                throw new DOMException("Timed out", "AbortError");
+              }
+              return {
+                snapshot: makeSnapshot({ content: { origin: ORIGIN_A, boundary: "b", content: "small" } }),
+                visibleRefs: [],
+                publish: publishSecond,
+              };
+            }),
+            getTabNavRevision: vi.fn(() => 0),
+          },
+          attachmentCoordinator: attach,
+          dialogCoordinator: dialogs.coordinator,
+          now: () => clock,
+          cdp: cdp.port,
+          snapshotSettleConfig: { maxSettleMs: 0 },
+        },
+        tabId: 10,
+        lease,
+        deadlineAtMs: 2_000,
+        signal: new AbortController().signal,
+        summary: "Clicked",
+        url: `${ORIGIN_A}/ok`,
+        title: "OK",
+        runtimeState: IDLE_STATE,
+        skipSnapshotSettle: true,
+      });
+      expect(calls, mode).toBe(2);
+      expect(res, mode).toEqual({ snapshotSkippedReason: "deadline_insufficient" });
+      expect(publishSecond, mode).not.toHaveBeenCalled();
+    }
   });
 });
 

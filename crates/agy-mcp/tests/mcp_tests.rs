@@ -4074,7 +4074,9 @@ async fn browser_tab_open_include_snapshot_captures_strips_and_resumes_credentia
 
     // Simulate host restart / reconnect and verify captured credential is presented.
     *backend.profiles.lock().await = vec![prof_gen2];
-    let status_res = client.call_tool("browser_status", serde_json::json!({})).await;
+    let status_res = client
+        .call_tool("browser_status", serde_json::json!({}))
+        .await;
     assert_eq!(status_res["isError"], false);
 
     let claims_log = seen_claims.lock().await;
