@@ -80,3 +80,5 @@ npm run verify:plugin
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+[![M8ven Score](https://m8ven.ai/badge/mcp/hoyin1600p-agy-chrome-extension-q4mshf?v=6b3657da92d5a1c5dfaff69a885d5be7330ca1edca8c88dd8d962104)](https://m8ven.ai/mcp/hoyin1600p-agy-chrome-extension-q4mshf?s=readme)
