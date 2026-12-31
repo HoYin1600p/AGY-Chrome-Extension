@@ -5329,4 +5329,148 @@ describe("action-pointer", () => {
     );
     expect(autoH.calls.some((c) => c.method === "DOM.describeNode")).toBe(false);
   });
+
+  it("executeClick captures preActionNavState and authorityRevision before performVerifiedClick and auto-follows nav committing during dispatch", async () => {
+    let clock = 1_000;
+    let loaderId = "loader-1";
+    let navRev = 1;
+    let docGen = "2";
+    let navPending = false;
+    let authorityRev = 7;
+    const capturedWaitOpts: Array<{ requireFreshAfter?: number }> = [];
+    const publishSpy = vi.fn(() => true);
+
+    const h = makeHarness({
+      onSend: (method, params) => {
+        if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+          // Simulate fast navigation committing mid-click BEFORE mouseReleased completes!
+          clock = 1_020;
+          loaderId = "loader-2";
+          navRev = 2;
+          docGen = "3";
+          navPending = true;
+        }
+        return {};
+      },
+    });
+    const depsRecord = h.deps as unknown as Record<string, unknown>;
+    depsRecord.now = () => clock;
+    depsRecord.policy = {
+      checkUrlAllowed: () => ({ ok: true as const }),
+      getDocumentGeneration: () => docGen,
+    };
+    depsRecord.attachmentCoordinator = {
+      getAttachmentGeneration: () => "4",
+      getPhysicalAttachId: () => "phys-1",
+    };
+    depsRecord.getTabAuthorityRevision = () => authorityRev;
+    depsRecord.tabsApi = {
+      get: vi.fn(async () => ({
+        id: 1,
+        url: navPending || docGen === "3" ? "https://example.com/dest" : "https://example.com",
+        title: docGen === "3" ? "Dest" : "Demo",
+      })),
+    };
+    depsRecord.snapshotSettleConfig = { maxSettleMs: 0 };
+    (h.deps.targetResolver as unknown as Record<string, unknown>).getTabNavRevision = () => navRev;
+    (h.deps.targetResolver as unknown as Record<string, unknown>).captureSnapshot = vi.fn(
+      async (_t: number, dGen: string) => ({
+        snapshot: {
+          tabId: 1,
+          attachmentGeneration: "4",
+          documentGeneration: dGen,
+          url: "https://example.com/dest",
+          urlTruncated: false,
+          title: "Dest",
+          titleTruncated: false,
+          nodeCount: 1,
+          truncated: false,
+          content: { origin: "https://example.com", boundary: "b", content: '[@e1] link "Home"' },
+          refs: [],
+        },
+        visibleRefs: [],
+        publish: publishSpy,
+      }),
+    );
+    depsRecord.lifecycleTracker = {
+      hasUnresolvedNavigation: () => navPending,
+      getCurrentLoaderId: () => loaderId,
+      waitForLoadState: vi.fn(async (_t: number, _s: string, _sig: AbortSignal, opts?: { requireFreshAfter?: number }) => {
+        capturedWaitOpts.push(opts ?? {});
+        navPending = false;
+        return { satisfied: true, loaderId: "loader-2" };
+      }),
+    };
+
+    const res = await executeClick(
+      h.ctx,
+      h.deps,
+      {
+        tabId: 1,
+        target: { type: "ref", ref: "@e1", expectedAttachmentGeneration: "4" },
+        includeSnapshot: true,
+      },
+      LEASE,
+      {
+        heldInputs: h.heldInputs,
+        requester: { clientSessionId: "client-1" },
+        cachedMeta: { url: "https://example.com", title: "Demo" },
+        authorityRevision: authorityRev,
+      },
+    );
+
+    // Must use pre-click injected clock (1_000), NOT mid/post-dispatch clock (1_020)!
+    expect(capturedWaitOpts).toEqual([{ requireFreshAfter: 1_000 }]);
+    expect(res.delta.snapshot?.documentGeneration).toBe("3");
+    expect(res.delta.url).toBe("https://example.com/dest");
+    expect(publishSpy).toHaveBeenCalledTimes(1);
+
+    // Also verify authorityRevision drift aborts follow with authority_changed!
+    clock = 2_000;
+    loaderId = "loader-3";
+    navRev = 3;
+    docGen = "4";
+    navPending = false;
+    authorityRev = 7;
+    const hAuth = makeHarness({
+      onSend: (method, params) => {
+        if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+          authorityRev = 8;
+        }
+        return {};
+      },
+    });
+    const authDeps = hAuth.deps as unknown as Record<string, unknown>;
+    authDeps.now = () => clock;
+    authDeps.policy = {
+      checkUrlAllowed: () => ({ ok: true as const }),
+      getDocumentGeneration: () => docGen,
+    };
+    authDeps.attachmentCoordinator = {
+      getAttachmentGeneration: () => "4",
+      getPhysicalAttachId: () => "phys-1",
+    };
+    authDeps.getTabAuthorityRevision = () => authorityRev;
+    authDeps.snapshotSettleConfig = { maxSettleMs: 0 };
+    (hAuth.deps.targetResolver as unknown as Record<string, unknown>).getTabNavRevision = () => navRev;
+    (hAuth.deps.targetResolver as unknown as Record<string, unknown>).captureSnapshot = vi.fn();
+
+    const authRes = await executeClick(
+      hAuth.ctx,
+      hAuth.deps,
+      {
+        tabId: 1,
+        target: { type: "ref", ref: "@e1", expectedAttachmentGeneration: "4" },
+        includeSnapshot: true,
+      },
+      { ...LEASE, documentGeneration: "4" },
+      {
+        heldInputs: hAuth.heldInputs,
+        requester: { clientSessionId: "client-1" },
+        cachedMeta: { url: "https://example.com", title: "Demo" },
+        authorityRevision: 7,
+      },
+    );
+    expect(authRes.delta.snapshotSkippedReason).toBe("authority_changed");
+  });
 });

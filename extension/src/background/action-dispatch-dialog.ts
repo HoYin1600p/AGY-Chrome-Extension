@@ -1,7 +1,6 @@
 import type {
   ActionDelta,
   DialogInfo,
-  DocumentGeneration,
   ElementRef,
   SnapshotSkipReason,
 } from "../shared/generated/protocol.js";
@@ -26,11 +25,7 @@ import {
   resolvePostActionRuntimeState,
 } from "./post-action-snapshot.js";
 import { normalizeIncludeSnapshot } from "./post-action-snapshot-validate.js";
-
-const preDispatchByCtx = new WeakMap<
-  OperationContext,
-  { dispatchTs: number; docGen?: DocumentGeneration }
->();
+import { getDisplayTabUrl, validateTabUrls } from "./tab-handlers-helpers.js";
 
 const SKIP_FOCUSED_REF_REASONS: ReadonlySet<SnapshotSkipReason> = new Set([
   "blocked_origin",
@@ -97,12 +92,6 @@ export async function dispatchWithDialogWitness<T>(
   });
 
   try {
-    if (markDecisive) {
-      preDispatchByCtx.set(ctx, {
-        dispatchTs: Date.now(),
-        docGen: ctx.getLiveDocumentGeneration?.(),
-      });
-    }
     ctx.progress.mutatingDispatched = true;
     if (markDecisive) {
       ctx.progress.decisiveDispatched = true;
@@ -242,21 +231,7 @@ export async function buildPostActionDelta(
       hasDialog,
     );
 
-  const recordedPreDispatch = preDispatchByCtx.get(ctx);
-  const nowFn = deps.now ?? Date.now;
-  const effectivePreNavState: PreActionNavState | undefined =
-    options.preActionNavState ??
-    (options.allowNavigationFollow
-      ? {
-          loaderId: deps.lifecycleTracker?.getCurrentLoaderId(ctx.tabId) ?? null,
-          docGen: recordedPreDispatch?.docGen ?? lease.documentGeneration,
-          navRev: deps.targetResolver.getTabNavRevision?.(ctx.tabId),
-          dispatchTs:
-            deps.now === undefined || deps.now === Date.now
-              ? (recordedPreDispatch?.dispatchTs ?? Date.now())
-              : nowFn(),
-        }
-      : undefined);
+  const effectivePreNavState = options.preActionNavState;
 
   const preDialog = resolveDialog();
   const snapshotFields = await captureOptionalPostActionSnapshotFields(
@@ -297,26 +272,41 @@ export async function buildPostActionDelta(
     },
   );
 
-  // Sync outer metadata from the captured snapshot, or keep pre-action cachedMeta on blocked_origin
-  // so a blocked destination's url/title is never leaked via tabs.get.
+  // Sync outer metadata from the captured snapshot, or validate the refreshed tab
+  // against URL policy (both committed and pending URLs) for EVERY skip reason so
+  // blocked destination URLs/titles are never leaked and getFocusedRef is skipped.
   let finalUrl = preMeta.url;
   let finalUrlTruncated: boolean | undefined;
   let finalTitle = preMeta.title;
   let finalTitleTruncated: boolean | undefined;
+  let metaBlocked = false;
   if (snapshotFields.snapshot) {
     finalUrl = snapshotFields.snapshot.url;
     finalUrlTruncated = snapshotFields.snapshot.urlTruncated;
     finalTitle = snapshotFields.snapshot.title;
     finalTitleTruncated = snapshotFields.snapshot.titleTruncated;
-  } else if (includeSnapshotEnabled && snapshotFields.snapshotSkippedReason !== "blocked_origin") {
-    const refreshedMeta = await readTabMetadataSafe(
-      deps.tabsApi,
-      ctx.tabId,
-      cachedMeta,
-      ctx.trackRawOperation,
-    );
-    finalUrl = refreshedMeta.url;
-    finalTitle = refreshedMeta.title;
+  } else if (includeSnapshotEnabled) {
+    if (snapshotFields.snapshotSkippedReason === "blocked_origin") {
+      metaBlocked = true;
+    } else if (deps.tabsApi) {
+      try {
+        const tab = ctx.trackRawOperation
+          ? await ctx.trackRawOperation("tabs.get", () => deps.tabsApi!.get(ctx.tabId), { kind: "other" })
+          : await deps.tabsApi.get(ctx.tabId);
+        if (tab && validateTabUrls(deps.policy, tab, true).ok) {
+          finalUrl = getDisplayTabUrl(tab, cachedMeta.url);
+          finalTitle = tab.title ?? cachedMeta.title;
+        } else {
+          metaBlocked = true;
+          finalUrl = cachedMeta.url;
+          finalTitle = cachedMeta.title;
+        }
+      } catch {
+        // Fall back to approved pre-action cachedMeta if tab read fails.
+        finalUrl = cachedMeta.url;
+        finalTitle = cachedMeta.title;
+      }
+    }
   }
 
   // Re-read dialog, docGen, and attachmentGeneration after optional snapshot capture
@@ -325,8 +315,9 @@ export async function buildPostActionDelta(
   const hasDialog = dialog !== null || deps.dialogCoordinator.hasActiveDialog(ctx.tabId);
   const liveDocGen = resolveLiveDocGen(deps.policy, ctx.tabId, lease.documentGeneration);
   const skipFocusedRef =
-    snapshotFields.snapshotSkippedReason !== undefined &&
-    SKIP_FOCUSED_REF_REASONS.has(snapshotFields.snapshotSkippedReason);
+    metaBlocked ||
+    (snapshotFields.snapshotSkippedReason !== undefined &&
+      SKIP_FOCUSED_REF_REASONS.has(snapshotFields.snapshotSkippedReason));
 
   let focusedRef: ElementRef | null = null;
   if (!hasDialog && !ctx.isTerminated() && !skipFocusedRef) {

@@ -30,6 +30,7 @@ import {
   INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES,
   INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS,
   INLINE_SNAPSHOT_MIN_CONTENT_BYTES,
+  INLINE_SPILL_CUTOFF_BYTES,
   INLINE_TARGET_RESPONSE_BYTES,
   capturePostActionSnapshot,
 } from "../post-action-snapshot.js";
@@ -842,8 +843,222 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
     };
     expect(opts.maxStaticTextChars).toBe(160);
     expect(opts.inlineFallbackInteractive).toBe(true);
-    expect(opts.maxSerializedContentBytes).toBeLessThan(INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES);
-    expect(opts.maxSerializedContentBytes).toBeGreaterThanOrEqual(INLINE_SNAPSHOT_MIN_CONTENT_BYTES);
+    expect(opts.maxSerializedContentBytes).toBeGreaterThan(0);
+    expect(opts.maxSerializedContentBytes).toBeLessThan(INLINE_SNAPSHOT_MIN_CONTENT_BYTES);
+  });
+
+  it("truncates long data: URL in placeholder estimate and enforces 10,240 B spill cutoff on recapture", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({}));
+    cdp.setAttached(10, "1");
+
+    const veryLongUrl = `${ORIGIN_A}/${"a".repeat(20_000)}`;
+    const captureBudgets: number[] = [];
+    const dataOutcome = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        tabsApi: {
+          get: vi.fn(async () => ({ id: 10, url: veryLongUrl, title: "Long Page" })),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+        targetResolver: {
+          captureSnapshot: vi.fn(async (_t, _d, opts) => {
+            captureBudgets.push((opts as { maxSerializedContentBytes: number }).maxSerializedContentBytes);
+            return {
+              snapshot: makeSnapshot({
+                url: veryLongUrl.slice(0, 2_048),
+                urlTruncated: true,
+                title: "Long Page",
+                titleTruncated: false,
+                content: { origin: ORIGIN_A, boundary: "b", content: "ok" },
+              }),
+              visibleRefs: [],
+              publish: () => true,
+            };
+          }),
+          getTabNavRevision: vi.fn(() => 0),
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        now: () => 1_000,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/old`,
+      title: "Old",
+      runtimeState: IDLE_STATE,
+      skipSnapshotSettle: true,
+    });
+    expect("snapshot" in dataOutcome).toBe(true);
+    expect(captureBudgets[0]).toBeGreaterThan(2_000);
+
+    // Post-action URL/title growth + heavily escaped content triggers recapture once;
+    // when recapture fits within 10,240 B it publishes, and when it still exceeds 10,240 B it skips.
+    const measureMcp = (snap: SnapshotOutput, url: string, title: string): number => {
+      const inner = JSON.stringify({
+        v: 1,
+        kind: "response",
+        id: "00000000-0000-4000-8000-000000000000",
+        body: {
+          status: "ok",
+          result: {
+            tool: "browser_action",
+            data: {
+              tabId: 10,
+              delta: {
+                documentGeneration: "1",
+                runtimeState: IDLE_STATE,
+                summary: "Clicked",
+                title,
+                titleTruncated: snap.titleTruncated,
+                url,
+                urlTruncated: snap.urlTruncated,
+                attachmentGeneration: "1",
+                snapshot: snap,
+                snapshotSettled: false,
+              },
+            },
+          },
+        },
+      });
+      return new TextEncoder().encode(
+        JSON.stringify({ content: [{ type: "text", text: inner }], isError: false }),
+      ).byteLength;
+    };
+
+    const grownUrl = `${ORIGIN_A}/${"u".repeat(1_200)}`;
+    const grownTitle = "🚀你".repeat(250);
+    const publishRecap = vi.fn(() => true);
+    let callCount = 0;
+    const recapOutcome = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        tabsApi: {
+          get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/short`, title: "Short" })),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+        targetResolver: {
+          captureSnapshot: vi.fn(async () => {
+            callCount += 1;
+            const text = callCount === 1 ? '\\"'.repeat(1_200) : "small";
+            return {
+              snapshot: makeSnapshot({
+                url: grownUrl,
+                urlTruncated: false,
+                title: grownTitle,
+                titleTruncated: false,
+                content: { origin: ORIGIN_A, boundary: "b", content: text },
+              }),
+              visibleRefs: [],
+              publish: publishRecap,
+            };
+          }),
+          getTabNavRevision: vi.fn(() => 0),
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        now: () => 1_000,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/short`,
+      title: "Short",
+      runtimeState: IDLE_STATE,
+      skipSnapshotSettle: true,
+    });
+    expect(callCount).toBe(2);
+    expect("snapshot" in recapOutcome).toBe(true);
+    if ("snapshot" in recapOutcome) {
+      expect(measureMcp(recapOutcome.snapshot, grownUrl, grownTitle)).toBeLessThanOrEqual(
+        INLINE_SPILL_CUTOFF_BYTES,
+      );
+    }
+    expect(publishRecap).toHaveBeenCalledTimes(1);
+
+    // Heavily escaped metadata leaving zero space skips BEFORE calling captureSnapshot.
+    const escapedUrl = `${ORIGIN_A}/${'"'.repeat(2_048)}`;
+    const escapedTitle = "\\".repeat(2_048);
+    const neverCapture = vi.fn();
+    const skipOutcome = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        tabsApi: {
+          get: vi.fn(async () => ({ id: 10, url: escapedUrl, title: escapedTitle })),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+        targetResolver: {
+          captureSnapshot: neverCapture,
+          getTabNavRevision: vi.fn(() => 0),
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        now: () => 1_000,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: escapedUrl,
+      title: escapedTitle,
+      runtimeState: IDLE_STATE,
+      skipSnapshotSettle: true,
+    });
+    expect(skipOutcome).toEqual({ snapshotSkippedReason: "output_budget_exceeded" });
+    expect(neverCapture).not.toHaveBeenCalled();
+
+    // Recapture that still exceeds 10,240 B (even if < 40,960 B!) drops with output_budget_exceeded.
+    const publishOverflow = vi.fn(() => true);
+    let overflowCalls = 0;
+    const overflowOutcome = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        tabsApi: {
+          get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/ok`, title: "OK" })),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+        targetResolver: {
+          captureSnapshot: vi.fn(async () => {
+            overflowCalls += 1;
+            return {
+              snapshot: makeSnapshot({
+                content: { origin: ORIGIN_A, boundary: "b", content: '\\"'.repeat(1_800) },
+              }),
+              visibleRefs: [],
+              publish: publishOverflow,
+            };
+          }),
+          getTabNavRevision: vi.fn(() => 0),
+        },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        now: () => 1_000,
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      deadlineAtMs: 5_000,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/ok`,
+      title: "OK",
+      runtimeState: IDLE_STATE,
+      skipSnapshotSettle: true,
+    });
+    expect(overflowCalls).toBe(2);
+    expect(overflowOutcome).toEqual({ snapshotSkippedReason: "output_budget_exceeded" });
+    expect(publishOverflow).not.toHaveBeenCalled();
   });
 });
 

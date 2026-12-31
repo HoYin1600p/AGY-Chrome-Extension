@@ -10,6 +10,7 @@ import {
   isPriorityFallbackNode,
   shouldPruneRedundantTextSubtree,
 } from "../snapshot-ax-prune.js";
+import { shouldFlattenLayoutTableNode } from "../snapshot-fallback.js";
 
 const BASE_CONTAINERS = new Set<string>([
   "generic",
@@ -318,5 +319,107 @@ describe("snapshot-ax-prune", () => {
       { nodeId: "t", role: { value: "StaticText" }, name: { value: "Status" } },
     ];
     expect(shouldPruneRedundantTextSubtree(nodes[0]!, "row", "Status", false, "", makeCtx(nodes))).toBe(false);
+  });
+
+  it("does not flatten named LayoutTableCell when child is an unemitted structural container without StaticText", () => {
+    const unemittedRoles = [
+      "generic",
+      "none",
+      "presentation",
+      "group",
+      "list",
+      "row",
+      "rowgroup",
+      "grid",
+      "tree",
+      "tablist",
+      "menu",
+      "menubar",
+      "toolbar",
+      "document",
+      "LayoutTable",
+      "LayoutTableRow",
+      "LayoutTableCell",
+    ];
+    const structuralContainerRoles = new Set<string>([...unemittedRoles, "paragraph", "img"]);
+    for (const role of unemittedRoles) {
+      const nodes: AxPruneNodeLike[] = [
+        { nodeId: "ltc", role: { value: "LayoutTableCell" }, name: { value: "Total" }, childIds: ["w"] },
+        { nodeId: "w", role: { value: role }, name: { value: "Total" } },
+      ];
+      expect(
+        shouldFlattenLayoutTableNode(
+          nodes[0]!,
+          "LayoutTableCell",
+          "Total",
+          makeCtx(nodes, { structuralContainerRoles }),
+        ),
+        `expected role="${role}" not to be flattened`,
+      ).toBe(false);
+    }
+
+    // With StaticText reproducing the name, flattening IS allowed even inside role="group".
+    const groupWithText: AxPruneNodeLike[] = [
+      { nodeId: "ltc", role: { value: "LayoutTableCell" }, name: { value: "Total" }, childIds: ["g"] },
+      { nodeId: "g", role: { value: "group" }, name: { value: "Total" }, childIds: ["t"] },
+      { nodeId: "t", role: { value: "StaticText" }, name: { value: "Total" } },
+    ];
+    expect(
+      shouldFlattenLayoutTableNode(
+        groupWithText[0]!,
+        "LayoutTableCell",
+        "Total",
+        makeCtx(groupWithText, { structuralContainerRoles }),
+      ),
+    ).toBe(true);
+  });
+
+  it("flattens named LayoutTableCell when child is an emitted named paragraph or ref/non-structural node", () => {
+    const structuralContainerRoles = new Set<string>([...BASE_CONTAINERS, "group", "paragraph"]);
+    const getsRef = (lowerRole: string, name: string) =>
+      lowerRole === "button" ||
+      lowerRole === "link" ||
+      ((lowerRole === "img" || lowerRole === "paragraph") && name.trim() !== "");
+
+    // Named paragraph is in SEMANTIC_ROLES (getsRef=true) even though it's also in structuralContainerRoles.
+    const namedParagraph: AxPruneNodeLike[] = [
+      { nodeId: "ltc", role: { value: "LayoutTableCell" }, name: { value: "Summary" }, childIds: ["p"] },
+      { nodeId: "p", role: { value: "paragraph" }, name: { value: "Summary" } },
+    ];
+    expect(
+      shouldFlattenLayoutTableNode(
+        namedParagraph[0]!,
+        "LayoutTableCell",
+        "Summary",
+        makeCtx(namedParagraph, { structuralContainerRoles, getsRef }),
+      ),
+    ).toBe(true);
+
+    // Non-structural named child (e.g. Abbr) and interactive child (button) also reproduce the label.
+    const namedAbbr: AxPruneNodeLike[] = [
+      { nodeId: "ltc", role: { value: "LayoutTableCell" }, name: { value: "HTML" }, childIds: ["a"] },
+      { nodeId: "a", role: { value: "Abbr" }, name: { value: "HTML" } },
+    ];
+    expect(
+      shouldFlattenLayoutTableNode(
+        namedAbbr[0]!,
+        "LayoutTableCell",
+        "HTML",
+        makeCtx(namedAbbr, { structuralContainerRoles, getsRef }),
+      ),
+    ).toBe(true);
+
+    const namedButton: AxPruneNodeLike[] = [
+      { nodeId: "ltc", role: { value: "LayoutTableCell" }, name: { value: "Submit" }, childIds: ["b"] },
+      { nodeId: "b", role: { value: "button" }, name: { value: "Submit" } },
+    ];
+    expect(
+      shouldFlattenLayoutTableNode(
+        namedButton[0]!,
+        "LayoutTableCell",
+        "Submit",
+        makeCtx(namedButton, { structuralContainerRoles, getsRef }),
+      ),
+    ).toBe(true);
   });
 });

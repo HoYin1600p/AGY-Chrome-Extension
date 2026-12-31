@@ -37,6 +37,7 @@ import {
   requireHitPoint,
   revalidatePointerWithBinding,
 } from "./action-pointer-helpers.js";
+import { capturePreActionNavState } from "./post-action-nav-follow.js";
 import { modifiersToBitmask, normalizeModifiers } from "./key-definitions.js";
 import type { OperationContext, RequesterContext, ValidatedRecipient } from "./m3-ports.js";
 import type { ResolvedTargetBinding } from "./m4-ports.js";
@@ -285,6 +286,9 @@ export async function executeClick(
     }
   }
 
+  const liveDocGen = resolveLiveDocGen(deps.policy, ctx.tabId, lease.documentGeneration);
+  const preActionNavState = capturePreActionNavState(deps, ctx.tabId, liveDocGen);
+
   const result = await performVerifiedClick(ctx, deps, helpers.heldInputs, helpers.requester, lease, params.target, {
     button,
     clickCount,
@@ -308,6 +312,8 @@ export async function executeClick(
       dialogOverride: result.dialogOpened ? result.dialog : undefined,
       includeSnapshot: params.includeSnapshot,
       allowNavigationFollow: true,
+      preActionNavState,
+      authorityRevision: helpers.authorityRevision,
     },
   );
 

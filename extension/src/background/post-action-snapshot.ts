@@ -4,7 +4,7 @@ import type {
   SnapshotSkipReason,
   TabRuntimeState,
 } from "../shared/generated/protocol.js";
-import { sanitizeOutgoingString } from "../shared/metadata.js";
+import { sanitizeOutgoingString, truncateMetadata } from "../shared/metadata.js";
 import { buildActionDelta } from "./action-delta.js";
 import type { OperationContext } from "./m3-ports.js";
 import type { LeaseRecord } from "./min-policy.js";
@@ -20,6 +20,7 @@ import {
   type BaselineFence,
   type PostActionSnapshotDeps,
   type PostActionSnapshotRedactor,
+  type ValidatedTabMeta,
   checkReadAuthorityFence,
   getLiveDocGen,
   isDialogActiveError,
@@ -28,12 +29,12 @@ import {
   utf8ByteLength,
 } from "./post-action-snapshot-guards.js";
 import { waitForDomQuiet } from "./post-action-snapshot-settle.js";
-import { validateTabUrls } from "./tab-handlers-helpers.js";
 
 export type { PostActionSnapshotDeps, PostActionSnapshotRedactor, PreActionNavState };
 export { NAV_AUTO_FOLLOW_MAX_MS, POST_ACTION_PIPELINE_MAX_MS, capturePreActionNavState };
 
 export const INLINE_TARGET_RESPONSE_BYTES = 9_472;
+export const INLINE_SPILL_CUTOFF_BYTES = 10_240;
 export const INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS = 160;
 export const INLINE_SNAPSHOT_MIN_CONTENT_BYTES = 2_048;
 export const INLINE_SNAPSHOT_MAX_NODES = 400;
@@ -127,13 +128,20 @@ function buildCandidateResponsePayload(
   snapshot: SnapshotOutput,
   snapshotSettled: boolean,
   fence: BaselineFence,
-  meta: { readonly url: string; readonly title: string },
+  meta: {
+    readonly url: string;
+    readonly title: string;
+    readonly urlTruncated?: boolean;
+    readonly titleTruncated?: boolean;
+  },
 ): unknown {
   const candidateDelta = buildActionDelta({
     attachmentGeneration: fence.attachmentGen ?? null,
     documentGeneration: fence.docGen,
     url: meta.url,
+    urlTruncated: meta.urlTruncated,
     title: meta.title,
+    titleTruncated: meta.titleTruncated,
     focusedRef: null,
     runtimeState: input.runtimeState,
     dialog: null,
@@ -157,63 +165,104 @@ function buildCandidateResponsePayload(
       };
 }
 
+/**
+ * Measures serialized MCP `CallToolResult` JSON byte length (matching
+ * `crates/agy-mcp/src/tools/mod.rs:857-887`, including text-block wrapper
+ * and double JSON escaping of quotes/backslashes/control chars).
+ */
+function measureMcpResponseBytes(candidatePayload: unknown): number {
+  const innerJson = JSON.stringify(candidatePayload);
+  return utf8ByteLength(
+    JSON.stringify({
+      content: [{ type: "text", text: innerJson }],
+      isError: false,
+    }),
+  );
+}
+
+function measureResponseBytesWithSnapshot(
+  input: CapturePostActionSnapshotInput,
+  snapshot: SnapshotOutput,
+  snapshotSettled: boolean,
+  fence: BaselineFence,
+): number {
+  const candidatePayload = buildCandidateResponsePayload(input, snapshot, snapshotSettled, fence, {
+    url: snapshot.url,
+    urlTruncated: snapshot.urlTruncated,
+    title: snapshot.title,
+    titleTruncated: snapshot.titleTruncated,
+  });
+  return measureMcpResponseBytes(candidatePayload) + FOCUSED_REF_MARGIN_BYTES;
+}
+
 function computeAdaptiveContentBudgetBytes(
   input: CapturePostActionSnapshotInput,
   fence: BaselineFence,
   settled: boolean,
-  meta: { readonly url: string; readonly title: string },
+  meta: ValidatedTabMeta,
 ): number {
+  const redactor = input.deps.redactor;
+  const placeholderUrl = truncateMetadata(
+    sanitizeOutgoingString(redactor ? redactor.redactUrl(meta.url) : meta.url),
+  );
+  const placeholderTitle = truncateMetadata(
+    sanitizeOutgoingString(redactor ? redactor.redactText(meta.title) : meta.title),
+  );
   const emptySnapshot: SnapshotOutput = {
     tabId: input.tabId,
     attachmentGeneration: fence.attachmentGen ?? "",
     documentGeneration: fence.docGen,
-    url: sanitizeOutgoingString(
-      input.deps.redactor ? input.deps.redactor.redactUrl(meta.url) : meta.url,
-    ),
-    urlTruncated: false,
-    title: sanitizeOutgoingString(
-      input.deps.redactor ? input.deps.redactor.redactText(meta.title) : meta.title,
-    ),
-    titleTruncated: false,
+    url: placeholderUrl.value,
+    urlTruncated: placeholderUrl.truncated,
+    title: placeholderTitle.value,
+    titleTruncated: placeholderTitle.truncated,
     nodeCount: 0,
     truncated: false,
     content: {
-      origin: sanitizeOutgoingString(originFromUrlSafe(meta.url)),
+      origin: sanitizeOutgoingString(originFromUrlSafe(placeholderUrl.value)),
       boundary: "agy-untrusted-0000000000000000",
       content: "",
     },
     refs: [],
   };
-  const candidatePayload = buildCandidateResponsePayload(input, emptySnapshot, settled, fence, meta);
-  const measuredEnvelopeBytes =
-    utf8ByteLength(JSON.stringify(candidatePayload)) + FOCUSED_REF_MARGIN_BYTES;
-  return Math.min(
-    INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES,
-    Math.max(
-      INLINE_SNAPSHOT_MIN_CONTENT_BYTES,
-      INLINE_TARGET_RESPONSE_BYTES - measuredEnvelopeBytes,
-    ),
-  );
+  const measuredEnvelopeBytes = measureResponseBytesWithSnapshot(input, emptySnapshot, settled, fence);
+  const available = INLINE_TARGET_RESPONSE_BYTES - measuredEnvelopeBytes;
+  if (available <= 0) {
+    return 0;
+  }
+  return Math.min(INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES, available);
 }
 
-function exceedsResponseBudget(
-  input: CapturePostActionSnapshotInput,
-  snapshot: SnapshotOutput,
-  snapshotSettled: boolean,
-  fence: BaselineFence,
-  meta: { readonly url: string; readonly title: string },
-): boolean {
-  const candidatePayload = buildCandidateResponsePayload(
+function computeTighterRecaptureBudget(options: {
+  readonly input: CapturePostActionSnapshotInput;
+  readonly sanitized: SnapshotOutput;
+  readonly settled: boolean;
+  readonly fence: BaselineFence;
+  readonly previousBudget: number;
+  readonly actualBytes: number;
+}): number {
+  const { input, sanitized, settled, fence, previousBudget, actualBytes } = options;
+  const emptyWithActualMeta = measureResponseBytesWithSnapshot(
     input,
-    snapshot,
-    snapshotSettled,
+    { ...sanitized, content: { ...sanitized.content, content: "" } },
+    settled,
     fence,
-    meta,
   );
-  return (
-    utf8ByteLength(JSON.stringify(candidatePayload)) + FOCUSED_REF_MARGIN_BYTES >
-    INLINE_ACTION_MAX_RESPONSE_BYTES
+  const targetContentSpace = INLINE_TARGET_RESPONSE_BYTES - emptyWithActualMeta;
+  const actualContentCost = actualBytes - emptyWithActualMeta;
+  if (targetContentSpace <= 0 || actualContentCost <= 0 || previousBudget <= 1) {
+    return 0;
+  }
+  const rawEscapedContentBytes = Math.max(
+    0,
+    utf8ByteLength(JSON.stringify(sanitized.content.content)) - 2,
   );
+  const baseBytes = Math.min(
+    previousBudget,
+    rawEscapedContentBytes > 0 ? rawEscapedContentBytes : previousBudget,
+  );
+  const ratio = Math.min(1, targetContentSpace / actualContentCost);
+  return Math.min(previousBudget - 1, Math.floor(baseBytes * ratio * 0.9));
 }
 
 function makeDeadlineController(parentSignal: AbortSignal, remainingMs: number) {
@@ -247,33 +296,79 @@ function makeDeadlineController(parentSignal: AbortSignal, remainingMs: number) 
   };
 }
 
-async function readAllowedPostFollowMeta(
-  deps: PostActionSnapshotDeps,
-  tabId: number,
-  fallback: { readonly url: string; readonly title: string },
-): Promise<{ readonly blocked: true } | { readonly blocked: false; readonly url: string; readonly title: string }> {
-  if (!deps.tabsApi) {
-    return { blocked: false, ...fallback };
+async function captureBoundedSnapshot(options: {
+  readonly input: CapturePostActionSnapshotInput;
+  readonly fence: BaselineFence;
+  readonly liveMeta: ValidatedTabMeta;
+  readonly settled: boolean;
+  readonly captureDeadlineAtMs: number;
+  readonly nowFn: () => number;
+  readonly signal: AbortSignal;
+}): Promise<
+  | { readonly ok: true; readonly sanitized: SnapshotOutput; readonly publish?: () => boolean }
+  | { readonly ok: false; readonly reason: SnapshotSkipReason }
+> {
+  const { input, fence, liveMeta, settled, captureDeadlineAtMs, nowFn, signal } = options;
+  const invokeCapture = (budget: number) =>
+    input.deps.targetResolver.captureSnapshot(
+      input.tabId,
+      fence.docGen,
+      {
+        compact: true,
+        maxNodes: INLINE_SNAPSHOT_MAX_NODES,
+        maxSerializedContentBytes: budget,
+        maxStaticTextChars: INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS,
+        inlineFallbackInteractive: true,
+        deferPublish: true,
+      },
+      signal,
+      fence.cdp,
+    );
+
+  const innerBudget = computeAdaptiveContentBudgetBytes(input, fence, settled, liveMeta);
+  if (innerBudget <= 0) {
+    return { ok: false, reason: "output_budget_exceeded" };
   }
-  try {
-    const liveTab = await deps.tabsApi.get(tabId);
-    if (!validateTabUrls(deps.policy, liveTab, true).ok) {
-      return { blocked: true };
-    }
-    return {
-      blocked: false,
-      url: liveTab.url ?? liveTab.pendingUrl ?? fallback.url,
-      title: liveTab.title ?? fallback.title,
-    };
-  } catch {
-    return { blocked: false, ...fallback };
+  const captureRes = await invokeCapture(innerBudget);
+  const sanitized = sanitizeInlineSnapshot(captureRes.snapshot, input.deps.redactor);
+  if (sanitized.tabId !== input.tabId || sanitized.documentGeneration !== fence.docGen) {
+    return { ok: false, reason: "navigation_pending" };
   }
+  const actualBytes = measureResponseBytesWithSnapshot(input, sanitized, settled, fence);
+  if (actualBytes <= INLINE_TARGET_RESPONSE_BYTES) {
+    return { ok: true, sanitized, publish: captureRes.publish };
+  }
+
+  const tighterBudget = computeTighterRecaptureBudget({
+    input,
+    sanitized,
+    settled,
+    fence,
+    previousBudget: innerBudget,
+    actualBytes,
+  });
+  if (tighterBudget <= 0) {
+    return { ok: false, reason: "output_budget_exceeded" };
+  }
+  if (signal.aborted || nowFn() >= captureDeadlineAtMs) {
+    return { ok: false, reason: "deadline_insufficient" };
+  }
+  const retryRes = await invokeCapture(tighterBudget);
+  const retrySanitized = sanitizeInlineSnapshot(retryRes.snapshot, input.deps.redactor);
+  if (retrySanitized.tabId !== input.tabId || retrySanitized.documentGeneration !== fence.docGen) {
+    return { ok: false, reason: "navigation_pending" };
+  }
+  const retryBytes = measureResponseBytesWithSnapshot(input, retrySanitized, settled, fence);
+  if (retryBytes > INLINE_SPILL_CUTOFF_BYTES) {
+    return { ok: false, reason: "output_budget_exceeded" };
+  }
+  return { ok: true, sanitized: retrySanitized, publish: retryRes.publish };
 }
 
 async function runSingleCaptureAttempt(options: {
   readonly input: CapturePostActionSnapshotInput;
   readonly fence: BaselineFence;
-  readonly meta: { readonly url: string; readonly title: string };
+  readonly meta: ValidatedTabMeta;
   readonly captureDeadlineAtMs: number;
   readonly nowFn: () => number;
   readonly parentSignal: AbortSignal;
@@ -294,28 +389,35 @@ async function runSingleCaptureAttempt(options: {
     dl.abort(new DOMException("Dialog opened", "AbortError"));
   });
 
-  const checkFence = async (): Promise<SnapshotSkipReason | null> => {
+  const checkFence = async (): Promise<{
+    readonly reason: SnapshotSkipReason | null;
+    readonly meta?: ValidatedTabMeta;
+  }> => {
     if (dialogFired) {
-      return "dialog_active";
+      return { reason: "dialog_active" };
     }
-    const reason = await checkReadAuthorityFence(input.deps, fence, dl.signal);
-    if (reason === null) {
-      return null;
+    const res = await checkReadAuthorityFence(input.deps, fence, dl.signal);
+    if (res.reason === null) {
+      return res;
     }
     if (dialogFired) {
-      return "dialog_active";
+      return { reason: "dialog_active" };
     }
-    if (reason === "capture_failed" && dl.didTimeout()) {
-      return "deadline_insufficient";
+    if (res.reason === "capture_failed" && dl.didTimeout()) {
+      return { reason: "deadline_insufficient" };
     }
-    return reason;
+    return { reason: res.reason };
   };
 
   try {
+    let liveMeta = meta;
     if (!skipInitialPreCheck) {
-      const preReason = await checkFence();
-      if (preReason !== null) {
-        return { snapshotSkippedReason: preReason };
+      const preCheck = await checkFence();
+      if (preCheck.reason !== null) {
+        return { snapshotSkippedReason: preCheck.reason };
+      }
+      if (preCheck.meta) {
+        liveMeta = preCheck.meta;
       }
     }
 
@@ -335,36 +437,29 @@ async function runSingleCaptureAttempt(options: {
         })
       ).settled;
     }
-    const postSettleReason = await checkFence();
-    if (postSettleReason !== null) {
-      return { snapshotSkippedReason: postSettleReason };
+    const postSettle = await checkFence();
+    if (postSettle.reason !== null) {
+      return { snapshotSkippedReason: postSettle.reason };
+    }
+    if (postSettle.meta) {
+      liveMeta = postSettle.meta;
     }
 
-    const innerBudget = computeAdaptiveContentBudgetBytes(input, fence, settled, meta);
-    const captureRes = await input.deps.targetResolver.captureSnapshot(
-      input.tabId,
-      fence.docGen,
-      {
-        compact: true,
-        maxNodes: INLINE_SNAPSHOT_MAX_NODES,
-        maxSerializedContentBytes: innerBudget,
-        maxStaticTextChars: INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS,
-        inlineFallbackInteractive: true,
-        deferPublish: true,
-      },
-      dl.signal,
-      fence.cdp,
-    );
-    const sanitized = sanitizeInlineSnapshot(captureRes.snapshot, input.deps.redactor);
-    if (sanitized.tabId !== input.tabId || sanitized.documentGeneration !== fence.docGen) {
-      return { snapshotSkippedReason: "navigation_pending" };
+    const bounded = await captureBoundedSnapshot({
+      input,
+      fence,
+      liveMeta,
+      settled,
+      captureDeadlineAtMs,
+      nowFn,
+      signal: dl.signal,
+    });
+    if (!bounded.ok) {
+      return { snapshotSkippedReason: bounded.reason };
     }
-    if (exceedsResponseBudget(input, sanitized, settled, fence, meta)) {
-      return { snapshotSkippedReason: "output_budget_exceeded" };
-    }
-    const postCaptureReason = await checkFence();
-    if (postCaptureReason !== null) {
-      return { snapshotSkippedReason: postCaptureReason };
+    const postCapture = await checkFence();
+    if (postCapture.reason !== null) {
+      return { snapshotSkippedReason: postCapture.reason };
     }
     if (dl.signal.aborted || nowFn() >= captureDeadlineAtMs) {
       return {
@@ -374,10 +469,10 @@ async function runSingleCaptureAttempt(options: {
             : "capture_failed",
       };
     }
-    if (captureRes.publish && !captureRes.publish()) {
+    if (bounded.publish && !bounded.publish()) {
       return { snapshotSkippedReason: "capture_failed" };
     }
-    return { snapshot: sanitized, snapshotSettled: settled };
+    return { snapshot: bounded.sanitized, snapshotSettled: settled };
   } catch (err) {
     return {
       snapshotSkippedReason: dialogFired
@@ -409,17 +504,13 @@ async function followAndRecapture(options: {
   if (followOutcome.kind === "skip") {
     return { snapshotSkippedReason: followOutcome.reason };
   }
-  const postMeta = await readAllowedPostFollowMeta(input.deps, input.tabId, {
-    url: input.url,
-    title: input.title,
-  });
-  if (postMeta.blocked) {
-    return { snapshotSkippedReason: "blocked_origin" };
-  }
+  // skipInitialPreCheck: false runs abort-aware checkReadAuthorityFence raced against
+  // parentSignal and captureDeadlineAtMs, returning validated live metadata (or blocked_origin)
+  // without any un-raced tabs.get call.
   return runSingleCaptureAttempt({
     input,
     fence: { ...fence, docGen: followOutcome.docGen, navRev: followOutcome.navRev },
-    meta: postMeta,
+    meta: { url: input.url, title: input.title },
     captureDeadlineAtMs,
     nowFn,
     parentSignal,
@@ -431,6 +522,7 @@ async function followAndRecapture(options: {
 async function runCapturePipeline(
   input: CapturePostActionSnapshotInput,
   fence: BaselineFence,
+  meta: ValidatedTabMeta,
   captureDeadlineAtMs: number,
   nowFn: () => number,
   parentSignal: AbortSignal,
@@ -440,7 +532,7 @@ async function runCapturePipeline(
   const first = await runSingleCaptureAttempt({
     input,
     fence,
-    meta: { url: input.url, title: input.title },
+    meta,
     captureDeadlineAtMs,
     nowFn,
     parentSignal,
@@ -456,6 +548,55 @@ async function runCapturePipeline(
     return first;
   }
   return followAndRecapture({ input, fence, preState, captureDeadlineAtMs, nowFn, parentSignal });
+}
+
+async function runWithOptionalNormalLane(options: {
+  readonly input: CapturePostActionSnapshotInput;
+  readonly fence: BaselineFence;
+  readonly initialMeta: ValidatedTabMeta;
+  readonly captureDeadlineAtMs: number;
+  readonly nowFn: () => number;
+  readonly signal: AbortSignal;
+  readonly preState: PreActionNavState | undefined;
+}): Promise<PostActionSnapshotOutcome> {
+  const { input, fence, initialMeta, captureDeadlineAtMs, nowFn, signal, preState } = options;
+  const waitMs = Math.min(
+    input.laneWaitMs ?? WAIT_LANE_WAIT_MS,
+    Math.max(1, captureDeadlineAtMs - nowFn()),
+  );
+  const acquireCtl = makeDeadlineController(signal, waitMs);
+  let entered = false;
+  try {
+    return await input.deps.scheduler!.runNormalLane(
+      input.tabId,
+      input.lease,
+      captureDeadlineAtMs,
+      acquireCtl.signal,
+      async (laneCtx) => {
+        entered = true;
+        acquireCtl.cancelTimer();
+        const laneFence: BaselineFence = { ...fence, cdp: laneCtx.scopedCdp, ctx: laneCtx };
+        return runCapturePipeline(
+          input,
+          laneFence,
+          initialMeta,
+          captureDeadlineAtMs,
+          nowFn,
+          laneCtx.signal,
+          false,
+          preState,
+        );
+      },
+    );
+  } catch (err) {
+    return {
+      snapshotSkippedReason: entered
+        ? mapFailureReason(err, input.deps, fence, false)
+        : mapLaneAcquireError(err, input.deps, fence, acquireCtl.didTimeout()),
+    };
+  } finally {
+    acquireCtl.dispose();
+  }
 }
 
 /**
@@ -520,8 +661,13 @@ export async function capturePostActionSnapshot(
     const preDl = makeDeadlineController(signal, initialRemainingMs);
     onDialogOpenedAbort = () => preDl.abort(new DOMException("Dialog opened", "AbortError"));
     let initialPreReason: SnapshotSkipReason | null;
+    let initialMeta: ValidatedTabMeta = { url: input.url, title: input.title };
     try {
-      initialPreReason = await checkReadAuthorityFence(deps, fence, preDl.signal);
+      const preCheck = await checkReadAuthorityFence(deps, fence, preDl.signal);
+      initialPreReason = preCheck.reason;
+      if (preCheck.reason === null && preCheck.meta) {
+        initialMeta = preCheck.meta;
+      }
       if (initialPreReason !== null) {
         if (dialogOpened) {
           initialPreReason = "dialog_active";
@@ -547,45 +693,27 @@ export async function capturePostActionSnapshot(
           parentSignal: signal,
         });
       }
-      return await runCapturePipeline(input, fence, captureDeadlineAtMs, nowFn, signal, true, preState);
+      return await runCapturePipeline(
+        input,
+        fence,
+        initialMeta,
+        captureDeadlineAtMs,
+        nowFn,
+        signal,
+        true,
+        preState,
+      );
     }
 
-    const waitMs = Math.min(
-      input.laneWaitMs ?? WAIT_LANE_WAIT_MS,
-      Math.max(1, captureDeadlineAtMs - nowFn()),
-    );
-    const acquireCtl = makeDeadlineController(signal, waitMs);
-    let entered = false;
-    try {
-      return await deps.scheduler.runNormalLane(
-        tabId,
-        lease,
-        captureDeadlineAtMs,
-        acquireCtl.signal,
-        async (laneCtx) => {
-          entered = true;
-          acquireCtl.cancelTimer();
-          const laneFence: BaselineFence = { ...fence, cdp: laneCtx.scopedCdp, ctx: laneCtx };
-          return runCapturePipeline(
-            input,
-            laneFence,
-            captureDeadlineAtMs,
-            nowFn,
-            laneCtx.signal,
-            false,
-            preState,
-          );
-        },
-      );
-    } catch (err) {
-      return {
-        snapshotSkippedReason: entered
-          ? mapFailureReason(err, deps, fence, false)
-          : mapLaneAcquireError(err, deps, fence, acquireCtl.didTimeout()),
-      };
-    } finally {
-      acquireCtl.dispose();
-    }
+    return await runWithOptionalNormalLane({
+      input,
+      fence,
+      initialMeta,
+      captureDeadlineAtMs,
+      nowFn,
+      signal,
+      preState,
+    });
   } catch (err) {
     return {
       snapshotSkippedReason:

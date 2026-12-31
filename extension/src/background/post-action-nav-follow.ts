@@ -11,6 +11,7 @@ import {
 export const NAV_AUTO_FOLLOW_MAX_MS = 1_800;
 export const POST_ACTION_PIPELINE_MAX_MS = 4_000;
 const FOLLOW_AUTHORITY_POLL_MS = 25;
+const IDLE_FALLBACK_DEBOUNCE_MS = 50;
 
 export interface PreActionNavState {
   readonly loaderId: string | null;
@@ -96,22 +97,29 @@ function evaluateFollowLoadResult(options: {
   if (postReason !== null) {
     return { kind: "skip", reason: postReason };
   }
-  if (abortReason !== null) {
-    return { kind: "skip", reason: abortReason };
-  }
   const liveDocGen = getLiveDocGen(deps.policy, fence.tabId, preState.docGen);
   const liveNavRev = deps.targetResolver.getTabNavRevision?.(fence.tabId);
   if (loadRes.satisfied) {
+    if (abortReason !== null && abortReason !== "navigation_pending") {
+      return { kind: "skip", reason: abortReason };
+    }
     return hasQualifyingTransition(deps, fence.tabId, preState, loadRes.loaderId)
       ? { kind: "followed", docGen: liveDocGen, navRev: liveNavRev }
       : { kind: "skip", reason: "navigation_pending" };
   }
+  // Authoritative aborts (dialog, authority loss, caller cancel, hard deadline) win.
+  if (abortReason !== null && abortReason !== "navigation_pending") {
+    return { kind: "skip", reason: abortReason };
+  }
+  // Evaluate verified same-doc idle BEFORE timer-originated `navigation_pending` so
+  // download/204 stop-only aborts always resolve cleanly as idle fallback.
   const isIdleSameDoc =
     !deps.lifecycleTracker?.hasUnresolvedNavigation(fence.tabId) &&
     liveDocGen === preState.docGen;
-  return isIdleSameDoc
-    ? { kind: "idle_fallback", docGen: liveDocGen, navRev: liveNavRev }
-    : { kind: "skip", reason: "navigation_pending" };
+  if (isIdleSameDoc) {
+    return { kind: "idle_fallback", docGen: liveDocGen, navRev: liveNavRev };
+  }
+  return { kind: "skip", reason: abortReason ?? "navigation_pending" };
 }
 
 /**
@@ -120,7 +128,8 @@ function evaluateFollowLoadResult(options: {
  *
  * Exits immediately on dialog open, pause, handoff, lease loss, or attachment
  * drift. Never accepts a stale pre-dispatch `"load"` milestone as fresh, and
- * falls back cleanly when a download/204 navigation aborts back to idle.
+ * falls back cleanly when a download/204 navigation aborts back to idle (even
+ * when Chrome sends only `Page.frameStoppedLoading` without `onErrorOccurred`).
  */
 export async function followPendingNavigation(options: {
   readonly deps: PostActionSnapshotDeps;
@@ -138,7 +147,9 @@ export async function followPendingNavigation(options: {
   if (!deps.lifecycleTracker) {
     return { kind: "skip", reason: "navigation_pending" };
   }
-  const followBudgetMs = Math.min(NAV_AUTO_FOLLOW_MAX_MS, pipelineDeadlineAtMs - nowFn());
+  const remainingAtStart = pipelineDeadlineAtMs - nowFn();
+  const pipelineCapped = remainingAtStart <= NAV_AUTO_FOLLOW_MAX_MS;
+  const followBudgetMs = Math.min(NAV_AUTO_FOLLOW_MAX_MS, remainingAtStart);
   if (followBudgetMs <= 0) {
     return { kind: "skip", reason: "deadline_insufficient" };
   }
@@ -148,10 +159,16 @@ export async function followPendingNavigation(options: {
 
   const controller = new AbortController();
   let abortReason: SnapshotSkipReason | null = null;
+  let idleSinceMs: number | null = null;
   const stop = (reason: SnapshotSkipReason): void => {
     abortReason ??= reason;
     if (!controller.signal.aborted) {
       controller.abort(new DOMException(reason, "AbortError"));
+    }
+  };
+  const stopIdleFallback = (): void => {
+    if (!controller.signal.aborted) {
+      controller.abort(new DOMException("idle_fallback", "AbortError"));
     }
   };
   const onParentAbort = (): void => stop("capture_failed");
@@ -161,11 +178,36 @@ export async function followPendingNavigation(options: {
     stop("dialog_active");
   });
   const timer = setTimeout(() => {
-    stop(nowFn() >= pipelineDeadlineAtMs ? "deadline_insufficient" : "navigation_pending");
+    // Guard against 1 ms timer jitter misclassifying deadline_insufficient when
+    // pipelineDeadlineAtMs was the binding cap at timer arm time.
+    const isDeadline = pipelineCapped || nowFn() >= pipelineDeadlineAtMs;
+    stop(isDeadline ? "deadline_insufficient" : "navigation_pending");
   }, followBudgetMs);
   const poll = setInterval(() => {
     const idReason = checkIdentityFence(deps, fence);
-    if (idReason !== null) stop(idReason);
+    if (idReason !== null) {
+      stop(idReason);
+      return;
+    }
+    const unresolved = Boolean(deps.lifecycleTracker?.hasUnresolvedNavigation(fence.tabId));
+    const liveDocGen = getLiveDocGen(deps.policy, fence.tabId, preState.docGen);
+    const liveNavRev = deps.targetResolver.getTabNavRevision?.(fence.tabId);
+    const liveLoaderId = deps.lifecycleTracker?.getCurrentLoaderId(fence.tabId) ?? null;
+    const sameDocUnchanged =
+      !unresolved &&
+      liveDocGen === preState.docGen &&
+      (preState.navRev === undefined || liveNavRev === preState.navRev) &&
+      liveLoaderId === preState.loaderId;
+    if (!sameDocUnchanged) {
+      idleSinceMs = null;
+      return;
+    }
+    const now = nowFn();
+    if (idleSinceMs === null) {
+      idleSinceMs = now;
+    } else if (now - idleSinceMs >= IDLE_FALLBACK_DEBOUNCE_MS) {
+      stopIdleFallback();
+    }
   }, FOLLOW_AUTHORITY_POLL_MS);
 
   try {

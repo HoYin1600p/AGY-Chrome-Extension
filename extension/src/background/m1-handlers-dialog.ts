@@ -126,21 +126,28 @@ async function checkDialogApprovalGate(
 }
 
 async function fetchDialogTabMetadata(
+  policy: M1SharedDeps["policy"],
   tabsApi: M1SharedDeps["tabsApi"],
   tabId: number,
-): Promise<{ url: string; title: string }> {
-  let url = "about:blank";
-  let title = "";
-  if (tabsApi) {
-    try {
-      const tab = await tabsApi.get(tabId);
-      url = getDisplayTabUrl(tab, "about:blank");
-      title = tab.title ?? "";
-    } catch {
-      // Best-effort metadata fetch; never attach debugger.
-    }
+  fallback: { readonly url: string; readonly title: string },
+): Promise<{ readonly url: string; readonly title: string; readonly blocked: boolean }> {
+  if (!tabsApi) {
+    return { ...fallback, blocked: false };
   }
-  return { url, title };
+  try {
+    const tab = await tabsApi.get(tabId);
+    if (!validateTabUrls(policy, tab, true).ok) {
+      return { ...fallback, blocked: true };
+    }
+    return {
+      url: getDisplayTabUrl(tab, fallback.url),
+      title: tab.title ?? fallback.title,
+      blocked: false,
+    };
+  } catch {
+    // Best-effort metadata fetch; never attach debugger.
+    return { ...fallback, blocked: false };
+  }
 }
 
 export async function handleDialogCommand(
@@ -195,7 +202,13 @@ export async function handleDialogCommand(
     signal,
   );
 
-  const fetchedMeta = await fetchDialogTabMetadata(deps.tabsApi, params.tabId);
+  const approvedFallbackMeta = { url: dialogOriginUrl, title: "" };
+  const fetchedMeta = await fetchDialogTabMetadata(
+    deps.policy,
+    deps.tabsApi,
+    params.tabId,
+    approvedFallbackMeta,
+  );
   let url = fetchedMeta.url;
   let title = fetchedMeta.title;
   let urlTruncated: boolean | undefined;
@@ -282,9 +295,9 @@ export async function handleDialogCommand(
         titleTruncated = snapshot.titleTruncated;
       } else {
         snapshotSkippedReason = outcome.snapshotSkippedReason;
-        if (snapshotSkippedReason === "blocked_origin") {
-          url = dialogOriginUrl;
-          title = "";
+        if (snapshotSkippedReason === "blocked_origin" || fetchedMeta.blocked) {
+          url = approvedFallbackMeta.url;
+          title = approvedFallbackMeta.title;
         }
       }
       followUpDialog = deps.dialogCoordinator.getDialogInfoForRequester(

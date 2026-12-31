@@ -16,7 +16,7 @@ import type {
 import type { RedactorPort } from "./m4-ports.js";
 import { type MinPolicy, type OwnershipToken, PolicyError } from "./min-policy.js";
 import type { PostActionSnapshotSettleConfig } from "./post-action-snapshot-settle.js";
-import { validateTabUrls } from "./tab-handlers-helpers.js";
+import { getDisplayTabUrl, validateTabUrls } from "./tab-handlers-helpers.js";
 import type { TabsApiLike } from "./tab-handlers-types.js";
 
 const UTF8_ENCODER = new TextEncoder();
@@ -112,51 +112,77 @@ export function checkIdentityFence(
 
 const ABORT_RACE_SENTINEL = Symbol("abort");
 
+export interface ValidatedTabMeta {
+  readonly url: string;
+  readonly title: string;
+}
+
+export type ReadAuthorityFenceResult =
+  | { readonly reason: SnapshotSkipReason }
+  | { readonly reason: null; readonly meta?: ValidatedTabMeta };
+
+/**
+ * Fetches a tab via `tabsApi.get` raced against an `AbortSignal`.
+ * Swallows late rejections when abort wins so they never leak unhandled.
+ */
+export async function readTabWithAbort(
+  tabsApi: TabsApiLike,
+  tabId: number,
+  signal?: AbortSignal,
+): Promise<{ readonly aborted: true } | { readonly aborted: false; readonly tab: chrome.tabs.Tab }> {
+  if (signal?.aborted) {
+    return { aborted: true };
+  }
+  const tabPromise = tabsApi.get(tabId);
+  if (!signal) {
+    return { aborted: false, tab: await tabPromise };
+  }
+  void tabPromise.catch(() => undefined);
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<typeof ABORT_RACE_SENTINEL>((resolve) => {
+    onAbort = () => resolve(ABORT_RACE_SENTINEL);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    const raced = await Promise.race([tabPromise, abortPromise]);
+    return raced === ABORT_RACE_SENTINEL ? { aborted: true } : { aborted: false, tab: raced };
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 export async function checkReadAuthorityFence(
   deps: PostActionSnapshotDeps,
   fence: BaselineFence,
   signal?: AbortSignal,
-): Promise<SnapshotSkipReason | null> {
+): Promise<ReadAuthorityFenceResult> {
   const idReason = checkIdentityFence(deps, fence);
   if (idReason !== null) {
-    return idReason;
+    return { reason: idReason };
   }
   const hasDialog = (): boolean =>
     fence.isDialogOpened() || deps.dialogCoordinator.hasActiveDialog(fence.tabId);
   if (signal?.aborted) {
-    return hasDialog() ? "dialog_active" : "capture_failed";
+    return { reason: hasDialog() ? "dialog_active" : "capture_failed" };
   }
+  let meta: ValidatedTabMeta | undefined;
   if (deps.tabsApi) {
     try {
-      const tabPromise = deps.tabsApi.get(fence.tabId);
-      let liveTab: chrome.tabs.Tab;
-      if (signal) {
-        // Swallow late rejections if the abort race wins so they never leak unhandled.
-        void tabPromise.catch(() => undefined);
-        let onAbort: (() => void) | undefined;
-        const abortPromise = new Promise<typeof ABORT_RACE_SENTINEL>((resolve) => {
-          onAbort = () => resolve(ABORT_RACE_SENTINEL);
-          signal.addEventListener("abort", onAbort, { once: true });
-        });
-        try {
-          const raced = await Promise.race([tabPromise, abortPromise]);
-          if (raced === ABORT_RACE_SENTINEL) {
-            return hasDialog() ? "dialog_active" : "capture_failed";
-          }
-          liveTab = raced;
-        } finally {
-          if (onAbort) {
-            signal.removeEventListener("abort", onAbort);
-          }
-        }
-      } else {
-        liveTab = await tabPromise;
+      const readRes = await readTabWithAbort(deps.tabsApi, fence.tabId, signal);
+      if (readRes.aborted) {
+        return { reason: hasDialog() ? "dialog_active" : "capture_failed" };
       }
-      if (!validateTabUrls(deps.policy, liveTab, true).ok) {
-        return "blocked_origin";
+      if (!validateTabUrls(deps.policy, readRes.tab, true).ok) {
+        return { reason: "blocked_origin" };
+      }
+      const url = getDisplayTabUrl(readRes.tab, "");
+      if (url !== "") {
+        meta = { url, title: readRes.tab.title ?? "" };
       }
     } catch {
-      return hasDialog() ? "dialog_active" : "capture_failed";
+      return { reason: hasDialog() ? "dialog_active" : "capture_failed" };
     }
   }
   const navChanged =
@@ -165,7 +191,11 @@ export async function checkReadAuthorityFence(
     (fence.navRev !== undefined &&
       deps.targetResolver.getTabNavRevision !== undefined &&
       deps.targetResolver.getTabNavRevision(fence.tabId) !== fence.navRev);
-  return navChanged ? "navigation_pending" : checkIdentityFence(deps, fence);
+  if (navChanged) {
+    return { reason: "navigation_pending" };
+  }
+  const finalReason = checkIdentityFence(deps, fence);
+  return finalReason !== null ? { reason: finalReason } : { reason: null, meta };
 }
 
 export function isDialogActiveError(err: unknown): boolean {
