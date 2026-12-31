@@ -85,7 +85,7 @@ impl McpServer {
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
-            open_world_hint = false
+            open_world_hint = true
         )
     )]
     pub async fn browser_status(
@@ -172,7 +172,7 @@ impl McpServer {
             read_only_hint = false,
             destructive_hint = true,
             idempotent_hint = false,
-            open_world_hint = false
+            open_world_hint = true
         )
     )]
     pub async fn browser_tab_claim(

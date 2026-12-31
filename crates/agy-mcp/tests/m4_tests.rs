@@ -1890,10 +1890,10 @@ async fn all_23_tools_expose_explicit_mcp_annotations() {
 
     // (name, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
     let expected: [(&str, bool, bool, bool, bool); 23] = [
-        ("browser_status", true, false, true, false),
+        ("browser_status", true, false, true, true), // exposes site-controlled titles/URLs
         ("browser_tab_list", true, false, true, true), // exposes site-controlled titles/URLs
         ("browser_tab_open", false, false, false, true),
-        ("browser_tab_claim", false, true, false, false), // takeover displaces lease & rotates gen
+        ("browser_tab_claim", false, true, false, true), // takeover displaces lease; exposes site-controlled title/URL
         ("browser_tab_release", false, true, true, false), // closeTab is destructive; fenced repeat is safe
         ("browser_snapshot", true, false, true, true),
         ("browser_read_text", true, false, true, true),
