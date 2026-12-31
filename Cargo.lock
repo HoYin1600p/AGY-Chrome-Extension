@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agy-chrome"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "agy-install",
  "agy-ipc",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "agy-install"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "agy-ipc",
  "agy-protocol",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "agy-ipc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "agy-protocol",
  "hex",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "agy-mcp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "agy-ipc",
  "agy-protocol",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "agy-native-host"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "agy-ipc",
  "agy-protocol",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "agy-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "schemars",
  "serde",

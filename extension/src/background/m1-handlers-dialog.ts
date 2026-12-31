@@ -261,7 +261,7 @@ export async function handleStatusCommand(
         browserName: "chrome",
         browserSessionId: identity.browserSessionId,
         connected,
-        extensionVersion: identity.extensionVersion ?? "0.1.1",
+        extensionVersion: identity.extensionVersion ?? "0.1.2",
         hostGeneration: hostGeneration ?? "0",
         isDefault: true,
         profileId: identity.profileId,
