@@ -40,6 +40,32 @@
         "runtimeState": {
           "$ref": "#/$defs/TabRuntimeState"
         },
+        "snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SnapshotOutput"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "snapshotSettled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "snapshotSkippedReason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SnapshotSkipReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "summary": {
           "type": "string"
         },
@@ -1183,6 +1209,20 @@
         "origin"
       ],
       "type": "object"
+    },
+    "SnapshotSkipReason": {
+      "description": "Reason an optional post-action inline snapshot (`includeSnapshot: true`) was skipped.",
+      "enum": [
+        "dialog_active",
+        "navigation_pending",
+        "deadline_insufficient",
+        "blocked_origin",
+        "authority_changed",
+        "tab_busy",
+        "output_budget_exceeded",
+        "capture_failed"
+      ],
+      "type": "string"
     },
     "StatusOutput": {
       "additionalProperties": false,

@@ -21,11 +21,11 @@ pub use commands::{
     PointerOutput, PressKeyInput, PressKeyOutput, ProfileSummary, ReadTextInput, ReadTextOutput,
     RefTarget, RequestHumanInput, RequestHumanOutput, ScreenshotInput, ScreenshotOutput,
     ScrollBehavior, ScrollInput, ScrollOutput, SessionLeaseInfo, SnapshotInput, SnapshotOutput,
-    SnapshotRefMeta, StagedFileEntry, StagedFileSummary, StatusInput, StatusOutput, TabClaimInput,
-    TabClaimOutput, TabListInput, TabListOutput, TabOpenInput, TabOpenOutput, TabReleaseInput,
-    TabReleaseOutput, TabRuntimeState, TabSummary, TypeInput, TypeOutput, UntrustedPageContent,
-    UploadFilesInput, UploadFilesOutput, ViewportRect, WaitCondition, WaitInput, WaitOutput,
-    truncate_metadata,
+    SnapshotRefMeta, SnapshotSkipReason, StagedFileEntry, StagedFileSummary, StatusInput,
+    StatusOutput, TabClaimInput, TabClaimOutput, TabListInput, TabListOutput, TabOpenInput,
+    TabOpenOutput, TabReleaseInput, TabReleaseOutput, TabRuntimeState, TabSummary, TypeInput,
+    TypeOutput, UntrustedPageContent, UploadFilesInput, UploadFilesOutput, ViewportRect,
+    WaitCondition, WaitInput, WaitOutput, truncate_metadata,
 };
 pub use envelope::{
     AuthChallengeEnvelope, AuthErrorEnvelope, AuthResponseEnvelope, BridgeEvent, CancelEnvelope,

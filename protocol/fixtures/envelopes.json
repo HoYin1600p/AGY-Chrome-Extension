@@ -101,6 +101,7 @@
       "params": {
         "button": "left",
         "clickCount": 1,
+        "includeSnapshot": true,
         "tabId": 42,
         "target": {
           "expectedAttachmentGeneration": "2",
@@ -151,6 +152,7 @@
     "deadlineMs": 30000,
     "dispatchEvents": false,
     "id": "req_upload_01",
+    "includeSnapshot": true,
     "kind": "upload_dispatch",
     "profileId": "default",
     "resolvedFiles": [

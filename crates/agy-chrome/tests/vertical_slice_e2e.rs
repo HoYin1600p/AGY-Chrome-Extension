@@ -278,6 +278,9 @@ async fn vertical_slice_native_host_and_mcp_e2e() {
                                             dialog: None,
                                             document_generation: DocumentGeneration::from_u64(2),
                                             focused_ref: None,
+                                            snapshot: None,
+                                            snapshot_settled: None,
+                                            snapshot_skipped_reason: None,
                                             runtime_state: TabRuntimeState {
                                                 attachment: AttachmentState::Detached,
                                                 human_authority: HumanAuthorityState::Active,

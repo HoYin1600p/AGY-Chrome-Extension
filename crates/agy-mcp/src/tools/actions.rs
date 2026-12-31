@@ -494,6 +494,7 @@ pub fn build_click_input(params: &BrowserClickParams) -> Result<ClickInput, Prot
         click_count: params.click_count,
         modifiers: map_modifiers(params.modifiers.as_deref()),
         force: params.force,
+        include_snapshot: None,
     })
 }
 
@@ -509,6 +510,7 @@ pub fn build_type_input(params: &BrowserTypeParams) -> Result<TypeInput, Protoco
         clear_first: params.clear_first,
         submit: params.submit,
         delay_ms: params.delay_ms,
+        include_snapshot: None,
     })
 }
 
@@ -528,6 +530,7 @@ pub fn build_press_key_input(
         key: params.key.clone(),
         modifiers: map_modifiers(params.modifiers.as_deref()),
         target,
+        include_snapshot: None,
     })
 }
 
@@ -582,6 +585,7 @@ pub fn build_fill_form_input(
         tab_id: params.tab_id,
         fields,
         submit_target,
+        include_snapshot: None,
     })
 }
 
@@ -613,6 +617,7 @@ pub fn build_pointer_input(params: &BrowserPointerParams) -> Result<PointerInput
         end_target,
         steps: params.steps,
         modifiers: map_modifiers(params.modifiers.as_deref()),
+        include_snapshot: None,
     })
 }
 
@@ -630,6 +635,7 @@ pub fn build_scroll_input(params: &BrowserScrollParams) -> Result<ScrollInput, P
         delta_x: params.delta_x,
         delta_y: params.delta_y,
         behavior: params.behavior.map(Into::into),
+        include_snapshot: None,
     })
 }
 
@@ -647,6 +653,7 @@ pub fn build_dialog_input(params: &BrowserDialogParams) -> Result<DialogInput, P
         dialog_generation,
         action: params.action.into(),
         prompt_text: params.prompt_text.clone(),
+        include_snapshot: None,
     })
 }
 
@@ -739,5 +746,6 @@ pub fn build_wait_input(params: &BrowserWaitParams) -> Result<WaitInput, Protoco
         tab_id: params.tab_id,
         condition,
         timeout_ms: Some(safe_timeout),
+        include_snapshot: None,
     })
 }

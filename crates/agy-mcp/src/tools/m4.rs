@@ -440,6 +440,7 @@ pub fn build_upload_files_input(
         target,
         staging_ids,
         dispatch_events: params.dispatch_events,
+        include_snapshot: None,
     })
 }
 

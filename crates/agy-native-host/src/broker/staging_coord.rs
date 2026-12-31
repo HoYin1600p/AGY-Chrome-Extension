@@ -791,6 +791,7 @@ pub(super) fn dispatch_upload_request(
         staging_ids: upload_input.staging_ids,
         resolved_files,
         dispatch_events: upload_input.dispatch_events,
+        include_snapshot: None,
         deadline_ms,
         approval_continuation,
     });

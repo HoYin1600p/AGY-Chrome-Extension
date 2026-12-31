@@ -243,7 +243,7 @@ fn fixtures_envelopes_cover_all_18_kinds_and_round_trip() {
 fn fixtures_commands_cover_all_23_tools_and_round_trip() {
     let raw = std::fs::read_to_string(fixtures_dir().join("commands.json")).unwrap();
     let entries: Vec<CommandFixtureEntry> = serde_json::from_str(&raw).unwrap();
-    assert_eq!(entries.len(), 23);
+    assert!(entries.len() >= CommandName::ALL.len());
 
     let mut seen_req = HashSet::new();
     let mut seen_res = HashSet::new();
@@ -261,6 +261,8 @@ fn fixtures_commands_cover_all_23_tools_and_round_trip() {
         assert_eq!(res_back, entry.response);
     }
 
+    assert_eq!(seen_req.len(), CommandName::ALL.len());
+    assert_eq!(seen_res.len(), CommandName::ALL.len());
     for name in CommandName::ALL {
         assert!(
             seen_req.contains(&name),
@@ -667,6 +669,7 @@ fn transport_direction_rules_enforce_channel_isolation() {
             byte_size: SafeU64::new(5).unwrap(),
         }],
         dispatch_events: None,
+        include_snapshot: None,
         deadline_ms: SafeU64::new(30_000).unwrap(),
         approval_continuation: None,
     });
@@ -949,6 +952,7 @@ fn exhaustive_18_by_4_transport_matrix() {
                     byte_size: SafeU64::new(1).unwrap(),
                 }],
                 dispatch_events: None,
+                include_snapshot: None,
                 deadline_ms: SafeU64::new(1000).unwrap(),
                 approval_continuation: None,
             }),
@@ -1063,6 +1067,7 @@ fn exhaustive_18_by_4_transport_matrix() {
             target: ref_target.clone(),
             staging_ids: vec![StagingId::new("stg_1").unwrap()],
             dispatch_events: None,
+            include_snapshot: None,
         }),
         deadline_ms: SafeU64::new(1000).unwrap(),
         approval_continuation: None,
@@ -1103,6 +1108,7 @@ fn exhaustive_18_by_4_transport_matrix() {
             },
         ],
         dispatch_events: None,
+        include_snapshot: None,
         deadline_ms: SafeU64::new(1000).unwrap(),
         approval_continuation: None,
     });
@@ -1163,4 +1169,138 @@ fn exhaustive_18_by_4_transport_matrix() {
         body: StageFilesBody::Ok { staged: vec![] },
     });
     assert!(empty_stage_resp.validate_for_v1().is_err());
+}
+
+#[test]
+fn snapshot_skip_reason_inline_snapshot_and_compact_round_trip() {
+    let reasons = [
+        (SnapshotSkipReason::DialogActive, "dialog_active"),
+        (SnapshotSkipReason::NavigationPending, "navigation_pending"),
+        (
+            SnapshotSkipReason::DeadlineInsufficient,
+            "deadline_insufficient",
+        ),
+        (SnapshotSkipReason::BlockedOrigin, "blocked_origin"),
+        (SnapshotSkipReason::AuthorityChanged, "authority_changed"),
+        (SnapshotSkipReason::TabBusy, "tab_busy"),
+        (
+            SnapshotSkipReason::OutputBudgetExceeded,
+            "output_budget_exceeded",
+        ),
+        (SnapshotSkipReason::CaptureFailed, "capture_failed"),
+    ];
+    let mut seen = HashSet::new();
+    for (variant, expected_wire) in reasons {
+        assert!(seen.insert(expected_wire));
+        let val = serde_json::to_value(variant).unwrap();
+        assert_eq!(val, serde_json::Value::String(expected_wire.to_owned()));
+        let back: SnapshotSkipReason = serde_json::from_value(val).unwrap();
+        assert_eq!(back, variant);
+    }
+    assert_eq!(seen.len(), 8);
+
+    // Compact snapshot input omits field when None and round-trips when Some(true).
+    let snap_in_default = SnapshotInput {
+        tab_id: 1,
+        include_hidden: None,
+        max_depth: None,
+        max_nodes: None,
+        frame_id: None,
+        interactive_only: None,
+        compact: None,
+    };
+    let snap_json_default = serde_json::to_value(&snap_in_default).unwrap();
+    assert!(snap_json_default.get("compact").is_none());
+
+    let snap_in_compact = SnapshotInput {
+        compact: Some(true),
+        ..snap_in_default
+    };
+    let snap_json_compact = serde_json::to_string(&snap_in_compact).unwrap();
+    assert_eq!(
+        serde_json::from_str::<SnapshotInput>(&snap_json_compact).unwrap(),
+        snap_in_compact
+    );
+
+    // includeSnapshot omits when None and round-trips when Some(true).
+    let click_in = ClickInput {
+        tab_id: 42,
+        target: RefTarget::Ref {
+            element_ref: ElementRef::new("@e1").unwrap(),
+            frame_id: None,
+            expected_attachment_generation: AttachmentGeneration::from_u64(1),
+            expected_document_generation: None,
+        },
+        button: None,
+        click_count: None,
+        modifiers: None,
+        force: None,
+        include_snapshot: Some(true),
+    };
+    let click_json = serde_json::to_string(&click_in).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ClickInput>(&click_json).unwrap(),
+        click_in
+    );
+
+    // ActionDelta with Option<Box<SnapshotOutput>> + snapshotSettled round-trips cleanly.
+    let inline_snap = SnapshotOutput {
+        tab_id: 42,
+        document_generation: DocumentGeneration::from_u64(3),
+        attachment_generation: AttachmentGeneration::from_u64(2),
+        url: "https://example.com/".to_owned(),
+        url_truncated: false,
+        title: "Example".to_owned(),
+        title_truncated: false,
+        truncated: false,
+        node_count: 1,
+        content: UntrustedPageContent {
+            origin: "https://example.com".to_owned(),
+            boundary: "untrusted_rt_01".to_owned(),
+            content: "[@e1] button \"Go\"".to_owned(),
+        },
+        refs: vec![],
+    };
+    let delta_with_snap = ActionDelta {
+        url: "https://example.com/".to_owned(),
+        url_truncated: false,
+        title: "Example".to_owned(),
+        title_truncated: false,
+        document_generation: DocumentGeneration::from_u64(3),
+        attachment_generation: Some(AttachmentGeneration::from_u64(2)),
+        dialog: None,
+        focused_ref: None,
+        snapshot: Some(Box::new(inline_snap)),
+        snapshot_settled: Some(true),
+        snapshot_skipped_reason: None,
+        runtime_state: TabRuntimeState {
+            attachment: AttachmentState::Attached,
+            human_authority: HumanAuthorityState::Active,
+            execution: ExecutionState::Idle,
+            active_dialog_generation: None,
+        },
+        summary: "ok".to_owned(),
+    };
+    let delta_val = serde_json::to_value(&delta_with_snap).unwrap();
+    assert!(delta_val.get("snapshotSkippedReason").is_none());
+    assert_eq!(delta_val["snapshotSettled"], serde_json::json!(true));
+    assert_eq!(delta_val["snapshot"]["refs"], serde_json::json!([]));
+    let delta_back: ActionDelta = serde_json::from_value(delta_val).unwrap();
+    assert_eq!(delta_back, delta_with_snap);
+
+    // ActionDelta with None snapshot omits all three optional fields.
+    let delta_plain = ActionDelta {
+        snapshot: None,
+        snapshot_settled: None,
+        snapshot_skipped_reason: None,
+        ..delta_with_snap
+    };
+    let plain_val = serde_json::to_value(&delta_plain).unwrap();
+    assert!(plain_val.get("snapshot").is_none());
+    assert!(plain_val.get("snapshotSettled").is_none());
+    assert!(plain_val.get("snapshotSkippedReason").is_none());
+    assert_eq!(
+        serde_json::from_value::<ActionDelta>(plain_val).unwrap(),
+        delta_plain
+    );
 }

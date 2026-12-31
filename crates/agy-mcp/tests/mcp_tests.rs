@@ -599,6 +599,9 @@ async fn all_nine_tools_round_trip_single_discover_and_strip_resume_credential()
                                             attachment_generation: None,
                                             dialog: None,
                                             focused_ref: None,
+                                            snapshot: None,
+                                            snapshot_settled: None,
+                                            snapshot_skipped_reason: None,
                                             runtime_state: TabRuntimeState {
                                                 attachment: AttachmentState::Attached,
                                                 human_authority: HumanAuthorityState::Active,
@@ -648,6 +651,9 @@ async fn all_nine_tools_round_trip_single_discover_and_strip_resume_credential()
                                             attachment_generation: None,
                                             dialog: None,
                                             focused_ref: Some(ElementRef::new("@e1").unwrap()),
+                                            snapshot: None,
+                                            snapshot_settled: None,
+                                            snapshot_skipped_reason: None,
                                             runtime_state: TabRuntimeState {
                                                 attachment: AttachmentState::Attached,
                                                 human_authority: HumanAuthorityState::Active,
@@ -672,6 +678,9 @@ async fn all_nine_tools_round_trip_single_discover_and_strip_resume_credential()
                                             attachment_generation: None,
                                             dialog: None,
                                             focused_ref: Some(ElementRef::new("@e1").unwrap()),
+                                            snapshot: None,
+                                            snapshot_settled: None,
+                                            snapshot_skipped_reason: None,
                                             runtime_state: TabRuntimeState {
                                                 attachment: AttachmentState::Attached,
                                                 human_authority: HumanAuthorityState::Active,
@@ -696,6 +705,9 @@ async fn all_nine_tools_round_trip_single_discover_and_strip_resume_credential()
                                             attachment_generation: None,
                                             dialog: None,
                                             focused_ref: None,
+                                            snapshot: None,
+                                            snapshot_settled: None,
+                                            snapshot_skipped_reason: None,
                                             runtime_state: TabRuntimeState {
                                                 attachment: AttachmentState::Attached,
                                                 human_authority: HumanAuthorityState::Active,
@@ -720,6 +732,9 @@ async fn all_nine_tools_round_trip_single_discover_and_strip_resume_credential()
                                             attachment_generation: None,
                                             dialog: None,
                                             focused_ref: None,
+                                            snapshot: None,
+                                            snapshot_settled: None,
+                                            snapshot_skipped_reason: None,
                                             runtime_state: TabRuntimeState {
                                                 attachment: AttachmentState::Attached,
                                                 human_authority: HumanAuthorityState::Active,
@@ -744,6 +759,9 @@ async fn all_nine_tools_round_trip_single_discover_and_strip_resume_credential()
                                             attachment_generation: None,
                                             dialog: None,
                                             focused_ref: None,
+                                            snapshot: None,
+                                            snapshot_settled: None,
+                                            snapshot_skipped_reason: None,
                                             runtime_state: TabRuntimeState {
                                                 attachment: AttachmentState::Attached,
                                                 human_authority: HumanAuthorityState::Active,
@@ -771,6 +789,9 @@ async fn all_nine_tools_round_trip_single_discover_and_strip_resume_credential()
                                             attachment_generation: None,
                                             dialog: None,
                                             focused_ref: None,
+                                            snapshot: None,
+                                            snapshot_settled: None,
+                                            snapshot_skipped_reason: None,
                                             runtime_state: TabRuntimeState {
                                                 attachment: AttachmentState::Attached,
                                                 human_authority: HumanAuthorityState::Active,
@@ -799,6 +820,9 @@ async fn all_nine_tools_round_trip_single_discover_and_strip_resume_credential()
                                             attachment_generation: None,
                                             dialog: None,
                                             focused_ref: None,
+                                            snapshot: None,
+                                            snapshot_settled: None,
+                                            snapshot_skipped_reason: None,
                                             runtime_state: TabRuntimeState {
                                                 attachment: AttachmentState::Attached,
                                                 human_authority: HumanAuthorityState::Active,
@@ -1936,6 +1960,9 @@ async fn scoped_session_closed_does_not_fail_other_session() {
                                 attachment_generation: None,
                                 dialog: None,
                                 focused_ref: None,
+                                snapshot: None,
+                                snapshot_settled: None,
+                                snapshot_skipped_reason: None,
                                 runtime_state: TabRuntimeState {
                                     attachment: AttachmentState::Attached,
                                     human_authority: HumanAuthorityState::Active,
@@ -1967,6 +1994,7 @@ async fn scoped_session_closed_does_not_fail_other_session() {
                 action: agy_protocol::NavigateAction::Reload,
                 url: None,
                 wait_until: None,
+                include_snapshot: None,
             }),
             CancellationToken::new(),
         )
@@ -1981,6 +2009,7 @@ async fn scoped_session_closed_does_not_fail_other_session() {
                 action: agy_protocol::NavigateAction::Reload,
                 url: None,
                 wait_until: None,
+                include_snapshot: None,
             }),
             CancellationToken::new(),
         )

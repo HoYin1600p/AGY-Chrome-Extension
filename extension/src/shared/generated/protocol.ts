@@ -11,6 +11,9 @@ export interface ActionDelta {
   documentGeneration: DocumentGeneration;
   focusedRef?: ElementRef | null;
   runtimeState: TabRuntimeState;
+  snapshot?: SnapshotOutput | null;
+  snapshotSettled?: boolean | null;
+  snapshotSkippedReason?: SnapshotSkipReason | null;
   summary: string;
   title: string;
   titleTruncated: boolean;
@@ -145,6 +148,7 @@ export interface ClickInput {
   button?: MouseButton | null;
   clickCount?: number | null;
   force?: boolean | null;
+  includeSnapshot?: boolean | null;
   modifiers?: KeyModifier[] | null;
   tabId: number;
   target: RefTarget;
@@ -439,6 +443,7 @@ export interface DialogInfo {
 export interface DialogInput {
   action: DialogAction;
   dialogGeneration: DialogGeneration;
+  includeSnapshot?: boolean | null;
   promptText?: string | null;
   tabId: number;
 }
@@ -621,6 +626,7 @@ export type Envelope =
       deadlineMs: SafeU64;
       dispatchEvents?: boolean | null;
       id: string;
+      includeSnapshot?: boolean | null;
       kind: "upload_dispatch";
       profileId?: ProfileId | null;
       /**
@@ -745,6 +751,7 @@ export type ExecutionState = "idle" | "executing" | "draining";
 
 export interface FillFormInput {
   fields: FormFieldEntry[];
+  includeSnapshot?: boolean | null;
   submitTarget?: RefTarget | null;
   tabId: number;
 }
@@ -795,6 +802,7 @@ export type NavigateAction = "goto" | "back" | "forward" | "reload";
 
 export interface NavigateInput {
   action: NavigateAction;
+  includeSnapshot?: boolean | null;
   tabId: number;
   url?: string | null;
   waitUntil?: LoadState | null;
@@ -852,6 +860,7 @@ export type PointerAction = "hover" | "drag" | "move";
 export interface PointerInput {
   action: PointerAction;
   endTarget?: RefTarget | null;
+  includeSnapshot?: boolean | null;
   modifiers?: KeyModifier[] | null;
   steps?: number | null;
   tabId: number;
@@ -866,6 +875,7 @@ export interface PointerOutput {
 }
 
 export interface PressKeyInput {
+  includeSnapshot?: boolean | null;
   key: string;
   modifiers?: KeyModifier[] | null;
   tabId: number;
@@ -1025,6 +1035,7 @@ export interface ScrollInput {
   behavior?: ScrollBehavior | null;
   deltaX: number;
   deltaY: number;
+  includeSnapshot?: boolean | null;
   tabId: number;
   target?: RefTarget | null;
 }
@@ -1077,6 +1088,7 @@ export interface Settings {
 }
 
 export interface SnapshotInput {
+  compact?: boolean | null;
   frameId?: string | null;
   includeHidden?: boolean | null;
   interactiveOnly?: boolean | null;
@@ -1107,6 +1119,19 @@ export interface SnapshotRefMeta {
   ref: ElementRef;
   role: string;
 }
+
+/**
+ * Reason an optional post-action inline snapshot (`includeSnapshot: true`) was skipped.
+ */
+export type SnapshotSkipReason =
+  | "dialog_active"
+  | "navigation_pending"
+  | "deadline_insufficient"
+  | "blocked_origin"
+  | "authority_changed"
+  | "tab_busy"
+  | "output_budget_exceeded"
+  | "capture_failed";
 
 /**
  * Discriminated body for `stage_files_response`.
@@ -1248,6 +1273,7 @@ export interface TabSummary {
 export interface TypeInput {
   clearFirst?: boolean | null;
   delayMs?: number | null;
+  includeSnapshot?: boolean | null;
   submit?: boolean | null;
   tabId: number;
   target?: RefTarget | null;
@@ -1278,6 +1304,7 @@ export interface UntrustedPageContent {
  */
 export interface UploadFilesInput {
   dispatchEvents?: boolean | null;
+  includeSnapshot?: boolean | null;
   /**
    * @minItems 1
    * @maxItems 64
@@ -1341,6 +1368,7 @@ export type WaitCondition =
 
 export interface WaitInput {
   condition: WaitCondition;
+  includeSnapshot?: boolean | null;
   tabId: number;
   timeoutMs?: SafeU64 | null;
 }

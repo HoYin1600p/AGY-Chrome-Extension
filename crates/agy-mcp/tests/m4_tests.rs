@@ -96,6 +96,9 @@ fn make_delta() -> ActionDelta {
         attachment_generation: Some(AttachmentGeneration::from_u64(1)),
         dialog: None,
         focused_ref: None,
+        snapshot: None,
+        snapshot_settled: None,
+        snapshot_skipped_reason: None,
         runtime_state: TabRuntimeState {
             attachment: AttachmentState::Attached,
             human_authority: HumanAuthorityState::Active,

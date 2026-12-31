@@ -571,6 +571,7 @@ pub fn build_snapshot_input(
         max_nodes: params.max_nodes,
         frame_id: params.frame_id.clone(),
         interactive_only: params.interactive_only,
+        compact: None,
     })
 }
 
@@ -610,6 +611,7 @@ pub fn build_navigate_input(
         action: params.action.into(),
         url: params.url.clone(),
         wait_until: params.wait_until.map(Into::into),
+        include_snapshot: None,
     })
 }
 
