@@ -3703,6 +3703,13 @@
             "null"
           ]
         },
+        "includeSnapshot": {
+          "description": "When `true`, captures a compact inline snapshot after claiming and waiting for initial load.\nRejected with `INVALID_PARAMS` when `claim == Some(false)`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "url": {
           "type": "string"
         },
@@ -3732,6 +3739,35 @@
               "type": "null"
             }
           ]
+        },
+        "snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SnapshotOutput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional compact inline snapshot captured when `includeSnapshot` is `true` and the tab was claimed.\nMutually exclusive with `snapshot_skipped_reason`; all three snapshot fields are absent when unrequested."
+        },
+        "snapshotSettled": {
+          "description": "Whether the DOM quieted within the bounded settle window for `snapshot` (`false` = did not quiet or settle skipped).\nPresent only when `snapshot` is `Some`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "snapshotSkippedReason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SnapshotSkipReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Reason the requested inline snapshot was skipped. Mutually exclusive with `snapshot` and `snapshot_settled`."
         },
         "tab": {
           "$ref": "#/$defs/TabSummary"

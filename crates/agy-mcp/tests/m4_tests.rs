@@ -662,6 +662,9 @@ async fn m4_tools_schemas_descriptions_and_all_13_approval_continuations() {
                                         TabOpenOutput {
                                             tab: make_tab(10),
                                             lease: None,
+                                            snapshot: None,
+                                            snapshot_settled: None,
+                                            snapshot_skipped_reason: None,
                                         },
                                     )),
                                 },

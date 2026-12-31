@@ -256,4 +256,160 @@ describe("m4-gate", () => {
     const allowed = await allowGate.checkOrConsume(makeCheckInput());
     expect(allowed).toEqual({ ok: true, approvalConsumed: false });
   });
+
+  it("invokes resolveLazyHumanLabel only on grant creation and consumption, never on allow or deny", async () => {
+    const { settingsStore, policyEngine, approvalStore } = await setup();
+
+    const makeTarget = () => [
+      {
+        frameId: "frame_1",
+        sessionId: null,
+        sessionIncarnation: null,
+        childDocRevision: 0,
+        backendNodeId: 42,
+        ancestorFrameDeps: [],
+        sensitive: false,
+        origin: "https://example.com",
+      },
+    ];
+
+    // 1. Allow decision in autonomous mode: MUST NOT call resolveLazyHumanLabel.
+    await settingsStore.update({ autonomyMode: "autonomous" });
+    let calls = 0;
+    const allowGate = createM4Gate({
+      profileId: "prof_1",
+      browserSessionId: "bsess_1",
+      requester: { clientSessionId: "client_1" },
+      policyEngine,
+      approvalStore,
+    });
+    const allowRes = await allowGate.checkOrConsume(
+      makeCheckInput({
+        resolvedTargets: makeTarget(),
+        resolveLazyHumanLabel: async () => {
+          calls++;
+          return "Should not run";
+        },
+      }),
+    );
+    expect(allowRes).toEqual({ ok: true, approvalConsumed: false });
+    expect(calls).toBe(0);
+
+    // 2. Deny decision (paused): MUST NOT call resolveLazyHumanLabel.
+    await settingsStore.update({ autonomyMode: "confirm_sensitive" });
+    policyEngine.setPaused(true, "operator");
+    const denyRes = await allowGate.checkOrConsume(
+      makeCheckInput({
+        resolvedTargets: makeTarget(),
+        resolveLazyHumanLabel: async () => {
+          calls++;
+          return "Should not run";
+        },
+      }),
+    );
+    expect(denyRes.ok).toBe(false);
+    expect(calls).toBe(0);
+    policyEngine.setPaused(false);
+
+    // 3. Thrown error from resolveLazyHumanLabel propagates without publishing a partial grant.
+    const throwGate = createM4Gate({
+      profileId: "prof_1",
+      browserSessionId: "bsess_1",
+      requester: { clientSessionId: "client_1" },
+      policyEngine,
+      approvalStore,
+    });
+    await expect(
+      throwGate.checkOrConsume(
+        makeCheckInput({
+          resolvedTargets: makeTarget(),
+          resolveLazyHumanLabel: async () => {
+            throw new Error("label lookup failed");
+          },
+        }),
+      ),
+    ).rejects.toThrow("label lookup failed");
+    expect(approvalStore.listPendingForClient("client_1")).toHaveLength(0);
+
+    // 4. Grant creation calls resolveLazyHumanLabel once and binds the resolved label.
+    let createCalls = 0;
+    const pending = await throwGate.checkOrConsume(
+      makeCheckInput({
+        resolvedTargets: makeTarget(),
+        resolveLazyHumanLabel: async () => {
+          createCalls++;
+          return "Submit form";
+        },
+      }),
+    );
+    expect(pending.ok).toBe(false);
+    if (pending.ok) return;
+    expect(createCalls).toBe(1);
+    const { approvalId, operationId } = pending.error.details as {
+      approvalId: string;
+      operationId: string;
+    };
+    await approvalStore.approve(approvalId);
+
+    // 5. Grant consumption with a mismatched label MUST fail binding validation.
+    let mismatchCalls = 0;
+    const replayGate = createM4Gate({
+      profileId: "prof_1",
+      browserSessionId: "bsess_1",
+      requester: { clientSessionId: "client_1" },
+      approvalContinuation: { approvalId, operationId },
+      policyEngine,
+      approvalStore,
+    });
+    const mismatchRes = await replayGate.checkOrConsume(
+      makeCheckInput({
+        resolvedTargets: makeTarget(),
+        resolveLazyHumanLabel: async () => {
+          mismatchCalls++;
+          return "Delete account";
+        },
+      }),
+    );
+    expect(mismatchCalls).toBe(1);
+    expect(mismatchRes.ok).toBe(false);
+    if (!mismatchRes.ok) {
+      expect(mismatchRes.error.code).toBe("APPROVAL_INVALIDATED");
+    }
+
+    // 6. Fresh grant creation and consumption with the matching label succeeds and consumes the grant.
+    const pending2 = await throwGate.checkOrConsume(
+      makeCheckInput({
+        resolvedTargets: makeTarget(),
+        resolveLazyHumanLabel: async () => "Submit form",
+      }),
+    );
+    expect(pending2.ok).toBe(false);
+    if (pending2.ok) return;
+    const { approvalId: approvalId2, operationId: operationId2 } = pending2.error.details as {
+      approvalId: string;
+      operationId: string;
+    };
+    await approvalStore.approve(approvalId2);
+
+    let consumeCalls = 0;
+    const replayGate2 = createM4Gate({
+      profileId: "prof_1",
+      browserSessionId: "bsess_1",
+      requester: { clientSessionId: "client_1" },
+      approvalContinuation: { approvalId: approvalId2, operationId: operationId2 },
+      policyEngine,
+      approvalStore,
+    });
+    const okRes = await replayGate2.checkOrConsume(
+      makeCheckInput({
+        resolvedTargets: makeTarget(),
+        resolveLazyHumanLabel: async () => {
+          consumeCalls++;
+          return "Submit form";
+        },
+      }),
+    );
+    expect(consumeCalls).toBe(1);
+    expect(okRes).toEqual({ ok: true, approvalConsumed: true });
+  });
 });

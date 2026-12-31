@@ -494,6 +494,9 @@ async fn all_nine_tools_round_trip_single_discover_and_strip_resume_credential()
                                             tab_id: 42,
                                             resume_credential: Some(open_cred.clone()),
                                         }),
+                                        snapshot: None,
+                                        snapshot_settled: None,
+                                        snapshot_skipped_reason: None,
                                     })
                                 }
                                 CommandRequest::BrowserTabClaim(inp) => {
@@ -1281,6 +1284,9 @@ async fn resume_credential_rotation_and_stale_pool_eviction_on_host_restart() {
                                     tab_id: 1,
                                     resume_credential: Some(cred_v1.clone()),
                                 }),
+                                snapshot: None,
+                                snapshot_settled: None,
+                                snapshot_skipped_reason: None,
                             })),
                         },
                     });
@@ -1372,6 +1378,7 @@ async fn resume_credential_rotation_and_stale_pool_eviction_on_host_restart() {
                 active: None,
                 claim: Some(true),
                 window_id: None,
+                include_snapshot: None,
             }),
             CancellationToken::new(),
         )
@@ -1453,6 +1460,9 @@ async fn cancel_mid_handshake_still_commits_rotated_credentials() {
                                     tab_id: 9,
                                     resume_credential: Some(c1_h.clone()),
                                 }),
+                                snapshot: None,
+                                snapshot_settled: None,
+                                snapshot_skipped_reason: None,
                             })),
                         },
                     });
@@ -1535,6 +1545,7 @@ async fn cancel_mid_handshake_still_commits_rotated_credentials() {
             active: None,
             claim: Some(true),
             window_id: None,
+            include_snapshot: None,
         }),
         CancellationToken::new(),
     )
@@ -1747,6 +1758,7 @@ async fn cancelled_queued_request_is_suppressed_before_write() {
                 active: None,
                 claim: Some(true),
                 window_id: None,
+                include_snapshot: None,
             }),
             ct2,
         )
@@ -2112,6 +2124,7 @@ async fn cancellation_token_emits_cancel_envelope() {
                 active: None,
                 claim: None,
                 window_id: None,
+                include_snapshot: None,
             }),
             ct,
         )
@@ -2156,6 +2169,7 @@ async fn mutating_command_never_auto_retries_and_preserves_unknown_outcome() {
                 active: None,
                 claim: Some(true),
                 window_id: None,
+                include_snapshot: None,
             }),
             CancellationToken::new(),
         )
@@ -3692,6 +3706,135 @@ async fn browser_navigate_enforces_8mib_mcp_output_budget() {
                 "tabId": 1,
                 "session": "sess_1",
                 "action": "reload",
+                "includeSnapshot": true
+            }),
+        )
+        .await;
+    assert_eq!(res["isError"], true);
+    let err = parse_first_text_json(&res);
+    assert_eq!(err["code"], "PAYLOAD_TOO_LARGE");
+    assert_eq!(err["outcome"], "completed");
+
+    client.close(task).await;
+}
+
+#[test]
+fn build_tab_open_input_normalizes_include_snapshot_and_rejects_unclaimed_snapshot() {
+    use agy_mcp::tools::{BrowserTabOpenParams, build_tab_open_input};
+
+    let omitted = BrowserTabOpenParams {
+        url: "https://example.com".to_owned(),
+        profile_id: None,
+        active: None,
+        claim: None,
+        window_id: None,
+        include_snapshot: None,
+        approval_continuation: None,
+    };
+    assert_eq!(
+        build_tab_open_input(&omitted).unwrap().include_snapshot,
+        None
+    );
+
+    let false_flag = BrowserTabOpenParams {
+        include_snapshot: Some(false),
+        ..omitted.clone()
+    };
+    assert_eq!(
+        build_tab_open_input(&false_flag).unwrap().include_snapshot,
+        None
+    );
+
+    let true_flag = BrowserTabOpenParams {
+        include_snapshot: Some(true),
+        ..omitted.clone()
+    };
+    assert_eq!(
+        build_tab_open_input(&true_flag).unwrap().include_snapshot,
+        Some(true)
+    );
+
+    let rejected = BrowserTabOpenParams {
+        claim: Some(false),
+        include_snapshot: Some(true),
+        ..omitted
+    };
+    let err = build_tab_open_input(&rejected).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    assert!(err.message.contains("includeSnapshot=true"));
+    assert!(err.message.contains("claim=false"));
+}
+
+#[tokio::test]
+async fn browser_tab_open_enforces_mcp_output_budget_with_completed_outcome() {
+    let profile = make_profile("prof_open_big", "bsess_open_big", None);
+    let backend = Arc::new(MockBackend::new(vec![profile]));
+    backend
+        .set_handler("prof_open_big", |mut stream| async move {
+            while let Ok(Some(env)) =
+                read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+            {
+                if let Envelope::Request(req) = env {
+                    let body = ResponseBody::Ok {
+                        result: Box::new(CommandResponse::BrowserTabOpen(TabOpenOutput {
+                            tab: make_tab_summary(55, "https://example.com"),
+                            lease: Some(SessionLeaseInfo {
+                                session_handle: SessionHandle::new("sess_55").unwrap(),
+                                profile_id: ProfileId::new("prof_open_big").unwrap(),
+                                browser_session_id: BrowserSessionId::new("bsess_open_big")
+                                    .unwrap(),
+                                lease_generation: LeaseGeneration::from_u64(1),
+                                attachment_generation: Some(AttachmentGeneration::from_u64(1)),
+                                document_generation: Some(DocumentGeneration::from_u64(1)),
+                                tab_id: 55,
+                                resume_credential: Some("a".repeat(64)),
+                            }),
+                            snapshot: Some(Box::new(SnapshotOutput {
+                                tab_id: 55,
+                                document_generation: DocumentGeneration::from_u64(1),
+                                attachment_generation: AttachmentGeneration::from_u64(1),
+                                url: "https://example.com".to_owned(),
+                                url_truncated: false,
+                                title: "Big".to_owned(),
+                                title_truncated: false,
+                                truncated: false,
+                                node_count: 1,
+                                content: UntrustedPageContent {
+                                    origin: "https://example.com".to_owned(),
+                                    boundary: "agy-untrusted-0123456789abcdef".to_owned(),
+                                    content: "x".repeat(9 * 1024 * 1024),
+                                },
+                                refs: vec![],
+                            })),
+                            snapshot_settled: Some(true),
+                            snapshot_skipped_reason: None,
+                        })),
+                    };
+                    write_frame_async(
+                        &mut stream,
+                        &Envelope::Response(ResponseEnvelope {
+                            v: 1,
+                            id: req.id,
+                            body,
+                        }),
+                        MAX_IPC_FRAME_BYTES,
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        })
+        .await;
+
+    let pool = Arc::new(ClientPool::new(backend));
+    let server = McpServer::new(pool);
+    let (mut client, task) = JsonRpcClient::connect(server).await;
+
+    let res = client
+        .call_tool(
+            "browser_tab_open",
+            serde_json::json!({
+                "url": "https://example.com",
                 "includeSnapshot": true
             }),
         )

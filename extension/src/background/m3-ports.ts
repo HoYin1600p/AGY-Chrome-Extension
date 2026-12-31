@@ -277,7 +277,8 @@ export interface StrictViewportMetrics {
   readonly viewportHeight: number;
   readonly pageX: number;
   readonly pageY: number;
-  readonly devicePixelRatio: number;
+  /** Optional; mutation targeting no longer requires DPR. */
+  readonly devicePixelRatio?: number;
   readonly zoom: number;
 }
 
@@ -569,6 +570,7 @@ export interface ActionTargetResolverPort {
   ): PinnedRefIdentity;
   isFrameAndAncestorsAllowedById(tabId: number, frameId: string): boolean;
   hasFrameTree?(tabId: number): boolean;
+  hasPublishedRefsForDoc?(tabId: number, docGen: DocumentGeneration): boolean;
   markUnprepared?(tabId: number): void;
   getRootFrameId?(tabId: number): string | undefined;
   getTabNavRevision?(tabId: number): number;

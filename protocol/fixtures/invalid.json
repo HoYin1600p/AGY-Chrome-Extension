@@ -884,5 +884,69 @@
       },
       "tool": "browser_click"
     }
+  },
+  {
+    "id": "tab_open_include_snapshot_non_boolean",
+    "reason": "TabOpenInput.includeSnapshot must be a boolean",
+    "schema": "commands.input",
+    "value": {
+      "params": {
+        "includeSnapshot": "yes",
+        "url": "https://example.com/start"
+      },
+      "tool": "browser_tab_open"
+    }
+  },
+  {
+    "id": "tab_open_snapshot_settled_non_boolean",
+    "reason": "TabOpenOutput.snapshotSettled must be a boolean",
+    "schema": "commands.output",
+    "value": {
+      "data": {
+        "snapshotSettled": "yes",
+        "tab": {
+          "active": true,
+          "controlled": true,
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "tabId": 43,
+          "title": "Start",
+          "titleTruncated": false,
+          "url": "https://example.com/start",
+          "urlTruncated": false,
+          "windowId": 1
+        }
+      },
+      "tool": "browser_tab_open"
+    }
+  },
+  {
+    "id": "tab_open_snapshot_skipped_reason_invalid",
+    "reason": "TabOpenOutput.snapshotSkippedReason must be a valid SnapshotSkipReason variant",
+    "schema": "commands.output",
+    "value": {
+      "data": {
+        "snapshotSkippedReason": "unknown_reason",
+        "tab": {
+          "active": true,
+          "controlled": true,
+          "runtimeState": {
+            "attachment": "attached",
+            "execution": "idle",
+            "humanAuthority": "active"
+          },
+          "tabId": 44,
+          "title": "Slow",
+          "titleTruncated": false,
+          "url": "https://example.com/slow",
+          "urlTruncated": false,
+          "windowId": 1
+        }
+      },
+      "tool": "browser_tab_open"
+    }
   }
 ]

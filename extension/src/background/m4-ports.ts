@@ -474,6 +474,12 @@ export interface M4GateCheckInput {
   >;
   readonly redactedSummary: string;
   readonly dialogGeneration?: DialogGeneration;
+  /**
+   * Optional lazy resolver for the recipient approval label. Invoked ONLY when
+   * creating a pending approval grant or consuming an existing continuation,
+   * avoiding prediction drift between settings evaluation and grant creation.
+   */
+  readonly resolveLazyHumanLabel?: () => Promise<string | undefined>;
 }
 
 /** Request-scoped policy/approval gate bound into execution helpers. */

@@ -261,6 +261,9 @@ async fn vertical_slice_native_host_and_mcp_e2e() {
                                                 attachment_generation: None,
                                                 resume_credential: Some("c".repeat(64)),
                                             }),
+                                            snapshot: None,
+                                            snapshot_settled: None,
+                                            snapshot_skipped_reason: None,
                                         },
                                     )),
                                 }

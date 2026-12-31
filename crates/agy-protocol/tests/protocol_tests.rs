@@ -1421,3 +1421,146 @@ fn snapshot_skip_reason_inline_snapshot_and_compact_round_trip() {
         delta_plain
     );
 }
+
+#[test]
+fn tab_open_inline_snapshot_and_three_state_output_round_trip() {
+    assert_eq!(CommandName::ALL.len(), 23);
+
+    // TabOpenInput omits includeSnapshot when None, preserves Some(false) and Some(true).
+    let input_none = TabOpenInput {
+        url: "https://example.com/start".to_owned(),
+        active: None,
+        claim: Some(true),
+        window_id: None,
+        include_snapshot: None,
+    };
+    let none_val = serde_json::to_value(&input_none).unwrap();
+    assert!(none_val.get("includeSnapshot").is_none());
+    assert_eq!(
+        serde_json::from_value::<TabOpenInput>(none_val).unwrap(),
+        input_none
+    );
+
+    let input_false = TabOpenInput {
+        include_snapshot: Some(false),
+        ..input_none.clone()
+    };
+    let false_val = serde_json::to_value(&input_false).unwrap();
+    assert_eq!(false_val["includeSnapshot"], serde_json::json!(false));
+    assert_eq!(
+        serde_json::from_value::<TabOpenInput>(false_val).unwrap(),
+        input_false
+    );
+
+    let input_true = TabOpenInput {
+        include_snapshot: Some(true),
+        ..input_none
+    };
+    let true_val = serde_json::to_value(&input_true).unwrap();
+    assert_eq!(true_val["includeSnapshot"], serde_json::json!(true));
+    assert_eq!(
+        serde_json::from_value::<TabOpenInput>(true_val).unwrap(),
+        input_true
+    );
+
+    let tab = TabSummary {
+        tab_id: 43,
+        window_id: 1,
+        url: "https://example.com/start".to_owned(),
+        url_truncated: false,
+        title: "Start".to_owned(),
+        title_truncated: false,
+        active: true,
+        controlled: true,
+        runtime_state: TabRuntimeState {
+            attachment: AttachmentState::Attached,
+            human_authority: HumanAuthorityState::Active,
+            execution: ExecutionState::Idle,
+            active_dialog_generation: None,
+        },
+        lease_generation: Some(LeaseGeneration::from_u64(4)),
+        group_id: None,
+        fav_icon_url: None,
+    };
+    let lease = SessionLeaseInfo {
+        session_handle: SessionHandle::new("sess_01").unwrap(),
+        profile_id: ProfileId::new("default").unwrap(),
+        browser_session_id: BrowserSessionId::new("bsess_01").unwrap(),
+        lease_generation: LeaseGeneration::from_u64(4),
+        attachment_generation: Some(AttachmentGeneration::from_u64(1)),
+        document_generation: Some(DocumentGeneration::from_u64(1)),
+        tab_id: 43,
+        resume_credential: None,
+    };
+    let inline_snap = SnapshotOutput {
+        tab_id: 43,
+        document_generation: DocumentGeneration::from_u64(1),
+        attachment_generation: AttachmentGeneration::from_u64(1),
+        url: "https://example.com/start".to_owned(),
+        url_truncated: false,
+        title: "Start".to_owned(),
+        title_truncated: false,
+        truncated: false,
+        node_count: 1,
+        content: UntrustedPageContent {
+            origin: "https://example.com".to_owned(),
+            boundary: "untrusted_tab_open_01".to_owned(),
+            content: "[@e1] button \"Begin\"".to_owned(),
+        },
+        refs: vec![],
+    };
+
+    // State 1: Unrequested (all three fields omitted).
+    let out_plain = TabOpenOutput {
+        tab: tab.clone(),
+        lease: Some(lease.clone()),
+        snapshot: None,
+        snapshot_settled: None,
+        snapshot_skipped_reason: None,
+    };
+    let plain_val = serde_json::to_value(&out_plain).unwrap();
+    assert!(plain_val.get("snapshot").is_none());
+    assert!(plain_val.get("snapshotSettled").is_none());
+    assert!(plain_val.get("snapshotSkippedReason").is_none());
+    assert_eq!(
+        serde_json::from_value::<TabOpenOutput>(plain_val).unwrap(),
+        out_plain
+    );
+
+    // State 2: Captured (snapshot + snapshotSettled present, reason omitted).
+    let out_snap = TabOpenOutput {
+        tab: tab.clone(),
+        lease: Some(lease.clone()),
+        snapshot: Some(Box::new(inline_snap)),
+        snapshot_settled: Some(true),
+        snapshot_skipped_reason: None,
+    };
+    let snap_val = serde_json::to_value(&out_snap).unwrap();
+    assert_eq!(snap_val["snapshot"]["refs"], serde_json::json!([]));
+    assert_eq!(snap_val["snapshotSettled"], serde_json::json!(true));
+    assert!(snap_val.get("snapshotSkippedReason").is_none());
+    assert_eq!(
+        serde_json::from_value::<TabOpenOutput>(snap_val).unwrap(),
+        out_snap
+    );
+
+    // State 3: Skipped (snapshotSkippedReason present, snapshot & snapshotSettled omitted).
+    let out_skip = TabOpenOutput {
+        tab,
+        lease: Some(lease),
+        snapshot: None,
+        snapshot_settled: None,
+        snapshot_skipped_reason: Some(SnapshotSkipReason::NavigationPending),
+    };
+    let skip_val = serde_json::to_value(&out_skip).unwrap();
+    assert!(skip_val.get("snapshot").is_none());
+    assert!(skip_val.get("snapshotSettled").is_none());
+    assert_eq!(
+        skip_val["snapshotSkippedReason"],
+        serde_json::json!("navigation_pending")
+    );
+    assert_eq!(
+        serde_json::from_value::<TabOpenOutput>(skip_val).unwrap(),
+        out_skip
+    );
+}

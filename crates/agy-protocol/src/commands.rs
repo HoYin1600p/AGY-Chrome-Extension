@@ -542,6 +542,10 @@ pub struct TabOpenInput {
     pub claim: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_id: Option<u32>,
+    /// When `true`, captures a compact inline snapshot after claiming and waiting for initial load.
+    /// Rejected with `INVALID_PARAMS` when `claim == Some(false)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snapshot: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -551,6 +555,17 @@ pub struct TabOpenOutput {
     pub tab: TabSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<SessionLeaseInfo>,
+    /// Optional compact inline snapshot captured when `includeSnapshot` is `true` and the tab was claimed.
+    /// Mutually exclusive with `snapshot_skipped_reason`; all three snapshot fields are absent when unrequested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Box<SnapshotOutput>>,
+    /// Whether the DOM quieted within the bounded settle window for `snapshot` (`false` = did not quiet or settle skipped).
+    /// Present only when `snapshot` is `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_settled: Option<bool>,
+    /// Reason the requested inline snapshot was skipped. Mutually exclusive with `snapshot` and `snapshot_settled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_skipped_reason: Option<SnapshotSkipReason>,
 }
 
 // ---------------------------------------------------------------------------

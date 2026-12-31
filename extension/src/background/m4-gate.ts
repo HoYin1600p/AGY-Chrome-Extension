@@ -108,6 +108,7 @@ function buildBindingTuple(
   options: CreateM4GateOptions,
   clientSessionId: string,
   input: M4GateCheckInput,
+  lazyLabel?: string,
 ): ApprovalBindingTuple {
   return {
     profileId: options.profileId,
@@ -122,8 +123,11 @@ function buildBindingTuple(
     origins: [...input.targetOrigins],
     commandName: input.commandName,
     normalizedParamsHash: input.normalizedParamsHash,
-    resolvedTargets: input.resolvedTargets.map((t) => ({
+    resolvedTargets: input.resolvedTargets.map((t, idx) => ({
       ...t,
+      ...(idx === 0 && lazyLabel !== undefined && t.label === undefined
+        ? { label: lazyLabel }
+        : {}),
       ancestorFrameDeps: t.ancestorFrameDeps.map((d) => ({ ...d })),
     })),
     policyRev: options.policyEngine.getPolicyRevision(),
@@ -213,7 +217,10 @@ export function createM4Gate(options: CreateM4GateOptions): M4GatePort {
         if (!requester.clientSessionId) {
           return { ok: false, error: missingRequesterError() };
         }
-        const binding = buildBindingTuple(options, requester.clientSessionId, input);
+        const lazyLabel = input.resolveLazyHumanLabel
+          ? await input.resolveLazyHumanLabel()
+          : undefined;
+        const binding = buildBindingTuple(options, requester.clientSessionId, input, lazyLabel);
         const consumed = await options.approvalStore.consume({
           continuation,
           binding,
@@ -233,7 +240,10 @@ export function createM4Gate(options: CreateM4GateOptions): M4GatePort {
       if (!requester.clientSessionId) {
         return { ok: false, error: missingRequesterError() };
       }
-      const binding = buildBindingTuple(options, requester.clientSessionId, input);
+      const lazyLabel = input.resolveLazyHumanLabel
+        ? await input.resolveLazyHumanLabel()
+        : undefined;
+      const binding = buildBindingTuple(options, requester.clientSessionId, input, lazyLabel);
       const approvalStoreWithEpoch: ApprovalStoreWithAuthorityEpoch = options.approvalStore;
       const grant = await approvalStoreWithEpoch.createGrant({
         context: input.context,

@@ -102,7 +102,7 @@ impl McpServer {
     /// Open a browser tab to the specified URL (use `"about:blank"` for a blank tab).
     #[tool(
         name = "browser_tab_open",
-        description = "Open a new Chrome tab to the specified URL (use 'about:blank' for a blank tab) and optionally claim a control lease."
+        description = "Open a new Chrome tab to the specified URL (use 'about:blank' for a blank tab) and optionally claim a control lease. Set includeSnapshot to true (cannot be combined with claim: false) to return a compact inline snapshot within the 8 MiB MCP output budget."
     )]
     pub async fn browser_tab_open(
         &self,
@@ -123,7 +123,7 @@ impl McpServer {
                     if let Some(ref mut lease) = output.lease {
                         lease.resume_credential = None;
                     }
-                    json_success_result(&output)
+                    to_json_call_result(&output)
                 }
                 other => unexpected_response("browser_tab_open", &other),
             },
@@ -199,7 +199,7 @@ impl McpServer {
     /// Capture an accessibility and DOM snapshot of a controlled tab.
     #[tool(
         name = "browser_snapshot",
-        description = "Capture an accessibility and DOM snapshot of a controlled Chrome tab with fenced @eN element references and untrusted content provenance metadata. Set compact to true to omit redundant refs entries (emitting refs: []) and skip unused box measurements."
+        description = "Capture an accessibility and DOM snapshot of a controlled Chrome tab with fenced @eN element references and untrusted content provenance metadata. Set compact to true to omit redundant refs entries (emitting refs: []) and skip unused box measurements. Prefer compact: true (and interactiveOnly: true on prose-heavy pages) to keep output inline under 10 KiB."
     )]
     pub async fn browser_snapshot(
         &self,
