@@ -8,6 +8,7 @@ import type {
   SnapshotOutput,
 } from "../shared/generated/protocol.js";
 import type { AttachmentUserToken } from "./m3-ports.js";
+import { validateOptionalBoolean } from "./post-action-snapshot-validate.js";
 import { ensureAttachedForRead, withReadSession } from "./read-handlers-attach.js";
 import {
   assertLeaseCurrent,
@@ -44,6 +45,7 @@ export async function handleSnapshot(
   params: SnapshotInput,
   signal: AbortSignal,
 ): Promise<SnapshotOutput> {
+  validateOptionalBoolean(params.compact, "compact");
   const snapshot = await withReadSession(
     deps,
     env,

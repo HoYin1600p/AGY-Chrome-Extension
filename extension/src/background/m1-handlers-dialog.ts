@@ -13,7 +13,11 @@ import { buildActionDelta } from "./action-delta.js";
 import type { RequesterContext } from "./m3-ports.js";
 import { type LeaseRecord, PolicyError, makeProtocolError } from "./min-policy.js";
 import { computeNormalizedParamsHash } from "./policy-engine.js";
-import { DIALOG_LANE_WAIT_MS, capturePostActionSnapshot } from "./post-action-snapshot.js";
+import {
+  DIALOG_LANE_WAIT_MS,
+  INLINE_SNAPSHOT_PLACEHOLDER_ID,
+  capturePostActionSnapshot,
+} from "./post-action-snapshot.js";
 import { normalizeIncludeSnapshot, validateOptionalBoolean } from "./post-action-snapshot-validate.js";
 import { buildTabSummary, getDisplayTabUrl, validateTabUrls } from "./tab-handlers.js";
 import {
@@ -177,7 +181,7 @@ export async function handleDialogCommand(
 
   // Re-check requester authorization after awaiting metadata fetch so follow-up
   // dialog disclosure always matches current lease/origin policy.
-  const followUpDialog = deps.dialogCoordinator.getDialogInfoForRequester(
+  let followUpDialog = deps.dialogCoordinator.getDialogInfoForRequester(
     params.tabId,
     requester,
   );
@@ -205,6 +209,9 @@ export async function handleDialogCommand(
           lifecycleTracker: deps.lifecycleTracker,
           scheduler: deps.tabScheduler,
           isPaused: deps.isEffectivelyPaused,
+          isHandoffBlocked: deps.humanHandoff
+            ? (tId) => deps.humanHandoff!.isAdmissionBlocked(tId)
+            : undefined,
           getTabAuthorityRevision: deps.humanHandoff
             ? (tId) => deps.humanHandoff!.getTabAuthorityRevision(tId)
             : undefined,
@@ -223,6 +230,23 @@ export async function handleDialogCommand(
         runtimeState: buildTabRuntimeState(deps, params.tabId),
         acquireNormalLane: true,
         laneWaitMs: DIALOG_LANE_WAIT_MS,
+        estimateCandidateResponse: (candidateDelta) => ({
+          v: 1,
+          kind: "response",
+          id: INLINE_SNAPSHOT_PLACEHOLDER_ID,
+          body: {
+            status: "ok",
+            result: {
+              tool: "browser_dialog",
+              data: {
+                tabId: params.tabId,
+                dialogGeneration: result.dialogGeneration,
+                handled: result.handled,
+                delta: candidateDelta,
+              },
+            },
+          },
+        }),
       });
       if ("snapshot" in outcome) {
         snapshot = outcome.snapshot;
@@ -230,6 +254,10 @@ export async function handleDialogCommand(
       } else {
         snapshotSkippedReason = outcome.snapshotSkippedReason;
       }
+      followUpDialog = deps.dialogCoordinator.getDialogInfoForRequester(
+        params.tabId,
+        requester,
+      );
     } else {
       snapshotSkippedReason = "capture_failed";
     }

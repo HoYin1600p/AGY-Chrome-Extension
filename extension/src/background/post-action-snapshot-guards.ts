@@ -29,12 +29,14 @@ export interface PostActionSnapshotDeps {
   readonly tabsApi?: TabsApiLike;
   readonly targetResolver: Pick<ActionTargetResolverPort, "captureSnapshot"> & {
     getTabNavRevision?(tabId: number): number;
+    getRootFrameId?(tabId: number): string | undefined;
   };
   readonly attachmentCoordinator: AttachmentCoordinatorPort;
   readonly dialogCoordinator: DialogCoordinatorPort;
   readonly lifecycleTracker?: LifecycleTrackerPort;
   readonly scheduler?: TabSchedulerPort;
   readonly isPaused?: () => boolean;
+  readonly isHandoffBlocked?: (tabId: number) => boolean;
   readonly getTabAuthorityRevision?: (tabId: number) => number;
   readonly now?: () => number;
   readonly redactor?: PostActionSnapshotRedactor;
@@ -80,8 +82,11 @@ export function checkIdentityFence(
   if (fence.isDialogOpened() || deps.dialogCoordinator.hasActiveDialog(fence.tabId)) {
     return "dialog_active";
   }
+  const humanAuthority = deps.scheduler?.getRuntimeStateSnapshot(fence.tabId)?.state?.humanAuthority;
   if (
     deps.isPaused?.() ||
+    (humanAuthority !== undefined && humanAuthority !== "active") ||
+    deps.isHandoffBlocked?.(fence.tabId) ||
     !isLeaseStillCurrent(deps.policy, fence.token) ||
     fence.ctx?.isTerminated() ||
     (fence.authorityRev !== undefined &&

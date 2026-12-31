@@ -2,6 +2,7 @@ import type { CdpPort } from "./debugger-transport.js";
 
 export const INLINE_SNAPSHOT_QUIET_MS = 100;
 export const INLINE_SNAPSHOT_MAX_SETTLE_MS = 450;
+const HOST_SETTLE_TIMEOUT_BUFFER_MS = 100;
 
 export interface PostActionSnapshotSettleConfig {
   readonly quietMs?: number;
@@ -16,14 +17,19 @@ export interface SettleDomOptions {
   readonly tabId: number;
   readonly cdp: CdpPort;
   readonly attachmentGeneration?: string;
+  readonly frameId?: string;
   readonly signal: AbortSignal;
   readonly remainingMs: number;
   readonly config?: PostActionSnapshotSettleConfig;
 }
 
+function clampFiniteMs(value: number, fallback: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback;
+}
+
 function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
-  const safeQuiet = Math.max(0, Math.floor(quietMs));
-  const safeMax = Math.max(0, Math.floor(maxSettleMs));
+  const safeQuiet = clampFiniteMs(quietMs, 0);
+  const safeMax = clampFiniteMs(maxSettleMs, 0);
   return `(function() {
   return new Promise(function(resolve) {
     var quietMs = ${safeQuiet};
@@ -71,43 +77,94 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
 }
 
 /**
- * Runs a single bounded root-frame `Runtime.evaluate` waiting for DOM
- * mutations to settle for `quietMs`, capped at `maxSettleMs` (and
- * `remainingMs`). Always disconnects the `MutationObserver` in cleanup and
- * never throws.
+ * Runs a single bounded root-frame `Runtime.evaluate` (preferring an isolated
+ * world when `frameId` is available) waiting for DOM mutations to settle for
+ * `quietMs`, capped at `maxSettleMs` (and `remainingMs`) with a host-side
+ * timer cap. Always disconnects the `MutationObserver` in cleanup and never
+ * throws.
  */
 export async function waitForDomQuiet(options: SettleDomOptions): Promise<SettleResult> {
-  const quietMs = options.config?.quietMs ?? INLINE_SNAPSHOT_QUIET_MS;
-  const maxConfigured = options.config?.maxSettleMs ?? INLINE_SNAPSHOT_MAX_SETTLE_MS;
-  const maxSettleMs = Math.min(maxConfigured, Math.max(0, options.remainingMs));
+  const quietMs = clampFiniteMs(
+    options.config?.quietMs ?? INLINE_SNAPSHOT_QUIET_MS,
+    INLINE_SNAPSHOT_QUIET_MS,
+  );
+  const maxConfigured = clampFiniteMs(
+    options.config?.maxSettleMs ?? INLINE_SNAPSHOT_MAX_SETTLE_MS,
+    0,
+  );
+  const safeRemainingMs = Number.isFinite(options.remainingMs)
+    ? Math.max(0, options.remainingMs)
+    : 0;
+  const maxSettleMs = Math.min(maxConfigured, safeRemainingMs);
 
   if (maxSettleMs <= 0 || options.signal.aborted) {
     return { settled: false };
   }
 
   let abortCleanup: (() => void) | undefined;
+  let hostTimer: ReturnType<typeof setTimeout> | undefined;
+  let hostTimedOut = false;
   try {
-    const evalPromise = options.cdp.sendCommand<{ result?: { value?: unknown } }>(
-      { tabId: options.tabId },
-      "Runtime.evaluate",
-      {
+    const runEval = async (): Promise<{ result?: { value?: unknown } } | null> => {
+      let contextId: number | undefined;
+      if (options.frameId) {
+        try {
+          const worldPromise = options.cdp.sendCommand<{ executionContextId?: number }>(
+            { tabId: options.tabId },
+            "Page.createIsolatedWorld",
+            { frameId: options.frameId, worldName: "agy-dom-settle" },
+            options.attachmentGeneration,
+            options.signal,
+          );
+          void worldPromise.catch(() => undefined);
+          const worldRes = await worldPromise;
+          if (typeof worldRes?.executionContextId === "number") {
+            contextId = worldRes.executionContextId;
+          }
+        } catch {
+          // Fall back to default world when isolated world creation is unsupported.
+        }
+      }
+      if (options.signal.aborted || hostTimedOut) {
+        return null;
+      }
+      const evalParams: Record<string, unknown> = {
         expression: buildQuietDomExpression(quietMs, maxSettleMs),
         awaitPromise: true,
         returnByValue: true,
-      },
-      options.attachmentGeneration,
-      options.signal,
-    );
+      };
+      if (contextId !== undefined) {
+        evalParams.contextId = contextId;
+      }
+      const evalPromise = options.cdp.sendCommand<{ result?: { value?: unknown } }>(
+        { tabId: options.tabId },
+        "Runtime.evaluate",
+        evalParams,
+        options.attachmentGeneration,
+        options.signal,
+      );
+      // Attach a swallow handler so late rejections after abort/timeout never leak unhandled.
+      void evalPromise.catch(() => undefined);
+      return await evalPromise;
+    };
+
+    const evalTask = runEval();
+    void evalTask.catch(() => undefined);
+
     const abortPromise = new Promise<null>((resolve) => {
       const onAbort = (): void => resolve(null);
       options.signal.addEventListener("abort", onAbort, { once: true });
       abortCleanup = () => options.signal.removeEventListener("abort", onAbort);
     });
-    // Attach a swallow handler so late rejections after abort never leak unhandled.
-    void evalPromise.catch(() => undefined);
+    const hostTimeoutPromise = new Promise<null>((resolve) => {
+      hostTimer = setTimeout(() => {
+        hostTimedOut = true;
+        resolve(null);
+      }, maxSettleMs + HOST_SETTLE_TIMEOUT_BUFFER_MS);
+    });
 
-    const outcome = await Promise.race([evalPromise, abortPromise]);
-    if (options.signal.aborted || outcome === null) {
+    const outcome = await Promise.race([evalTask, abortPromise, hostTimeoutPromise]);
+    if (options.signal.aborted || hostTimedOut || outcome === null) {
       return { settled: false };
     }
     const val = outcome?.result?.value as { settled?: unknown } | undefined;
@@ -115,6 +172,9 @@ export async function waitForDomQuiet(options: SettleDomOptions): Promise<Settle
   } catch {
     return { settled: false };
   } finally {
+    if (hostTimer !== undefined) {
+      clearTimeout(hostTimer);
+    }
     abortCleanup?.();
   }
 }

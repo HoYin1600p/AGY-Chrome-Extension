@@ -31,8 +31,16 @@ export const MAX_INLINE_SNAPSHOT_TIMEOUT_MS = 2_500;
 export const DIALOG_LANE_WAIT_MS = 400;
 export const WAIT_LANE_WAIT_MS = 250;
 
+export const INLINE_SNAPSHOT_PLACEHOLDER_ID = "00000000-0000-4000-8000-000000000000";
+
 const DEADLINE_RESERVE_MS = 500;
-const FOCUSED_REF_MARGIN_BYTES = 32;
+const FOCUSED_REF_MARGIN_BYTES = 64;
+
+export interface InlineSnapshotDeltaFields {
+  readonly snapshot?: SnapshotOutput;
+  readonly snapshotSettled?: boolean;
+  readonly snapshotSkippedReason?: SnapshotSkipReason;
+}
 
 export type PostActionSnapshotOutcome =
   | { readonly snapshot: SnapshotOutput; readonly snapshotSettled: boolean }
@@ -144,6 +152,9 @@ function makeDeadlineController(parentSignal: AbortSignal, remainingMs: number) 
     abort: (reason: Error) => {
       if (!controller.signal.aborted) controller.abort(reason);
     },
+    cancelTimer: () => {
+      clearTimeout(timer);
+    },
     dispose: () => {
       clearTimeout(timer);
       parentSignal.removeEventListener("abort", onParentAbort);
@@ -182,6 +193,7 @@ async function runCapturePipeline(
           tabId: input.tabId,
           cdp: fence.cdp,
           attachmentGeneration: fence.attachmentGen,
+          frameId: input.deps.targetResolver.getRootFrameId?.(input.tabId),
           signal: dl.signal,
           remainingMs: captureDeadlineAtMs - nowFn(),
           config: input.deps.snapshotSettleConfig,
@@ -219,6 +231,14 @@ async function runCapturePipeline(
       : await checkReadAuthorityFence(input.deps, fence);
     if (postCaptureReason !== null) {
       return { snapshotSkippedReason: postCaptureReason };
+    }
+    if (dl.signal.aborted || nowFn() >= captureDeadlineAtMs) {
+      return {
+        snapshotSkippedReason:
+          dl.didTimeout() || nowFn() >= captureDeadlineAtMs
+            ? "deadline_insufficient"
+            : "capture_failed",
+      };
     }
     if (captureRes.publish && !captureRes.publish()) {
       return { snapshotSkippedReason: "capture_failed" };
@@ -299,7 +319,7 @@ export async function capturePostActionSnapshot(
         acquireCtl.signal,
         async (laneCtx) => {
           entered = true;
-          acquireCtl.dispose();
+          acquireCtl.cancelTimer();
           const laneFence: BaselineFence = { ...fence, cdp: laneCtx.scopedCdp, ctx: laneCtx };
           return runCapturePipeline(input, laneFence, captureDeadlineAtMs, nowFn, laneCtx.signal);
         },
@@ -321,4 +341,47 @@ export async function capturePostActionSnapshot(
   } finally {
     unsubDialog();
   }
+}
+
+/**
+ * Normalizes a `PostActionSnapshotOutcome` into optional `ActionDelta` fields
+ * so callers avoid duplicating `"snapshot" in outcome` branching.
+ */
+export async function captureInlineSnapshotFields(
+  input: CapturePostActionSnapshotInput,
+): Promise<InlineSnapshotDeltaFields> {
+  const outcome = await capturePostActionSnapshot(input);
+  return "snapshot" in outcome
+    ? { snapshot: outcome.snapshot, snapshotSettled: outcome.snapshotSettled }
+    : { snapshotSkippedReason: outcome.snapshotSkippedReason };
+}
+
+/**
+ * Runs `captureInlineSnapshotFields` only when `includeSnapshot` is enabled,
+ * passing through the caller's post-action delta context.
+ */
+export async function captureOptionalPostActionSnapshotFields(
+  enabled: boolean,
+  input: CapturePostActionSnapshotInput,
+): Promise<InlineSnapshotDeltaFields> {
+  if (!enabled) {
+    return {};
+  }
+  return captureInlineSnapshotFields(input);
+}
+
+/**
+ * Normalizes tab execution state to `"idle"` for confirmed/completed actions
+ * when no dialog is active so response budgets and final deltas agree.
+ */
+export function resolvePostActionRuntimeState(
+  rawState: TabRuntimeState,
+  phase: string,
+  hasDialog: boolean,
+): TabRuntimeState {
+  return (phase === "confirmed" || phase === "completed") &&
+    !hasDialog &&
+    rawState.execution === "executing"
+    ? { ...rawState, execution: "idle" }
+    : rawState;
 }

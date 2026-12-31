@@ -4713,7 +4713,6 @@ export class TargetResolver implements ActionTargetResolverPort {
       const startNavRev = this.getTabNavRevision(tabId);
       const attachmentGeneration = await this.ensureTabPrepared(tabId, signal, cdp ? { cdp } : undefined);
       const state = this.getOrCreateState(tabId);
-      const startSnapshotPublishSeq = state.snapshotPublishSeq;
       const key = docKey(attachmentGeneration, documentGeneration);
 
       // Fast path for annotated screenshots: reuse existing cached refs without
@@ -4832,7 +4831,7 @@ export class TargetResolver implements ActionTargetResolverPort {
       const effectiveOrigin = snapshotTargetFrame.origin;
 
       const boundary = createUntrustedBoundary(this.randomHex);
-      const lines: Array<{ frameId: string; text: string; isNode: boolean }> = [];
+      const lines: Array<{ frameId: string; text: string; isNode: boolean; ref?: string }> = [];
       let refsMeta: SnapshotRefMeta[] = [];
       let visibleRefs: ElementRefEntry[] = [];
       const refMap = new Map<string, ElementRefEntry>();
@@ -4881,13 +4880,13 @@ export class TargetResolver implements ActionTargetResolverPort {
         return contentBytes + lineExtraBytes(text) <= effectiveContentByteLimit;
       };
 
-      const pushLine = (frameId: string, text: string, isNode = false): boolean => {
+      const pushLine = (frameId: string, text: string, isNode = false, ref?: string): boolean => {
         const extra = lineExtraBytes(text);
         if (contentBytes + extra > effectiveContentByteLimit) {
           byteBudgetExhausted = true;
           return false;
         }
-        lines.push({ frameId, text, isNode });
+        lines.push(ref !== undefined ? { frameId, text, isNode, ref } : { frameId, text, isNode });
         contentBytes += extra;
         return true;
       };
@@ -5179,8 +5178,9 @@ export class TargetResolver implements ActionTargetResolverPort {
                 return;
               }
 
+              let allocatedRef: string | null = null;
               if (assignRef) {
-                const allocatedRef = await addRefEntry(
+                allocatedRef = await addRefEntry(
                   {
                     role: lowerRole || role,
                     name,
@@ -5197,7 +5197,7 @@ export class TargetResolver implements ActionTargetResolverPort {
                   return;
                 }
               }
-              pushLine(frameId, lineText, true);
+              pushLine(frameId, lineText, true, allocatedRef ?? undefined);
               nodeCount += 1;
               if (isSensitiveNode) {
                 markSubtreeBackendIds(axNode);
@@ -5570,7 +5570,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           if (allocatedRef === null) {
             continue;
           }
-          pushLine(shadowNode.frameId, lineText, true);
+          pushLine(shadowNode.frameId, lineText, true, allocatedRef);
           nodeCount += 1;
         }
       };
@@ -5733,6 +5733,63 @@ export class TargetResolver implements ActionTargetResolverPort {
         }
       }
 
+      const buildFinalContent = (
+        lineItems: ReadonlyArray<{ text: string }>,
+      ): { content: SnapshotOutput["content"]; truncated: boolean } => {
+        const rawText = lineItems.map((entry) => entry.text).join("\n");
+        const redactedText = this.redactor ? this.redactor.redactText(rawText) : rawText;
+        const wrapped = wrapUntrustedContent(effectiveOrigin, redactedText, {
+          boundary,
+          maxBytes: MAX_SNAPSHOT_CONTENT_BYTES,
+        });
+        const content = this.redactor
+          ? this.redactor.redactUntrusted(wrapped.content)
+          : wrapped.content;
+        return { content, truncated: wrapped.truncated };
+      };
+
+      const escapedInnerBytes = (text: string): number =>
+        Math.max(0, utf8ByteLength(JSON.stringify(text)) - 2);
+
+      let finalized = buildFinalContent(finalLines);
+      if (
+        maxSerializedContentBytes !== null &&
+        finalLines.length > 0 &&
+        escapedInnerBytes(finalized.content.content) > maxSerializedContentBytes
+      ) {
+        byteBudgetExhausted = true;
+        let lo = 0;
+        let hi = finalLines.length;
+        while (lo < hi) {
+          const mid = Math.ceil((lo + hi) / 2);
+          const candidate = buildFinalContent(finalLines.slice(0, mid));
+          if (escapedInnerBytes(candidate.content.content) <= maxSerializedContentBytes) {
+            lo = mid;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        const droppedRefs = new Set<string>();
+        for (let i = lo; i < finalLines.length; i += 1) {
+          const ref = finalLines[i]?.ref;
+          if (ref !== undefined) {
+            droppedRefs.add(ref);
+          }
+        }
+        finalLines = finalLines.slice(0, lo);
+        if (droppedRefs.size > 0) {
+          refsMeta = refsMeta.filter((entry) => !droppedRefs.has(entry.ref));
+          visibleRefs = visibleRefs.filter((entry) => !droppedRefs.has(entry.ref));
+          for (const ref of droppedRefs) {
+            refMap.delete(ref);
+          }
+        }
+        nodeCount = finalLines.filter((entry) => entry.isNode).length;
+        finalized = buildFinalContent(finalLines);
+      }
+
+      const preparedSnapshotPublishSeq = state.snapshotPublishSeq;
+      const preparedFrameIdentityRev = state.frameIdentityRevision;
       let publish: (() => boolean) | undefined;
       if (deferPublish) {
         let published = false;
@@ -5746,7 +5803,8 @@ export class TargetResolver implements ActionTargetResolverPort {
             return false;
           }
           if (this.getTabNavRevision(tabId) !== startNavRev) return false;
-          if (state.snapshotPublishSeq !== startSnapshotPublishSeq) return false;
+          if (state.frameIdentityRevision !== preparedFrameIdentityRev) return false;
+          if (state.snapshotPublishSeq !== preparedSnapshotPublishSeq) return false;
           published = true;
           state.refsByDocKey.set(key, refMap);
           state.visibleRefListByDocKey.set(key, visibleRefs);
@@ -5763,22 +5821,8 @@ export class TargetResolver implements ActionTargetResolverPort {
       const rawTitleOut = this.redactor ? this.redactor.redactText(rootMeta.title) : rootMeta.title;
       const urlMeta = truncateMetadata(sanitizeOutgoingString(rawUrlOut));
       const titleMeta = truncateMetadata(sanitizeOutgoingString(rawTitleOut));
-      const rawContentText = finalLines.map((entry) => entry.text).join("\n");
-      const redactedContentText = this.redactor
-        ? this.redactor.redactText(rawContentText)
-        : rawContentText;
-      const wrapped = wrapUntrustedContent(
-        effectiveOrigin,
-        redactedContentText,
-        {
-          boundary,
-          maxBytes: MAX_SNAPSHOT_CONTENT_BYTES,
-        },
-      );
-      const finalContent = this.redactor
-        ? this.redactor.redactUntrusted(wrapped.content)
-        : wrapped.content;
-      const truncated = depthLimited || nodeBudgetExhausted || byteBudgetExhausted || wrapped.truncated;
+      const finalContent = finalized.content;
+      const truncated = depthLimited || nodeBudgetExhausted || byteBudgetExhausted || finalized.truncated;
 
       return {
         snapshot: {

@@ -10,7 +10,10 @@ import type { OperationContext } from "./m3-ports.js";
 import { type LeaseRecord, type OwnershipToken, PolicyError, makeProtocolError } from "./min-policy.js";
 import { createNavigationWait, validateWaitUntil } from "./navigation-wait.js";
 import { computeNormalizedParamsHash } from "./policy-engine.js";
-import { capturePostActionSnapshot } from "./post-action-snapshot.js";
+import {
+  INLINE_SNAPSHOT_PLACEHOLDER_ID,
+  capturePostActionSnapshot,
+} from "./post-action-snapshot.js";
 import { normalizeIncludeSnapshot, validateOptionalBoolean } from "./post-action-snapshot-validate.js";
 import { getDisplayTabUrl, validateTabUrls } from "./tab-handlers.js";
 import {
@@ -300,45 +303,60 @@ async function finalizeNavigateResult(
   let snapshotSettled: boolean | undefined;
   let snapshotSkippedReason: SnapshotSkipReason | undefined;
 
-  if (
-    normalizeIncludeSnapshot(params.includeSnapshot) &&
-    deps.attachmentCoordinator &&
-    deps.dialogCoordinator
-  ) {
-    const outcome = await capturePostActionSnapshot({
-      deps: {
-        policy: deps.policy,
-        tabsApi: deps.tabsApi,
-        targetResolver: deps.targetResolver,
-        attachmentCoordinator: deps.attachmentCoordinator,
-        dialogCoordinator: deps.dialogCoordinator,
-        lifecycleTracker: deps.lifecycleTracker,
-        scheduler: deps.tabScheduler,
-        isPaused: deps.isEffectivelyPaused,
-        getTabAuthorityRevision: deps.humanHandoff
-          ? (tId) => deps.humanHandoff!.getTabAuthorityRevision(tId)
-          : undefined,
-        now: deps.now,
-        redactor: deps.redactor,
-        cdp: deps.debuggerTransport,
-        snapshotSettleConfig: deps.snapshotSettleConfig,
-      },
-      tabId: params.tabId,
-      lease,
-      deadlineAtMs: deadlineAt,
-      signal: opSignal,
-      summary,
-      url: finalRawUrl,
-      title,
-      runtimeState,
-      skipSnapshotSettle: waitUntil !== "commit",
-      ctx,
-    });
-    if ("snapshot" in outcome) {
-      snapshot = outcome.snapshot;
-      snapshotSettled = outcome.snapshotSettled;
+  if (normalizeIncludeSnapshot(params.includeSnapshot)) {
+    if (deps.attachmentCoordinator && deps.dialogCoordinator) {
+      const outcome = await capturePostActionSnapshot({
+        deps: {
+          policy: deps.policy,
+          tabsApi: deps.tabsApi,
+          targetResolver: deps.targetResolver,
+          attachmentCoordinator: deps.attachmentCoordinator,
+          dialogCoordinator: deps.dialogCoordinator,
+          lifecycleTracker: deps.lifecycleTracker,
+          scheduler: deps.tabScheduler,
+          isPaused: deps.isEffectivelyPaused,
+          isHandoffBlocked: deps.humanHandoff
+            ? (tId) => deps.humanHandoff!.isAdmissionBlocked(tId)
+            : undefined,
+          getTabAuthorityRevision: deps.humanHandoff
+            ? (tId) => deps.humanHandoff!.getTabAuthorityRevision(tId)
+            : undefined,
+          now: deps.now,
+          redactor: deps.redactor,
+          cdp: deps.debuggerTransport,
+          snapshotSettleConfig: deps.snapshotSettleConfig,
+        },
+        tabId: params.tabId,
+        lease,
+        deadlineAtMs: deadlineAt,
+        signal: opSignal,
+        summary,
+        url: finalRawUrl,
+        title,
+        runtimeState,
+        skipSnapshotSettle: waitUntil !== "commit",
+        ctx,
+        estimateCandidateResponse: (candidateDelta) => ({
+          v: 1,
+          kind: "response",
+          id: INLINE_SNAPSHOT_PLACEHOLDER_ID,
+          body: {
+            status: "ok",
+            result: {
+              tool: "browser_navigate",
+              data: { tabId: params.tabId, delta: candidateDelta },
+            },
+          },
+        }),
+      });
+      if ("snapshot" in outcome) {
+        snapshot = outcome.snapshot;
+        snapshotSettled = outcome.snapshotSettled;
+      } else {
+        snapshotSkippedReason = outcome.snapshotSkippedReason;
+      }
     } else {
-      snapshotSkippedReason = outcome.snapshotSkippedReason;
+      snapshotSkippedReason = "capture_failed";
     }
   }
 

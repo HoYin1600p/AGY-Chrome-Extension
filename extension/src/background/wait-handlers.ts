@@ -8,7 +8,11 @@ import type {
 import { buildRequesterContext, readTabMetadataSafe, validateWaitInput } from "./action-dispatch.js";
 import type { RequestEnvelope, WaitHandlersPort } from "./m3-ports.js";
 import { type LeaseRecord, PolicyError } from "./min-policy.js";
-import { WAIT_LANE_WAIT_MS, capturePostActionSnapshot } from "./post-action-snapshot.js";
+import {
+  INLINE_SNAPSHOT_PLACEHOLDER_ID,
+  WAIT_LANE_WAIT_MS,
+  capturePostActionSnapshot,
+} from "./post-action-snapshot.js";
 import { normalizeIncludeSnapshot } from "./post-action-snapshot-validate.js";
 import { executeApprovalWait } from "./wait-handlers-approval.js";
 import {
@@ -185,7 +189,8 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
 
         if (wantsSnapshot) {
           const dialogActiveOutcome =
-            interruptedByDialog || (condition.kind === "dialog" && condition.active === true);
+            interruptedByDialog ||
+            (satisfied && condition.kind === "dialog" && condition.active === true);
           if (dialogActiveOutcome) {
             snapshotSkippedReason = "dialog_active";
           } else if (satisfied) {
@@ -217,6 +222,24 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
               skipSnapshotSettle: true,
               acquireNormalLane: true,
               laneWaitMs: WAIT_LANE_WAIT_MS,
+              estimateCandidateResponse: (candidateDelta) => ({
+                v: 1,
+                kind: "response",
+                id: INLINE_SNAPSHOT_PLACEHOLDER_ID,
+                body: {
+                  status: "ok",
+                  result: {
+                    tool: "browser_wait",
+                    data: {
+                      tabId,
+                      satisfied,
+                      elapsedMs,
+                      matchedValue,
+                      delta: candidateDelta,
+                    },
+                  },
+                },
+              }),
             });
             if ("snapshot" in outcome) {
               snapshot = outcome.snapshot;
@@ -263,6 +286,7 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
 
       try {
         if (condition.kind !== "dialog" && deps.dialogCoordinator.hasActiveDialog(tabId)) {
+          interruptedByDialog = true;
           return await makeResult(false, DIALOG_INTERRUPTED_SUMMARY);
         }
         if (signal.aborted) {

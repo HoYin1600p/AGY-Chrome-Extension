@@ -166,6 +166,20 @@ export async function prepareScreenshotAnnotations(
             phaseSignal,
           );
     visibleRefs = captured.visibleRefs;
+    if (
+      deps.targetResolver.refreshRefBoxes &&
+      visibleRefs.some((entry) => entry.boundingBox === undefined)
+    ) {
+      visibleRefs = await refreshRefBoxesWithPending(
+        deps.targetResolver.refreshRefBoxes.bind(deps.targetResolver),
+        lifecycle,
+        tabId,
+        startDocGen,
+        visibleRefs,
+        phaseSignal,
+        cdp,
+      );
+    }
   } else if (deps.targetResolver.refreshRefBoxes) {
     visibleRefs = await refreshRefBoxesWithPending(
       deps.targetResolver.refreshRefBoxes.bind(deps.targetResolver),
