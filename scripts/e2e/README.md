@@ -58,7 +58,7 @@ Optional flags:
   deletes temporary directories, and emits the final JSON pass summary only
   after teardown succeeds.
 
-## Verified Checks (44 checks)
+## Verified Checks (45 checks)
 
 1. `agy-chrome doctor --json` returns `ok: true` with `warnings: []`.
 2. Native host connects and publishes a live profile descriptor with `profileId` and `browserSessionId`.
@@ -249,3 +249,16 @@ Optional flags:
     `#srcdoc-dlg-frame` via `cdpPipe`, confirms `browser_dialog` fails with
     `PROTECTED_ORIGIN`, dismisses via `cdpPipe` `Page.handleJavaScriptDialog`,
     waits for dialog dismissal, and verifies `SRCDOC_DONE`.
+45. v0.1.3 compact snapshots, inline `includeSnapshot` flows, quiet-DOM settle,
+    and confirm `dialog_active` / post-dialog recovery (`/v013-inline-compact`):
+    navigates with `includeSnapshot: true` (`refs: []`), runs the inline
+    `fill_form` -> `click` chain without retiring inline refs, asserts
+    `snapshotSettled === true` with `SETTLE_100_READY` on the 100 ms quiet
+    fixture and `snapshotSettled === false` on the continuous 2000 ms mutation
+    fixture, clicks a confirm dialog trigger asserting `dialog_active` with
+    omitted snapshot fields, accepts via `browser_dialog({ includeSnapshot: true })`
+    (allowing `tab_busy` gracefully), and compares standalone
+    `browser_snapshot({ interactiveOnly: true })` vs
+    `browser_snapshot({ interactiveOnly: true, compact: true })` asserting
+    `refs: []`, equal `nodeCount`, and `>55%` payload shrink (syntax-verified
+    pending live CfT run when the HKCU NMH registry key is free).

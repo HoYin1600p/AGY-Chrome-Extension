@@ -20,15 +20,15 @@ Use the `agy-chrome-control` MCP server to inspect and automate real Chromium-fa
 
 - Prefer `browser_snapshot({ compact: true, interactiveOnly: true })` for standalone snapshots: `compact: true` emits `refs: []` and skips unused box-measurement CDP calls (wire default remains `false`), reading `@eN` refs directly from `content.content`.
 - Pass `includeSnapshot: true` on any of the 10 `ActionDelta`-returning tools (`browser_navigate`, `browser_click`, `browser_type`, `browser_press_key`, `browser_fill_form`, `browser_pointer`, `browser_scroll`, `browser_dialog`, `browser_upload_files`, `browser_wait`) to receive a compact inline post-action snapshot in `delta.snapshot` + `delta.snapshotSettled` (or `delta.snapshotSkippedReason`). Note: `approval` waits ignore `includeSnapshot`, and unsatisfied non-dialog `browser_wait` timeouts omit all three snapshot fields.
-- Check `delta.snapshotSettled` before assuming async UI updates finished (`false` means the DOM did not quiet within the bounded settle window, or settle was skipped for `browser_scroll`, `browser_wait`, or `browser_navigate` with `waitUntil` other than `"commit"`).
+- Check `delta.snapshotSettled` before assuming async UI updates finished (`false` means the DOM did not quiet within the bounded settle window, or settle was skipped for `browser_scroll`, `browser_wait`, or `browser_navigate` with `waitUntil` other than `"commit"`). Also check `delta.snapshot.truncated`: when `true`, fall back to a standalone/narrowed `browser_snapshot` (`compact: true, interactiveOnly: true` or scoped with `maxDepth`/`maxNodes`/`frameId`) so truncated controls are not missed.
 - When `delta.snapshot` is omitted and `delta.snapshotSkippedReason` is present, recover cleanly instead of retrying the mutating action:
-  - `dialog_active` — Inspect `delta.dialog` and clear it with `browser_dialog` first.
+  - `dialog_active` — Inspect `delta.dialog` (or `browser_status.activeDialogs` if `delta.dialog` is `null`, as `browser_navigate` sets `delta.dialog: null`) and clear it with `browser_dialog` first.
   - `navigation_pending` — Wait with `browser_wait` (`load_state`) or call `browser_snapshot`.
   - `deadline_insufficient` — Call standalone `browser_snapshot` with a fresh budget.
   - `blocked_origin` — The tab moved to a blocked/protected origin; stop automating or navigate back if allowed.
   - `authority_changed` — Lease, pause, or human handoff changed; re-check `browser_status` / re-claim before continuing.
   - `tab_busy` — The normal lane did not free in time (e.g., draining post-dialog); call `browser_snapshot` or wait briefly.
-  - `output_budget_exceeded` — Page tree exceeded the inline byte cap; call standalone `browser_snapshot({ compact: true, interactiveOnly: true })` or narrow with `maxDepth`/`maxNodes`/`frameId`.
+  - `output_budget_exceeded` — The full serialized response exceeded the `40_960`-byte inline budget (a large page tree alone normally truncates with `snapshot.truncated: true`); call standalone `browser_snapshot({ compact: true, interactiveOnly: true })` or narrow with `maxDepth`/`maxNodes`/`frameId`.
   - `capture_failed` — Transient capture, detach, or superseded-publish error; call standalone `browser_snapshot` to refresh state.
 - Use `browser_fill_form` to fill multiple form fields and submit in a single call instead of separate `browser_type` + `browser_click` turns.
 - Reserve `browser_screenshot` for visual verification or unlabeled-icon disambiguation rather than calling it after every routine click.

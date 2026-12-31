@@ -1,11 +1,17 @@
 import type {
+  DocumentGeneration,
   SnapshotOutput,
   SnapshotSkipReason,
   UntrustedPageContent,
   WaitInput,
   WaitOutput,
 } from "../shared/generated/protocol.js";
-import { buildRequesterContext, readTabMetadataSafe, validateWaitInput } from "./action-dispatch.js";
+import {
+  buildRequesterContext,
+  readTabMetadataSafe,
+  resolveLiveDocGen,
+  validateWaitInput,
+} from "./action-dispatch.js";
 import type { RequestEnvelope, WaitHandlersPort } from "./m3-ports.js";
 import { type LeaseRecord, PolicyError } from "./min-policy.js";
 import {
@@ -186,6 +192,9 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
         let snapshot: SnapshotOutput | undefined;
         let snapshotSettled: boolean | undefined;
         let snapshotSkippedReason: SnapshotSkipReason | undefined;
+        let sampledMeta:
+          | { readonly url: string; readonly title: string; readonly docGen: DocumentGeneration }
+          | undefined;
 
         if (wantsSnapshot) {
           const dialogActiveOutcome =
@@ -195,6 +204,8 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
             snapshotSkippedReason = "dialog_active";
           } else if (satisfied) {
             const meta = await readTabMetadataSafe(deps.tabsApi, tabId, { url: "", title: "" });
+            const docGen = resolveLiveDocGen(deps.policy, tabId, lease.documentGeneration);
+            sampledMeta = { url: meta.url, title: meta.title, docGen };
             const outcome = await capturePostActionSnapshot({
               deps: {
                 policy: deps.policy,
@@ -251,11 +262,19 @@ export function createWaitHandlers(deps: WaitHandlersDeps): WaitHandlersPort {
           // Unsatisfied non-dialog timeout omits all 3 snapshot fields.
         }
 
-        const delta = await buildWaitDelta(deps, tabId, lease, requester, summary, {
-          snapshot,
-          snapshotSettled,
-          snapshotSkippedReason,
-        });
+        const delta = await buildWaitDelta(
+          deps,
+          tabId,
+          lease,
+          requester,
+          summary,
+          {
+            snapshot,
+            snapshotSettled,
+            snapshotSkippedReason,
+          },
+          sampledMeta,
+        );
         assertLeaseCurrent();
         return {
           tabId,

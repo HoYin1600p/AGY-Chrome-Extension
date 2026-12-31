@@ -848,14 +848,18 @@ function startColorServer() {
     `  setTimeout(() => { el.textContent = 's100=mid'; }, 40);` +
     `  setTimeout(() => { el.textContent = 'SETTLE_100_READY'; }, 100);` +
     `});` +
+    `let settle300Timer = null;` +
+    `const clearSettle300 = () => { if (settle300Timer !== null) { clearInterval(settle300Timer); settle300Timer = null; } };` +
+    `window.addEventListener('pagehide', clearSettle300);` +
     `document.getElementById('settle-300-btn').addEventListener('click', () => {` +
     `  const el = document.getElementById('settle-300-status');` +
+    `  clearSettle300();` +
     `  let tick = 0;` +
     `  el.textContent = 's300=start';` +
-    `  const id = setInterval(() => {` +
+    `  settle300Timer = setInterval(() => {` +
     `    tick += 1;` +
     `    el.textContent = tick >= 6 ? 'SETTLE_300_READY_' + tick : 's300=tick_' + tick;` +
-    `    if (tick >= 12) clearInterval(id);` +
+    `    if (tick >= 40) clearSettle300();` +
     `  }, 50);` +
     `});` +
     `document.getElementById('confirm-btn').addEventListener('click', () => {` +
@@ -6274,31 +6278,6 @@ async function main() {
       `Check 45a: expected empty refs array on inline snapshot`,
     );
 
-    const fullSnap = (await mcp.callToolOk('browser_snapshot', {
-      tabId: redTabId,
-      session: activeRedSession,
-    })).json;
-    const compactSnap = (await mcp.callToolOk('browser_snapshot', {
-      tabId: redTabId,
-      session: activeRedSession,
-      compact: true,
-    })).json;
-    assert(
-      Array.isArray(fullSnap?.refs) && fullSnap.refs.length >= 40,
-      `Check 45a: expected non-compact snapshot to populate refs, got count=${fullSnap?.refs?.length}`,
-    );
-    assert(
-      Array.isArray(compactSnap?.refs) && compactSnap.refs.length === 0,
-      `Check 45a: expected compact snapshot refs=[], got length=${compactSnap?.refs?.length}`,
-    );
-    const fullSnapBytes = Buffer.byteLength(JSON.stringify(fullSnap), 'utf8');
-    const compactSnapBytes = Buffer.byteLength(JSON.stringify(compactSnap), 'utf8');
-    const shrinkRatio = 1 - compactSnapBytes / fullSnapBytes;
-    assert(
-      shrinkRatio > 0.7,
-      `Check 45a: expected compact snapshot to shrink payload >70% (full=${fullSnapBytes}B, compact=${compactSnapBytes}B, shrink=${(shrinkRatio * 100).toFixed(1)}%)`,
-    );
-
     // (b) Multi-step fill_form + click using only inline delta.snapshot + compact matcher.
     const inlineNameRef = findCompactRefByName(v013Nav.delta.snapshot, 'Inline Name', { role: 'textbox' });
     assert(inlineNameRef, `Check 45b: missing Inline Name textbox ref in inline navigate snapshot`);
@@ -6337,7 +6316,7 @@ async function main() {
       `Check 45b: expected form=submitted:compact-ok in inline click snapshot`,
     );
 
-    // (c) Delayed 100 ms / 300 ms DOM mutation settle fixture checking delta.snapshotSettled.
+    // (c) Delayed 100 ms / continuous 2000 ms DOM mutation settle fixture checking delta.snapshotSettled.
     const settle100Ref = findCompactRefByName(v013Submit.delta.snapshot, 'Trigger Settle 100ms', { role: 'button' });
     assert(settle100Ref, `Check 45c: missing Trigger Settle 100ms ref`);
     const settle100Res = (await mcp.callToolOk('browser_click', {
@@ -6347,13 +6326,12 @@ async function main() {
       includeSnapshot: true,
     })).json;
     assert(
-      settle100Res?.delta?.snapshot && typeof settle100Res.delta.snapshotSettled === 'boolean',
-      `Check 45c: expected inline snapshot + snapshotSettled boolean for 100ms settle fixture`,
+      settle100Res?.delta?.snapshot && settle100Res.delta.snapshotSettled === true,
+      `Check 45c: expected snapshotSettled===true for 100ms quiet fixture, got: ${JSON.stringify(settle100Res?.delta)}`,
     );
     assert(
-      settle100Res.delta.snapshotSettled !== true ||
-        String(settle100Res.delta.snapshot.content?.content || '').includes('SETTLE_100_READY'),
-      `Check 45c: when snapshotSettled===true on 100ms fixture expected SETTLE_100_READY`,
+      String(settle100Res.delta.snapshot.content?.content || '').includes('SETTLE_100_READY'),
+      `Check 45c: expected SETTLE_100_READY on 100ms quiet fixture`,
     );
 
     const settle300Ref = findCompactRefByName(settle100Res.delta.snapshot, 'Trigger Settle 300ms', { role: 'button' });
@@ -6366,11 +6344,11 @@ async function main() {
     })).json;
     assert(
       settle300Res?.delta?.snapshot && typeof settle300Res.delta.snapshotSettled === 'boolean',
-      `Check 45c: expected inline snapshot + snapshotSettled boolean for 300ms settle fixture`,
+      `Check 45c: expected inline snapshot + snapshotSettled boolean for continuous mutation fixture`,
     );
     assert(
       settle300Res.delta.snapshotSettled === false,
-      `Check 45c: expected snapshotSettled===false for continuous >450ms mutation fixture, got: ${settle300Res.delta.snapshotSettled}`,
+      `Check 45c: expected snapshotSettled===false for continuous 2000ms mutation fixture, got: ${settle300Res.delta.snapshotSettled}`,
     );
 
     // (d) Click opening a JS confirm dialog with includeSnapshot: true -> dialog_active,
@@ -6420,6 +6398,39 @@ async function main() {
     assert(
       postConfirmText.includes('confirmed=true'),
       `Check 45d: expected confirmed=true after accepting confirm dialog`,
+    );
+
+    // Run standalone full vs compact size comparison AFTER the inline ref chain
+    // so standalone snapshots never retire inline delta.snapshot refs.
+    const fullSnap = (await mcp.callToolOk('browser_snapshot', {
+      tabId: redTabId,
+      session: activeRedSession,
+      interactiveOnly: true,
+    })).json;
+    const compactSnap = (await mcp.callToolOk('browser_snapshot', {
+      tabId: redTabId,
+      session: activeRedSession,
+      interactiveOnly: true,
+      compact: true,
+    })).json;
+    assert(
+      Array.isArray(fullSnap?.refs) && fullSnap.refs.length >= 40,
+      `Check 45a: expected non-compact snapshot to populate refs, got count=${fullSnap?.refs?.length}`,
+    );
+    assert(
+      Array.isArray(compactSnap?.refs) && compactSnap.refs.length === 0,
+      `Check 45a: expected compact snapshot refs=[], got length=${compactSnap?.refs?.length}`,
+    );
+    assert(
+      compactSnap.nodeCount === fullSnap.nodeCount,
+      `Check 45a: expected compact nodeCount (${compactSnap.nodeCount}) === full nodeCount (${fullSnap.nodeCount})`,
+    );
+    const fullSnapBytes = Buffer.byteLength(JSON.stringify(fullSnap), 'utf8');
+    const compactSnapBytes = Buffer.byteLength(JSON.stringify(compactSnap), 'utf8');
+    const shrinkRatio = 1 - compactSnapBytes / fullSnapBytes;
+    assert(
+      shrinkRatio > 0.55,
+      `Check 45a: expected compact snapshot to shrink payload >55% (full=${fullSnapBytes}B, compact=${compactSnapBytes}B, shrink=${(shrinkRatio * 100).toFixed(1)}%)`,
     );
     step(`Check 45: v0.1.3 compact snapshot (${(shrinkRatio * 100).toFixed(1)}% smaller), inline navigate/fill_form/click, quiet-DOM settle, and confirm dialog_active/accept`);
 

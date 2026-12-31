@@ -418,10 +418,10 @@ Version `0.1.3` extends the frozen v1 wire contract with optional, backwards-com
 - Optional boolean (`includeSnapshot`) accepted on all 10 `ActionDelta`-returning commands:
   `browser_navigate`, `browser_click`, `browser_type`, `browser_press_key`, `browser_fill_form`, `browser_pointer`, `browser_scroll`, `browser_dialog`, `browser_upload_files`, and `browser_wait`.
 - The MCP server normalizes `includeSnapshot` with `normalize_true_flag` (only `true` is forwarded; `false`/`null`/omitted are dropped).
-- For `browser_upload_files`, the native host forwards `includeSnapshot` inside `UploadDispatchEnvelope` (`kind: "upload_dispatch"`, host→extension only) and includes it in upload retry/continuation hash parity checks.
+- For `browser_upload_files`, the native host forwards `includeSnapshot` inside `UploadDispatchEnvelope` (`kind: "upload_dispatch"`, host→extension only) and hashes staged source paths in the staging cache; upload approval-hash binding (including `includeSnapshot` in `normalizedParamsHash`) is performed in the extension (`upload-handler.ts`, `m1-handlers-upload.ts`).
 - For `browser_wait`:
   - `approval` waits ignore `includeSnapshot` (`delta` is `null` / omitted).
-  - Unsatisfied non-dialog timeouts (without dialog interruption) omit all three snapshot fields.
+  - Unsatisfied non-dialog timeouts and unsatisfied dialog waits (without dialog interruption) omit all three snapshot fields.
 
 ### `ActionDelta` Three-State Contract & `SnapshotSkipReason`
 
@@ -430,10 +430,11 @@ Version `0.1.3` extends the frozen v1 wire contract with optional, backwards-com
 - `snapshotSettled`: `Option<bool>`
 - `snapshotSkippedReason`: `Option<SnapshotSkipReason>`
 
-Producer-side three-state invariant (`snapshot` and `snapshotSkippedReason` are mutually exclusive; explicit JSON `null` deserializes to `None` and is omitted on re-serialization):
-1. **Unrequested** (`includeSnapshot` omitted/`false`/`null`, `approval` waits, or unsatisfied non-dialog `browser_wait` timeouts without dialog interruption): all three fields are omitted.
+Producer-side three-state invariant (`snapshot` and `snapshotSkippedReason` are mutually exclusive; explicit JSON `null` is normalized as omitted by `post-action-snapshot-validate.ts` and deserializes to `None` / omitted on re-serialization):
+1. **Unrequested** (`includeSnapshot` omitted/`false`/`null`, `approval` waits, unsatisfied non-dialog `browser_wait` timeouts, or unsatisfied dialog waits without dialog interruption): all three fields are omitted.
 2. **Captured**: `snapshot` is present, `snapshotSettled` is `true` or `false`, and `snapshotSkippedReason` is omitted.
    - `snapshotSettled: false` means the DOM did not quiet within the bounded settle window, **or** settle was skipped (`browser_scroll`, `browser_wait`, or `browser_navigate` with `waitUntil != "commit"`).
+   - If `snapshot.truncated` is `true` (node cap `400` or serialized content byte cap `28,672` B reached), fall back to a standalone/narrowed `browser_snapshot` (e.g., `compact: true, interactiveOnly: true` or scoped with `maxDepth`/`maxNodes`/`frameId`).
 3. **Skipped**: `snapshot` and `snapshotSettled` are omitted, and `snapshotSkippedReason` is one of the 8 `snake_case` values:
 
 | `snapshotSkippedReason` | Cause |
@@ -450,7 +451,7 @@ Producer-side three-state invariant (`snapshot` and `snapshotSkippedReason` are 
 ### Prepare-and-Publish Superseding Semantics
 
 Inline captures pass `deferPublish: true` so an action never corrupts live refs if superseded mid-capture:
-- `nextRefNum` increments monotonically within an attachment generation (high-water persisted across SW restarts), never reusing `@eN` IDs even if a prepared capture is discarded.
+- `nextRefNum` increments monotonically within an attachment generation (high-water restart persistence across SW restarts is best-effort), never reusing `@eN` IDs even if a prepared capture is discarded.
 - `preparedSnapshotPublishSeq` and `preparedFrameIdentityRev` (`frameIdentityRevision`) are sampled **after** `refreshFrameTree()` and stale child-frame pruning inside the snapshot lock.
 - When `publish()` executes after read-authority checks and budget checks pass, it verifies tab identity, `attachmentGeneration`, `documentGeneration`, `startNavRev`, `frameIdentityRevision`, and `snapshotPublishSeq`. Any concurrent mismatch returns `false`, leaving previously published refs intact and reporting `snapshotSkippedReason: "capture_failed"`.
 
@@ -459,7 +460,7 @@ Inline captures pass `deferPublish: true` so an action never corrupts live refs 
 Before inline capture (unless `skipSnapshotSettle` is set for `scroll`, `wait`, or `navigate` with `waitUntil != "commit"`), `waitForDomQuiet` runs a single bounded root-frame `Runtime.evaluate`:
 - **Quiet window:** `100 ms` (`INLINE_SNAPSHOT_QUIET_MS`)
 - **Max settle window:** `450 ms` (`INLINE_SNAPSHOT_MAX_SETTLE_MS`), further clamped by remaining capture deadline
-- **Isolated world:** Prefers `Page.createIsolatedWorld` (`worldName: "agy-dom-settle"`) when `frameId` is available, falling back to the default world if unsupported
+- **Isolated world:** When `frameId` is not cached (e.g., after `waitUntil: "commit"`), falls back to a `Page.getFrameTree` root-frame lookup before calling `Page.createIsolatedWorld` (`worldName: "agy-dom-settle"`), falling back to the default world if lookup or isolated-world creation is unsupported
 - **Host timer cap:** `maxSettleMs + 100 ms` (`HOST_SETTLE_TIMEOUT_BUFFER_MS`)
 - **Cleanup:** `MutationObserver.disconnect()` and timer cleanup run unconditionally in `finish()`; abort/dialog signals resolve promptly and never throw or fail the already-confirmed action.
 
@@ -469,7 +470,7 @@ Before inline capture (unless `skipSnapshotSettle` is set for `scroll`, `wait`, 
 | --- | --- | --- |
 | `INLINE_SNAPSHOT_MAX_NODES` | `400` | Maximum emitted nodes per inline snapshot |
 | `INLINE_SNAPSHOT_MAX_SERIALIZED_CONTENT_BYTES` | `28,672` | Inner escaped UTF-8 serialized `content.content` byte cap |
-| `INLINE_ACTION_MAX_RESPONSE_BYTES` | `40,960` | Full serialized JSON response envelope byte cap (with `64` B `focusedRef` margin) |
+| `INLINE_ACTION_MAX_RESPONSE_BYTES` | `40,960` | Full serialized JSON response envelope byte cap (with `256` B margin covering `hitPoint`, `startPoint`, `endPoint`, and `focusedRef`; late post-capture dialogs are excluded) |
 | `MIN_INLINE_SNAPSHOT_DEADLINE_MS` | `750` | Minimum remaining command deadline required to attempt capture |
 | `MAX_INLINE_SNAPSHOT_TIMEOUT_MS` | `2,500` | Hard cap on inline capture duration (reserving `500 ms` for caller reply) |
 | `DIALOG_LANE_WAIT_MS` / `WAIT_LANE_WAIT_MS` | `400` / `250` | Bounded normal-lane wait for out-of-lane post-dialog / post-wait captures |

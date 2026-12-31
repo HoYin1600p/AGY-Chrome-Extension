@@ -110,22 +110,53 @@ export function checkIdentityFence(
   return attachChanged ? "authority_changed" : null;
 }
 
+const ABORT_RACE_SENTINEL = Symbol("abort");
+
 export async function checkReadAuthorityFence(
   deps: PostActionSnapshotDeps,
   fence: BaselineFence,
+  signal?: AbortSignal,
 ): Promise<SnapshotSkipReason | null> {
   const idReason = checkIdentityFence(deps, fence);
   if (idReason !== null) {
     return idReason;
   }
+  const hasDialog = (): boolean =>
+    fence.isDialogOpened() || deps.dialogCoordinator.hasActiveDialog(fence.tabId);
+  if (signal?.aborted) {
+    return hasDialog() ? "dialog_active" : "capture_failed";
+  }
   if (deps.tabsApi) {
     try {
-      const liveTab = await deps.tabsApi.get(fence.tabId);
+      const tabPromise = deps.tabsApi.get(fence.tabId);
+      let liveTab: chrome.tabs.Tab;
+      if (signal) {
+        // Swallow late rejections if the abort race wins so they never leak unhandled.
+        void tabPromise.catch(() => undefined);
+        let onAbort: (() => void) | undefined;
+        const abortPromise = new Promise<typeof ABORT_RACE_SENTINEL>((resolve) => {
+          onAbort = () => resolve(ABORT_RACE_SENTINEL);
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+        try {
+          const raced = await Promise.race([tabPromise, abortPromise]);
+          if (raced === ABORT_RACE_SENTINEL) {
+            return hasDialog() ? "dialog_active" : "capture_failed";
+          }
+          liveTab = raced;
+        } finally {
+          if (onAbort) {
+            signal.removeEventListener("abort", onAbort);
+          }
+        }
+      } else {
+        liveTab = await tabPromise;
+      }
       if (!validateTabUrls(deps.policy, liveTab, true).ok) {
         return "blocked_origin";
       }
     } catch {
-      return "capture_failed";
+      return hasDialog() ? "dialog_active" : "capture_failed";
     }
   }
   const navChanged =

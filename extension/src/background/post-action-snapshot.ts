@@ -170,10 +170,6 @@ async function runCapturePipeline(
   nowFn: () => number,
   parentSignal: AbortSignal,
 ): Promise<PostActionSnapshotOutcome> {
-  const preReason = await checkReadAuthorityFence(input.deps, fence);
-  if (preReason !== null) {
-    return { snapshotSkippedReason: preReason };
-  }
   const remainingMs = captureDeadlineAtMs - nowFn();
   if (remainingMs <= 0) {
     return { snapshotSkippedReason: "deadline_insufficient" };
@@ -186,7 +182,29 @@ async function runCapturePipeline(
     dl.abort(new DOMException("Dialog opened", "AbortError"));
   });
 
+  const checkFence = async (): Promise<SnapshotSkipReason | null> => {
+    if (dialogFired) {
+      return "dialog_active";
+    }
+    const reason = await checkReadAuthorityFence(input.deps, fence, dl.signal);
+    if (reason === null) {
+      return null;
+    }
+    if (dialogFired) {
+      return "dialog_active";
+    }
+    if (reason === "capture_failed" && dl.didTimeout()) {
+      return "deadline_insufficient";
+    }
+    return reason;
+  };
+
   try {
+    const preReason = await checkFence();
+    if (preReason !== null) {
+      return { snapshotSkippedReason: preReason };
+    }
+
     let settled = false;
     if (!input.skipSnapshotSettle && fence.cdp) {
       settled = (
@@ -201,9 +219,7 @@ async function runCapturePipeline(
         })
       ).settled;
     }
-    const postSettleReason = dialogFired
-      ? "dialog_active"
-      : await checkReadAuthorityFence(input.deps, fence);
+    const postSettleReason = await checkFence();
     if (postSettleReason !== null) {
       return { snapshotSkippedReason: postSettleReason };
     }
@@ -227,9 +243,7 @@ async function runCapturePipeline(
     if (exceedsResponseBudget(input, sanitized, settled, fence)) {
       return { snapshotSkippedReason: "output_budget_exceeded" };
     }
-    const postCaptureReason = dialogFired
-      ? "dialog_active"
-      : await checkReadAuthorityFence(input.deps, fence);
+    const postCaptureReason = await checkFence();
     if (postCaptureReason !== null) {
       return { snapshotSkippedReason: postCaptureReason };
     }
@@ -270,8 +284,10 @@ export async function capturePostActionSnapshot(
   const { deps, tabId, lease, deadlineAtMs, signal } = input;
   const nowFn = deps.now ?? Date.now;
   let dialogOpened = false;
+  let onDialogOpenedAbort: (() => void) | undefined;
   const unsubDialog = deps.dialogCoordinator.subscribeDialogOpening(tabId, () => {
     dialogOpened = true;
+    onDialogOpenedAbort?.();
   });
 
   try {
@@ -298,7 +314,26 @@ export async function capturePostActionSnapshot(
       ctx: input.ctx,
     };
 
-    const initialPreReason = await checkReadAuthorityFence(deps, fence);
+    const initialRemainingMs = captureDeadlineAtMs - nowFn();
+    if (initialRemainingMs <= 0) {
+      return { snapshotSkippedReason: "deadline_insufficient" };
+    }
+    const preDl = makeDeadlineController(signal, initialRemainingMs);
+    onDialogOpenedAbort = () => preDl.abort(new DOMException("Dialog opened", "AbortError"));
+    let initialPreReason: SnapshotSkipReason | null;
+    try {
+      initialPreReason = await checkReadAuthorityFence(deps, fence, preDl.signal);
+      if (initialPreReason !== null) {
+        if (dialogOpened) {
+          initialPreReason = "dialog_active";
+        } else if (initialPreReason === "capture_failed" && preDl.didTimeout()) {
+          initialPreReason = "deadline_insufficient";
+        }
+      }
+    } finally {
+      onDialogOpenedAbort = undefined;
+      preDl.dispose();
+    }
     if (initialPreReason !== null) {
       return { snapshotSkippedReason: initialPreReason };
     }

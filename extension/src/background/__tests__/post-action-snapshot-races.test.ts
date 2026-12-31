@@ -1200,4 +1200,244 @@ describe("M2 Triple Review #2 regression tests", () => {
       .filter((line) => line.includes("[@e"));
     expect(refLines.length).toBe(res.visibleRefs.length);
   });
+
+  it("returns promptly without publishing when tabsApi.get hangs at the read-authority fence", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({}));
+    cdp.setAttached(10, "1");
+    const captureSpy = vi.fn(async () => ({
+      snapshot: makeSnapshot(),
+      visibleRefs: [],
+      publish: () => true,
+    }));
+
+    const nowMs = Date.now();
+    const start = Date.now();
+    const outcome = await capturePostActionSnapshot({
+      deps: {
+        policy,
+        tabsApi: {
+          get: vi.fn(() => new Promise<chrome.tabs.Tab>(() => {})),
+        } as unknown as NonNullable<Parameters<typeof capturePostActionSnapshot>[0]["deps"]["tabsApi"]>,
+        targetResolver: { captureSnapshot: captureSpy },
+        attachmentCoordinator: attach,
+        dialogCoordinator: dialogs.coordinator,
+        now: () => Date.now(),
+        cdp: cdp.port,
+        snapshotSettleConfig: { maxSettleMs: 0 },
+      },
+      tabId: 10,
+      lease,
+      // 760 ms >= MIN_INLINE_SNAPSHOT_DEADLINE_MS (750), leaving ~260 ms after DEADLINE_RESERVE_MS (500).
+      deadlineAtMs: nowMs + 760,
+      signal: new AbortController().signal,
+      summary: "Clicked",
+      url: `${ORIGIN_A}/`,
+      title: "T",
+      runtimeState: IDLE_STATE,
+    });
+    const elapsed = Date.now() - start;
+    expect(outcome).toEqual({ snapshotSkippedReason: "deadline_insufficient" });
+    expect(captureSpy).not.toHaveBeenCalled();
+    expect(elapsed).toBeLessThan(1_000);
+  });
+
+  it("looks up missing root frameId via Page.getFrameTree before Page.createIsolatedWorld and falls back cleanly on error", async () => {
+    const lookupCdp = makeFakeCdpPort(async (_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root-from-tree" } } };
+      }
+      if (method === "Page.createIsolatedWorld") {
+        return { executionContextId: 101 };
+      }
+      return { result: { value: { settled: true } } };
+    });
+
+    const okRes = await waitForDomQuiet({
+      tabId: 10,
+      cdp: lookupCdp.port,
+      attachmentGeneration: "1",
+      frameId: undefined,
+      signal: new AbortController().signal,
+      remainingMs: 500,
+      config: { quietMs: 20, maxSettleMs: 100 },
+    });
+    expect(okRes).toEqual({ settled: true });
+    expect(lookupCdp.calls.map((c) => c.method)).toEqual([
+      "Page.getFrameTree",
+      "Page.createIsolatedWorld",
+      "Runtime.evaluate",
+    ]);
+    expect(lookupCdp.calls[1]?.params?.frameId).toBe("root-from-tree");
+    expect(lookupCdp.calls[2]?.params?.contextId).toBe(101);
+
+    const failLookupCdp = makeFakeCdpPort(async (_target, method) => {
+      if (method === "Page.getFrameTree") {
+        throw new Error("frame tree unavailable");
+      }
+      return { result: { value: { settled: true } } };
+    });
+
+    const fbRes = await waitForDomQuiet({
+      tabId: 10,
+      cdp: failLookupCdp.port,
+      attachmentGeneration: "1",
+      frameId: undefined,
+      signal: new AbortController().signal,
+      remainingMs: 500,
+      config: { quietMs: 20, maxSettleMs: 100 },
+    });
+    expect(fbRes).toEqual({ settled: true });
+    expect(failLookupCdp.calls.map((c) => c.method)).toEqual([
+      "Page.getFrameTree",
+      "Runtime.evaluate",
+    ]);
+    expect(failLookupCdp.calls[1]?.params?.contextId).toBeUndefined();
+  });
+
+  it("rebuilds browser_dialog summary with 'follow-up dialog opened' when a delayed follow-up dialog appears", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({}));
+    cdp.setAttached(10, "1");
+    const scheduler = createTabScheduler({
+      cdp: cdp.port,
+      attachmentCoordinator: attach,
+      dialogCoordinator: dialogs.coordinator,
+      isPaused: () => false,
+      isLeaseCurrent: () => true,
+      getDocumentGeneration: (id) => policy.getDocumentGeneration(id),
+    });
+
+    const followUp: DialogInfo = {
+      dialogGeneration: "12",
+      dialogType: "alert",
+      hasBrowserHandler: false,
+      message: { origin: ORIGIN_A, boundary: "b", content: "follow-up" },
+      url: ORIGIN_A,
+    };
+    dialogs.setActive({
+      dialogGeneration: "1",
+      dialogType: "confirm",
+      hasBrowserHandler: false,
+      message: { origin: ORIGIN_A, boundary: "b", content: "initial" },
+      url: ORIGIN_A,
+    });
+
+    const sharedDeps = {
+      policy,
+      debuggerTransport: cdp.port,
+      targetResolver: {
+        captureSnapshot: vi.fn(async () => {
+          dialogs.fireOpening(followUp);
+          return { snapshot: makeSnapshot(), visibleRefs: [], publish: () => true };
+        }),
+        getTabNavRevision: vi.fn(() => 0),
+        hasFrameTree: vi.fn(() => true),
+      },
+      attachmentCoordinator: attach,
+      dialogCoordinator: dialogs.coordinator,
+      tabScheduler: scheduler,
+      tabsApi: { get: vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/`, title: "T" })) },
+      isEffectivelyPaused: () => false,
+      navigationTimeoutMs: 5_000,
+      snapshotSettleConfig: { maxSettleMs: 0 },
+      now: () => Date.now(),
+    } as unknown as M1SharedDeps;
+
+    const dialogEnv = {
+      v: 1,
+      kind: "request",
+      id: "d-summary",
+      clientSessionId: "client-1",
+      connectionId: "conn-1",
+      session: lease.session,
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_dialog",
+        params: { tabId: 10, dialogGeneration: "1", action: "accept", includeSnapshot: true },
+      },
+    } as Extract<Envelope, { kind: "request" }>;
+
+    const res = await handleDialogCommand(
+      sharedDeps,
+      dialogEnv,
+      { tabId: 10, dialogGeneration: "1", action: "accept", includeSnapshot: true },
+      new AbortController().signal,
+      Date.now() + 5_000,
+    );
+    expect(res.delta.dialog?.dialogGeneration).toBe("12");
+    expect(res.delta.summary).toContain("follow-up dialog opened");
+    expect(res.delta.snapshotSkippedReason).toBe("dialog_active");
+  });
+
+  it("does not call tabsApi.get again after capturePostActionSnapshot publishes on browser_wait with includeSnapshot", async () => {
+    const { policy, lease } = await makePolicyAndLease(10);
+    const dialogs = makeDialogCoordinator();
+    const attach = makeAttachmentCoordinator();
+    const cdp = makeFakeCdpPort(async () => ({}));
+    cdp.setAttached(10, "1");
+
+    const tabsGet = vi.fn(async () => ({ id: 10, url: `${ORIGIN_A}/ready`, title: "Ready" }));
+    let callsAtPublish = -1;
+    const publishSpy = vi.fn(() => {
+      callsAtPublish = tabsGet.mock.calls.length;
+      return true;
+    });
+
+    const waitHandlers = createWaitHandlers({
+      policy,
+      cdp: cdp.port,
+      tabsApi: {
+        get: tabsGet,
+      } as unknown as NonNullable<Parameters<typeof createWaitHandlers>[0]["tabsApi"]>,
+      targetResolver: {
+        captureSnapshot: vi.fn(async () => ({
+          snapshot: makeSnapshot({ url: `${ORIGIN_A}/ready`, title: "Ready" }),
+          visibleRefs: [],
+          publish: publishSpy,
+        })),
+        getTabNavRevision: vi.fn(() => 0),
+      } as unknown as ActionTargetResolverPort,
+      actionTarget: {} as Parameters<typeof createWaitHandlers>[0]["actionTarget"],
+      attachmentCoordinator: attach,
+      dialogCoordinator: dialogs.coordinator,
+      lifecycleTracker: {
+        hasUnresolvedNavigation: vi.fn(() => false),
+      } as unknown as Parameters<typeof createWaitHandlers>[0]["lifecycleTracker"],
+      scheduler: {
+        getExecutionState: vi.fn(() => "idle"),
+        getRuntimeStateSnapshot: vi.fn(() => ({ state: IDLE_STATE })),
+        runNormalLane: vi.fn(async (_t, _l, dl, _s, op) => op(makeOperationContext(10, cdp.port, dl))),
+      } as unknown as Parameters<typeof createWaitHandlers>[0]["scheduler"],
+      now: () => Date.now(),
+      snapshotSettleConfig: { maxSettleMs: 0 },
+    });
+
+    const env: RequestEnvelope = {
+      v: 1,
+      kind: "request",
+      id: "w-no-second-get",
+      clientSessionId: "client-1",
+      deadlineMs: 5_000,
+      command: {
+        tool: "browser_wait",
+        params: { tabId: 10, condition: { kind: "url", pattern: "/ready" }, includeSnapshot: true },
+      },
+    };
+    const res = await waitHandlers.wait(
+      env,
+      { tabId: 10, condition: { kind: "url", pattern: "/ready" }, includeSnapshot: true },
+      lease,
+      Date.now() + 5_000,
+      new AbortController().signal,
+    );
+    expect(res.satisfied).toBe(true);
+    expect(publishSpy).toHaveBeenCalledTimes(1);
+    expect(callsAtPublish).toBeGreaterThan(0);
+    expect(tabsGet.mock.calls.length).toBe(callsAtPublish);
+  });
 });
