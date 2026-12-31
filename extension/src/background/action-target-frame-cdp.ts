@@ -3,7 +3,10 @@
  * creation, CDP remote object lifecycle helpers, and child viewport metrics.
  */
 
-import { JS_CHILD_VIEWPORT_METRICS_EXPRESSION } from "./action-target-dom-scripts.js";
+import {
+  JS_CHILD_VIEWPORT_METRICS_EXPRESSION,
+  JS_IS_NODE_CONNECTED,
+} from "./action-target-dom-scripts.js";
 import type {
   CapturedFrameState,
   CdpDescribeNodeResult,
@@ -323,6 +326,88 @@ export async function resolveObjectIdDetailed(
       ok: false,
       reason: isMissingNodeError(err) ? "not_found" : "session_inaccessible",
     };
+  }
+}
+
+export type NodeConnectednessStatus =
+  | "connected"
+  | "disconnected"
+  | "not_found"
+  | "indeterminate";
+
+function createAbortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error && signal.reason.name === "AbortError") {
+    return signal.reason;
+  }
+  const err = new Error(
+    typeof signal.reason === "string" && signal.reason !== ""
+      ? signal.reason
+      : "Operation aborted.",
+  );
+  err.name = "AbortError";
+  return err;
+}
+
+/**
+ * Strict error-preserving probe checking whether a backend node is still
+ * connected to the DOM. Rethrows `AbortError`, `PolicyError`, and unexpected
+ * CDP transport errors instead of collapsing them to `"indeterminate"`.
+ */
+export async function probeNodeConnectedness(
+  scope: FrameNodeScope,
+  backendNodeId: number,
+): Promise<NodeConnectednessStatus> {
+  if (scope.signal.aborted) {
+    throw createAbortError(scope.signal);
+  }
+  let objectId: string | undefined;
+  try {
+    const ctxId = await createIsolatedWorldContext(scope);
+    const resolved = await scope.cdp.sendCommand<{ object?: { objectId?: string } }>(
+      makeTarget(scope.tabId, scope.sessionId),
+      "DOM.resolveNode",
+      { backendNodeId, executionContextId: ctxId },
+      scope.attachmentGeneration,
+      scope.signal,
+    );
+    const rawId = resolved?.object?.objectId;
+    if (typeof rawId !== "string" || rawId === "") {
+      return "indeterminate";
+    }
+    objectId = rawId;
+    if (scope.signal.aborted) {
+      throw createAbortError(scope.signal);
+    }
+    const evalRes = await scope.cdp.sendCommand<CdpRuntimeEvalResult>(
+      makeTarget(scope.tabId, scope.sessionId),
+      "Runtime.callFunctionOn",
+      {
+        objectId,
+        functionDeclaration: JS_IS_NODE_CONNECTED,
+        returnByValue: true,
+      },
+      scope.attachmentGeneration,
+      scope.signal,
+    );
+    if (evalRes?.exceptionDetails) {
+      return "indeterminate";
+    }
+    if (evalRes?.result?.value === true) return "connected";
+    if (evalRes?.result?.value === false) return "disconnected";
+    return "indeterminate";
+  } catch (err) {
+    rethrowIfAborted(err, scope.signal);
+    if (err instanceof PolicyError) {
+      throw err;
+    }
+    if (isMissingNodeError(err)) {
+      return "not_found";
+    }
+    throw err;
+  } finally {
+    if (objectId !== undefined) {
+      await releaseObjectQuietly(scope, objectId);
+    }
   }
 }
 

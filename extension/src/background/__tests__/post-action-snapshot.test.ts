@@ -420,6 +420,12 @@ describe("TargetResolver compact mode & prepare-and-publish", () => {
         const id = Number(params?.backendNodeId ?? 0);
         return { model: { content: [id, 10, id + 40, 10, id + 40, 40, id, 40] } };
       }
+      if (method === "DOM.resolveNode" && params?.backendNodeId === 501) {
+        return { object: { objectId: "obj-501" } };
+      }
+      if (method === "Runtime.callFunctionOn" && params?.objectId === "obj-501") {
+        return { result: { type: "boolean", value: true } };
+      }
       return {};
     });
     cdp.setAttached(10, "1");
@@ -440,7 +446,7 @@ describe("TargetResolver compact mode & prepare-and-publish", () => {
     cdp.calls.length = 0;
     const compact = await resolver.captureSnapshot(10, docGen, { compact: true });
     const compactBoxCalls = cdp.calls.filter((c) => c.method === "DOM.getBoxModel");
-    // Only the open-shadow fallback element (backendNodeId 501) should call getBoxModel.
+    // Open-shadow fallback element (backendNodeId 501) is cached per session or probed once.
     expect(compactBoxCalls.map((c) => c.params?.backendNodeId)).toEqual([501]);
     expect(compact.snapshot.refs).toEqual([]);
     expect(compact.visibleRefs.length).toBe(25);
@@ -768,6 +774,8 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
         maxSerializedContentBytes: expect.any(Number),
         doubleEscapeBudget: true,
         maxStaticTextChars: 160,
+        maxValueChars: 80,
+        maxLabelChars: 240,
         inlineFallbackInteractive: true,
         deferPublish: true,
       },
@@ -842,9 +850,13 @@ describe("quiet-DOM settle & capturePostActionSnapshot fences", () => {
     const opts = (captureSnapshot.mock.calls[0] as unknown[])[2] as {
       maxSerializedContentBytes: number;
       maxStaticTextChars: number;
+      maxValueChars: number;
+      maxLabelChars: number;
       inlineFallbackInteractive: boolean;
     };
     expect(opts.maxStaticTextChars).toBe(160);
+    expect(opts.maxValueChars).toBe(80);
+    expect(opts.maxLabelChars).toBe(240);
     expect(opts.inlineFallbackInteractive).toBe(true);
     expect(opts.maxSerializedContentBytes).toBeGreaterThan(0);
     expect(opts.maxSerializedContentBytes).toBeLessThan(2_048);

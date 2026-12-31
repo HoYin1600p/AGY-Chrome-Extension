@@ -2293,4 +2293,61 @@ describe("wait-handlers", () => {
       vi.useRealTimers();
     }
   });
+
+  it("v0.1.7: never satisfies text present:false when flat-tree walk overflows (evaluationComplete=false)", async () => {
+    const h = makeWaitHarness();
+    h.targetResolver.evaluateTextPredicate = vi.fn(async () => ({
+      evaluationComplete: false,
+      matched: false,
+      truncated: false,
+    }));
+    const wh = createWaitHandlers({
+      policy: {
+        checkUrlAllowed: () => ({ ok: true }),
+        getDocumentGeneration: () => "1",
+        isLeaseCurrent: () => true,
+        makeOwnershipToken: () => ({ tabId: 6 }),
+      } as never,
+      cdp: { onEvent: () => () => {} } as never,
+      tabsApi: {
+        get: vi.fn(async () => ({ id: 6, url: "https://example.com/big", title: "Big" })),
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+      } as never,
+      targetResolver: h.targetResolver as never,
+      actionTarget: h.actionTarget as never,
+      attachmentCoordinator: h.attachmentCoordinator as never,
+      dialogCoordinator: h.dialogCoordinator as never,
+      lifecycleTracker: h.lifecycleTracker as never,
+      scheduler: {
+        getExecutionState: () => "idle",
+        getRuntimeStateSnapshot: () => ({
+          execution: "idle",
+          activeDialogGeneration: null,
+          state: {
+            attachment: "attached",
+            execution: "idle",
+            humanAuthority: "active",
+            activeDialogGeneration: null,
+          },
+        }),
+        runNormalLane: async (
+          _tabId: number,
+          _lease: unknown,
+          _dl: number,
+          _sig: AbortSignal,
+          fn: (ctx: unknown) => Promise<unknown>,
+        ) => fn({ scopedCdp: { sendCommand: vi.fn() }, signal: new AbortController().signal }),
+      } as never,
+    });
+
+    const res = await wh.wait(
+      ENV,
+      { tabId: 6, condition: { kind: "text", text: "Absent", present: false }, timeoutMs: 80 },
+      LEASE,
+      Date.now() + 5_000,
+      new AbortController().signal,
+    );
+    expect(res.satisfied).toBe(false);
+    expect(h.targetResolver.evaluateTextPredicate).toHaveBeenCalled();
+  });
 });

@@ -37,6 +37,8 @@ export { NAV_AUTO_FOLLOW_MAX_MS, POST_ACTION_PIPELINE_MAX_MS, capturePreActionNa
 export const INLINE_TARGET_RESPONSE_BYTES = 9_472;
 export const INLINE_SPILL_CUTOFF_BYTES = 10_240;
 export const INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS = 160;
+export const INLINE_SNAPSHOT_MAX_VALUE_CHARS = 80;
+export const INLINE_SNAPSHOT_MAX_LABEL_CHARS = 240;
 export const INLINE_SNAPSHOT_MAX_NODES = 400;
 export const MIN_INLINE_SNAPSHOT_DEADLINE_MS = 750;
 export const MAX_INLINE_SNAPSHOT_TIMEOUT_MS = 2_500;
@@ -333,6 +335,8 @@ async function captureBoundedSnapshot(options: {
         maxSerializedContentBytes: budget,
         doubleEscapeBudget: true,
         maxStaticTextChars: INLINE_SNAPSHOT_MAX_STATIC_TEXT_CHARS,
+        maxValueChars: INLINE_SNAPSHOT_MAX_VALUE_CHARS,
+        maxLabelChars: INLINE_SNAPSHOT_MAX_LABEL_CHARS,
         inlineFallbackInteractive: true,
         deferPublish: true,
       },

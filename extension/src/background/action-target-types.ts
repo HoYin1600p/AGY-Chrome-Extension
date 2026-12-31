@@ -24,7 +24,11 @@ export interface CreateActionTargetOptions {
 export const MAX_HIT_TEST_DEPTH = 16;
 export const MAX_FOCUS_DEPTH = 16;
 export const GEOMETRY_SETTLE_BUDGET_MS = 150;
+export const GEOMETRY_SETTLE_MAX_ITERATIONS = 16;
 export const GEOMETRY_TOLERANCE_PX = 2;
+export const TRANSIENT_VISIBILITY_RETRY_BUDGET_MS = 280;
+export const TRANSIENT_VISIBILITY_POLL_MS = 35;
+export const TRANSIENT_VISIBILITY_MAX_RETRIES = 8;
 
 export interface CdpBoxModelResult {
   model?: {

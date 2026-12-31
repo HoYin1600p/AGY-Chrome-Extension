@@ -58,7 +58,7 @@ Optional flags:
   deletes temporary directories, and emits the final JSON pass summary only
   after teardown succeeds.
 
-## Checks (47; Checks 45–47 pending live CfT run)
+## Checks (48; Checks 45–48 pending live CfT run)
 
 1. `agy-chrome doctor --json` returns `ok: true` with `warnings: []`.
 2. Native host connects and publishes a live profile descriptor with `profileId` and `browserSessionId`.
@@ -299,3 +299,28 @@ Optional flags:
       does not leak the blocked origin, and either omits `focusedRef` (if the
       302 redirect is observed) or returns the clicked link's pre-navigation
       ref (since `includeSnapshot: false` does not wait for the redirect).
+48. v0.1.7 Colab shadow-modal settle/piercing, `alertdialog` context under
+    `interactiveOnly`, `80`-char inline `value="..."` cap, and `280 ms`
+    connected-element visibility retry (`/v017-colab-sim`; syntax-verified
+    pending live CfT run — live Colab AX root-cause verification remains open
+    until Check 48 or a live capture runs):
+    - **48a:** Async open-shadow dialog (`<colab-sessions-modal>`) populates
+      table rows (`scratchpad`, `GPU`, `Last execution`) and host-labeled
+      `<x-icon-button aria-label="Terminate scratchpad"><button aria-label="">delete</button></x-icon-button>`
+      after `160 ms`, plus a `?mode=budget` variant where 220 primary AX nodes
+      precede/exhaust budget before reaching the modal -> verifies inline
+      `delta.snapshot`, `browser_wait(kind: "text", text: "Last execution")`,
+      `browser_read_text`, and clicking the `@eN` terminate ref without
+      coordinate fallback.
+    - **48b:** Open `"Failed to assign a backend"` `alertdialog` -> verifies
+      `browser_snapshot({ compact: true, interactiveOnly: true })` preserves
+      the heading and `"No backend with GPU available"` `StaticText` with `@eN`
+      refs assigned ONLY to `More info`, `Cancel`, and `Connect`.
+    - **48c:** Six 350-char `Editor content` textareas above bottom
+      `button "L4 (Python 3)"` status chip -> verifies
+      `browser_click(..., { includeSnapshot: true })` caps `value="..."`
+      previews at `80` chars (`…`), stays `<= 10,240 B` `.raw`, and retains
+      `button "L4 (Python 3)"` in `delta.snapshot`.
+    - **48d:** Triggers a transient `120 ms` `display: none` reflow on
+      `Manage sessions` right before `browser_click` on its existing `@eN` ref
+      -> verifies `browser_click` succeeds without `ELEMENT_NOT_VISIBLE`.

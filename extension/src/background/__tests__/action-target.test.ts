@@ -11,7 +11,14 @@ import type {
   StrictViewportMetrics,
   ValidatedRecipient,
 } from "../m3-ports.js";
-import { PolicyError } from "../min-policy.js";
+import {
+  GEOMETRY_SETTLE_MAX_ITERATIONS,
+  TRANSIENT_VISIBILITY_MAX_RETRIES,
+  TRANSIENT_VISIBILITY_POLL_MS,
+} from "../action-target-types.js";
+import { JS_IS_NODE_CONNECTED } from "../action-target-dom-scripts.js";
+import { probeNodeConnectedness } from "../action-target-frame-cdp.js";
+import { PolicyError, makeProtocolError } from "../min-policy.js";
 import type { FrameEntry } from "../frame-reconciler.js";
 import { createTabScheduler } from "../tab-scheduler.js";
 
@@ -2058,7 +2065,12 @@ describe("action-target", () => {
       }
       if (method === "Page.createIsolatedWorld") return { executionContextId: 11 };
       if (method === "DOM.resolveNode") return { object: { objectId: "obj-lbl" } };
-      if (method === "Runtime.callFunctionOn") return { result: { objectId: "obj-pw-ctrl" } };
+      if (method === "Runtime.callFunctionOn") {
+        if (String(params?.functionDeclaration ?? "").startsWith("function(leaf)")) {
+          return { result: { value: { matched: false, targetIsLabel: false } } };
+        }
+        return { result: { objectId: "obj-pw-ctrl" } };
+      }
       return {};
     });
 
@@ -2080,7 +2092,7 @@ describe("action-target", () => {
       documentGeneration: "1",
       frameId: "root",
       sessionId: null,
-      sessionIncarnation: 1,
+      sessionIncarnation: null,
       origin: "https://a.example",
       backendNodeId: 499,
       childDocRevision: 0,
@@ -8043,6 +8055,579 @@ describe("action-target", () => {
           "Should not run",
         ),
       ).toEqual({ label: "Confirm", isolatedCalled: false });
+    });
+  });
+
+  describe("v0.1.7 transient visibility retry & connectedness probe", () => {
+    const REF_TARGET = {
+      type: "ref" as const,
+      ref: "@e1" as const,
+      expectedAttachmentGeneration: "1",
+      expectedDocumentGeneration: "1",
+    };
+
+    const makeBox = (x: number, y: number, w = 40, h = 20) => ({
+      model: { border: [x, y, x + w, y, x + w, y + h, x, y + h] },
+    });
+
+    const makeTrackedCtx = (
+      cdp: CdpPort,
+      options: {
+        signal?: AbortSignal;
+        now?: () => number;
+        sleep?: (label: string, ms?: number) => Promise<void>;
+        assertDocumentGeneration?: (docGen: string) => void;
+        registerCleanup?: (key: string, fn: (c: unknown) => Promise<void>) => void;
+      } = {},
+    ) => {
+      const sleeps: string[] = [];
+      const cleanups = new Map<string, (c: unknown) => Promise<void>>();
+      const ctx: OperationContext = {
+        ...makeCtx(cdp, options.signal),
+        deadlineAtMs: (options.now?.() ?? Date.now()) + 10_000,
+        ...(options.assertDocumentGeneration
+          ? { assertDocumentGeneration: options.assertDocumentGeneration }
+          : {}),
+        trackRawOperation: async (label, factory) => {
+          sleeps.push(label);
+          if (options.sleep) {
+            await options.sleep(label);
+            if (options.signal?.aborted) {
+              throw Object.assign(new Error("Operation aborted."), { name: "AbortError" });
+            }
+            return undefined as never;
+          }
+          return factory();
+        },
+        registerCleanup: (key, fn) => {
+          cleanups.set(key, fn as (c: unknown) => Promise<void>);
+          options.registerCleanup?.(key, fn as (c: unknown) => Promise<void>);
+        },
+      };
+      return { ctx, sleeps, cleanups };
+    };
+
+    it("recovers from delayed visibility beyond 150ms, settles cleanly, and runs hit-test after recovery", async () => {
+      let now = 1000;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        let boxCalls = 0;
+        let hitTestCalls = 0;
+        const fake = makeFakeCdp((_t, method, params) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") return {};
+          if (method === "DOM.getBoxModel") {
+            boxCalls += 1;
+            // Hidden until ~180ms elapsed (beyond 150ms geometry settle budget).
+            if (now < 1180) {
+              throw new Error("Could not compute box model.");
+            }
+            return makeBox(100, 100);
+          }
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-vis-1" } };
+          if (method === "Runtime.callFunctionOn") {
+            if (params?.functionDeclaration === JS_IS_NODE_CONNECTED) {
+              return { result: { value: true } };
+            }
+            return { result: { type: "object", subtype: "null", value: null } };
+          }
+          if (method === "Runtime.releaseObject") return {};
+          if (method === "DOM.getNodeForLocation") {
+            hitTestCalls += 1;
+            return { backendNodeId: 100, frameId: "root" };
+          }
+          if (method === "DOM.describeNode") {
+            return { node: { backendNodeId: 100, nodeName: "BUTTON" } };
+          }
+          return {};
+        });
+        const { ctx, sleeps } = makeTrackedCtx(fake.port, {
+          now: () => now,
+          sleep: async (label) => {
+            now += label === "visibility_retry" ? TRANSIENT_VISIBILITY_POLL_MS : 16;
+          },
+        });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        const recipient = await target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx);
+        expect(recipient.backendNodeId).toBe(100);
+        expect(recipient.point).toEqual({ x: 120, y: 110 });
+        expect(boxCalls).toBeGreaterThanOrEqual(7);
+        expect(hitTestCalls).toBe(1);
+        expect(sleeps.filter((s) => s === "visibility_retry").length).toBeGreaterThanOrEqual(5);
+        expect(fake.calls.filter((c) => c.method === "Runtime.releaseObject").length).toBeGreaterThanOrEqual(5);
+        expect(fake.calls.some((c) => c.method === "DOM.scrollIntoViewIfNeeded")).toBe(true);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("resets prevBox and settleDeadline when a valid box alternates with 0x0", async () => {
+      let now = 2000;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        const boxSequence = [
+          makeBox(10, 10), // valid #1 (starts settleDeadline = 2150)
+          makeBox(10, 10, 0, 0), // collapses to 0x0 -> resets prevBox & settleDeadline
+          makeBox(10, 10), // valid #2 (would falsely match stale prevBox if not reset!)
+          makeBox(50, 50), // moved -> confirms settleDeadline was reset so we did NOT return early
+          makeBox(50, 50), // stable -> returns (70, 60)
+        ];
+        let idx = 0;
+        const fake = makeFakeCdp((_t, method, params) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") return {};
+          if (method === "DOM.getBoxModel") {
+            return boxSequence[Math.min(idx++, boxSequence.length - 1)];
+          }
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-alt" } };
+          if (method === "Runtime.callFunctionOn") {
+            if (params?.functionDeclaration === JS_IS_NODE_CONNECTED) {
+              return { result: { value: true } };
+            }
+            return { result: { type: "object", subtype: "null", value: null } };
+          }
+          if (method === "Runtime.releaseObject") return {};
+          if (method === "DOM.getNodeForLocation") return { backendNodeId: 100, frameId: "root" };
+          if (method === "DOM.describeNode") return { node: { backendNodeId: 100, nodeName: "BUTTON" } };
+          return {};
+        });
+        const { ctx, sleeps } = makeTrackedCtx(fake.port, {
+          now: () => now,
+          sleep: async (label) => {
+            now += label === "visibility_retry" ? TRANSIENT_VISIBILITY_POLL_MS : 16;
+          },
+        });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        const recipient = await target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx);
+        expect(idx).toBe(5);
+        expect(recipient.point).toEqual({ x: 70, y: 60 });
+        expect(sleeps).toEqual([
+          "geometry_settle",
+          "visibility_retry",
+          "geometry_settle",
+          "geometry_settle",
+        ]);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("stops permanently hidden connected node at retry cap with retryable ELEMENT_NOT_VISIBLE", async () => {
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(5000);
+      try {
+        let boxCalls = 0;
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") return {};
+          if (method === "DOM.getBoxModel") {
+            boxCalls += 1;
+            throw new Error("Could not compute box model.");
+          }
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-perm-hidden" } };
+          if (method === "Runtime.callFunctionOn") return { result: { value: true } };
+          if (method === "Runtime.releaseObject") return {};
+          return {};
+        });
+        const { ctx, sleeps } = makeTrackedCtx(fake.port, {
+          now: () => 5000,
+          sleep: async () => undefined,
+        });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        await expect(
+          target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
+        ).rejects.toSatisfy(
+          (err: unknown) =>
+            err instanceof PolicyError &&
+            err.protocolError.code === "ELEMENT_NOT_VISIBLE" &&
+            err.protocolError.outcome === "not_started" &&
+            err.protocolError.retryable === true,
+        );
+        expect(sleeps.filter((s) => s === "visibility_retry")).toHaveLength(
+          TRANSIENT_VISIBILITY_MAX_RETRIES,
+        );
+        expect(boxCalls).toBe(TRANSIENT_VISIBILITY_MAX_RETRIES + 1);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("caps forever-moving visible box at GEOMETRY_SETTLE_MAX_ITERATIONS on a frozen clock", async () => {
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(5000);
+      try {
+        let boxCalls = 0;
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") return {};
+          if (method === "DOM.getBoxModel") {
+            boxCalls += 1;
+            return makeBox(10 + boxCalls * 10, 10);
+          }
+          if (method === "DOM.getNodeForLocation") return { backendNodeId: 100, frameId: "root" };
+          if (method === "DOM.describeNode") return { node: { backendNodeId: 100, nodeName: "BUTTON" } };
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-cap" } };
+          if (method === "Runtime.callFunctionOn") {
+            return { result: { type: "object", subtype: "null", value: null } };
+          }
+          return {};
+        });
+        const { ctx, sleeps } = makeTrackedCtx(fake.port, {
+          now: () => 5000,
+          sleep: async () => undefined,
+        });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        const recipient = await target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx);
+        expect(boxCalls).toBe(GEOMETRY_SETTLE_MAX_ITERATIONS);
+        expect(sleeps.filter((s) => s === "geometry_settle")).toHaveLength(
+          GEOMETRY_SETTLE_MAX_ITERATIONS - 1,
+        );
+        expect(recipient.point).toEqual({ x: 10 + boxCalls * 10 + 20, y: 20 });
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("fails fast with zero retry sleeps when node is disconnected (isConnected === false)", async () => {
+      const fake = makeFakeCdp((_t, method, params) => {
+        if (method === "DOM.scrollIntoViewIfNeeded") return {};
+        if (method === "DOM.getBoxModel") throw new Error("Could not compute box model.");
+        if (method === "DOM.resolveNode") return { object: { objectId: "obj-disc" } };
+        if (method === "Runtime.callFunctionOn") {
+          expect(params?.functionDeclaration).toBe(JS_IS_NODE_CONNECTED);
+          return { result: { value: false } };
+        }
+        if (method === "Runtime.releaseObject") return {};
+        return {};
+      });
+      const { ctx, sleeps } = makeTrackedCtx(fake.port);
+      const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+      await expect(
+        target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof PolicyError &&
+          err.protocolError.code === "ELEMENT_NOT_VISIBLE" &&
+          err.protocolError.outcome === "not_started" &&
+          err.protocolError.retryable === true,
+      );
+      expect(sleeps).toEqual([]);
+      expect(fake.calls.some((c) => c.method === "Runtime.releaseObject")).toBe(true);
+    });
+
+    it("maps missing node from both DOM.getBoxModel and DOM.resolveNode to STALE_ELEMENT_REF", async () => {
+      // (a) Missing node directly from DOM.getBoxModel.
+      {
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") return {};
+          if (method === "DOM.getBoxModel") throw new Error("No node with given id found");
+          return {};
+        });
+        const { ctx, sleeps } = makeTrackedCtx(fake.port);
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        await expect(
+          target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
+        ).rejects.toSatisfy(
+          (err: unknown) => err instanceof PolicyError && err.protocolError.code === "STALE_ELEMENT_REF",
+        );
+        expect(sleeps).toEqual([]);
+        expect(fake.calls.some((c) => c.method === "DOM.resolveNode")).toBe(false);
+      }
+
+      // (b) Missing node from DOM.resolveNode during connectedness probe.
+      {
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") return {};
+          if (method === "DOM.getBoxModel") throw new Error("Could not compute box model.");
+          if (method === "DOM.resolveNode") throw new Error("Could not find node with given id");
+          return {};
+        });
+        const { ctx, sleeps } = makeTrackedCtx(fake.port);
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        await expect(
+          target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
+        ).rejects.toSatisfy(
+          (err: unknown) => err instanceof PolicyError && err.protocolError.code === "STALE_ELEMENT_REF",
+        );
+        expect(sleeps).toEqual([]);
+      }
+    });
+
+    it("handles abort during probe (releasing objectId via cleanup) and abort during retry sleep", async () => {
+      // (a) Abort right after DOM.resolveNode returns objectId -> deferred cleanup registered & AbortError rethrown.
+      {
+        const controller = new AbortController();
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") return {};
+          if (method === "DOM.getBoxModel") throw new Error("Could not compute box model.");
+          if (method === "DOM.resolveNode") {
+            controller.abort();
+            return { object: { objectId: "obj-abort-probe" } };
+          }
+          return {};
+        });
+        const { ctx, cleanups } = makeTrackedCtx(fake.port, { signal: controller.signal });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        await expect(
+          target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
+        ).rejects.toSatisfy((err: unknown) => err instanceof Error && err.name === "AbortError");
+        expect(Array.from(cleanups.keys()).some((k) => k.includes("obj-abort-probe"))).toBe(true);
+        expect(fake.calls.some((c) => c.method === "Runtime.callFunctionOn")).toBe(false);
+      }
+
+      // (b) Abort during real visibility_retry sleep cancels timer immediately.
+      {
+        const controller = new AbortController();
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") return {};
+          if (method === "DOM.getBoxModel") throw new Error("Could not compute box model.");
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-abort-sleep" } };
+          if (method === "Runtime.callFunctionOn") return { result: { value: true } };
+          if (method === "Runtime.releaseObject") return {};
+          return {};
+        });
+        const { ctx } = makeTrackedCtx(fake.port, { signal: controller.signal });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        const promise = target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx);
+        setTimeout(() => controller.abort(), 5);
+        await expect(promise).rejects.toSatisfy(
+          (err: unknown) => err instanceof Error && err.name === "AbortError",
+        );
+        expect(fake.calls.some((c) => c.method === "Runtime.releaseObject")).toBe(true);
+      }
+    });
+
+    it("preserves PolicyError and unexpected CDP transport errors in probeNodeConnectedness and scroll catch", async () => {
+      const dialogPolicyError = new PolicyError(
+        makeProtocolError("ACTION_DENIED_BY_POLICY", "Policy interrupted command.", "not_started", false),
+      );
+      const makeScope = (cdp: CdpPort) => ({
+        cdp,
+        tabId: 1,
+        sessionId: null,
+        frameId: "root",
+        attachmentGeneration: "1",
+        signal: new AbortController().signal,
+      });
+
+      // (a) PolicyError from DOM.resolveNode is rethrown.
+      {
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.resolveNode") throw dialogPolicyError;
+          return {};
+        });
+        await expect(probeNodeConnectedness(makeScope(fake.port), 100)).rejects.toBe(
+          dialogPolicyError,
+        );
+      }
+
+      // (b) Unexpected transport error from DOM.resolveNode is rethrown (not collapsed to "indeterminate").
+      {
+        const transportErr = new Error("Debugger session detached unexpectedly.");
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.resolveNode") throw transportErr;
+          return {};
+        });
+        await expect(probeNodeConnectedness(makeScope(fake.port), 100)).rejects.toBe(transportErr);
+      }
+
+      // (c) Benign empty {} from DOM.resolveNode returns "indeterminate".
+      {
+        const fake = makeFakeCdp(() => ({}));
+        await expect(probeNodeConnectedness(makeScope(fake.port), 100)).resolves.toBe("indeterminate");
+      }
+
+      // (d) PolicyError from DOM.scrollIntoViewIfNeeded is rethrown (not swallowed).
+      {
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") throw dialogPolicyError;
+          return {};
+        });
+        const { ctx } = makeTrackedCtx(fake.port);
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        await expect(
+          target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
+        ).rejects.toBe(dialogPolicyError);
+      }
+    });
+
+    it("throws STALE_ELEMENT_REF on mid-retry documentGeneration, childDocRevision, or sessionIncarnation drift", async () => {
+      // (a) documentGeneration drift during retry sleep.
+      {
+        let docGen = "1";
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") return {};
+          if (method === "DOM.getBoxModel") throw new Error("Could not compute box model.");
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-drift-doc" } };
+          if (method === "Runtime.callFunctionOn") return { result: { value: true } };
+          if (method === "Runtime.releaseObject") return {};
+          return {};
+        });
+        const { ctx } = makeTrackedCtx(fake.port, {
+          assertDocumentGeneration: (expected) => {
+            if (docGen !== expected) {
+              throw new PolicyError(
+                makeProtocolError("STALE_ELEMENT_REF", "doc rotated", "not_started", true),
+              );
+            }
+          },
+          sleep: async () => {
+            docGen = "2";
+          },
+        });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        await expect(
+          target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
+        ).rejects.toSatisfy(
+          (err: unknown) => err instanceof PolicyError && err.protocolError.code === "STALE_ELEMENT_REF",
+        );
+      }
+
+      // (b) childDocRevision drift during connectedness probe.
+      {
+        let rev = 0;
+        const resolver = makeFakeResolver({ root: ROOT_FRAME });
+        vi.mocked(resolver.getChildDocRevision).mockImplementation(() => rev);
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") return {};
+          if (method === "DOM.getBoxModel") throw new Error("Could not compute box model.");
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-drift-rev" } };
+          if (method === "Runtime.callFunctionOn") {
+            rev = 1;
+            return { result: { value: true } };
+          }
+          if (method === "Runtime.releaseObject") return {};
+          return {};
+        });
+        const { ctx } = makeTrackedCtx(fake.port, { sleep: async () => undefined });
+        const target = createActionTarget(resolver);
+        await expect(
+          target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
+        ).rejects.toSatisfy(
+          (err: unknown) => err instanceof PolicyError && err.protocolError.code === "STALE_ELEMENT_REF",
+        );
+      }
+
+      // (c) sessionIncarnation drift on pinned frame during retry sleep.
+      {
+        const frames: Record<string, FrameEntry> = {
+          root: { ...ROOT_FRAME, sessionIncarnation: 1 },
+        };
+        const resolver = makeFakeResolver(frames);
+        vi.mocked(resolver.pinRefIdentity).mockImplementation((_t, docGen, ref, attGen) => ({
+          ref,
+          tabId: 1,
+          attachmentGeneration: attGen,
+          documentGeneration: docGen,
+          frameId: "root",
+          sessionId: null,
+          sessionIncarnation: 1,
+          origin: "https://a.example",
+          backendNodeId: 100,
+          childDocRevision: 0,
+          ancestorFrameDeps: [],
+        }));
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") return {};
+          if (method === "DOM.getBoxModel") throw new Error("Could not compute box model.");
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-drift-inc" } };
+          if (method === "Runtime.callFunctionOn") return { result: { value: true } };
+          if (method === "Runtime.releaseObject") return {};
+          return {};
+        });
+        const { ctx } = makeTrackedCtx(fake.port, {
+          sleep: async () => {
+            frames.root = { ...ROOT_FRAME, sessionIncarnation: 2 };
+          },
+        });
+        const target = createActionTarget(resolver);
+        await expect(
+          target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
+        ).rejects.toSatisfy(
+          (err: unknown) => err instanceof PolicyError && err.protocolError.code === "STALE_ELEMENT_REF",
+        );
+      }
+    });
+
+    it("never scrolls when allowScroll: false and skips visibility retry/probe when allowVisibilityRetry: false", async () => {
+      // (a) allowScroll: false never calls DOM.scrollIntoViewIfNeeded even on connected visibility recovery.
+      {
+        let boxCalls = 0;
+        const fake = makeFakeCdp((_t, method, params) => {
+          if (method === "DOM.getBoxModel") {
+            boxCalls += 1;
+            if (boxCalls === 1) throw new Error("Could not compute box model.");
+            return makeBox(20, 20);
+          }
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-noscroll" } };
+          if (method === "Runtime.callFunctionOn") {
+            if (params?.functionDeclaration === JS_IS_NODE_CONNECTED) {
+              return { result: { value: true } };
+            }
+            return { result: { type: "object", subtype: "null", value: null } };
+          }
+          if (method === "Runtime.releaseObject") return {};
+          if (method === "DOM.getNodeForLocation") return { backendNodeId: 100, frameId: "root" };
+          if (method === "DOM.describeNode") return { node: { backendNodeId: 100, nodeName: "BUTTON" } };
+          return {};
+        });
+        const { ctx } = makeTrackedCtx(fake.port, { sleep: async () => undefined });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        const recipient = await target.resolvePointerTarget(
+          1,
+          "1",
+          REF_TARGET,
+          { allowScroll: false },
+          ctx,
+        );
+        expect(recipient.backendNodeId).toBe(100);
+        expect(fake.calls.some((c) => c.method === "DOM.scrollIntoViewIfNeeded")).toBe(false);
+      }
+
+      // (b) allowScroll: false, allowVisibilityRetry: false never scrolls, probes, or sleeps.
+      {
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.getBoxModel") throw new Error("Could not compute box model.");
+          return {};
+        });
+        const { ctx, sleeps } = makeTrackedCtx(fake.port);
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        await expect(
+          target.resolvePointerTarget(
+            1,
+            "1",
+            REF_TARGET,
+            { allowScroll: false, allowVisibilityRetry: false },
+            ctx,
+          ),
+        ).rejects.toSatisfy(
+          (err: unknown) =>
+            err instanceof PolicyError &&
+            err.protocolError.code === "ELEMENT_NOT_VISIBLE" &&
+            err.protocolError.retryable === true,
+        );
+        expect(sleeps).toEqual([]);
+        expect(fake.calls.map((c) => c.method)).toEqual(["DOM.getBoxModel"]);
+      }
+    });
+
+    it("preserves projection failure as STALE_ELEMENT_REF after visibility recovery", async () => {
+      let boxCalls = 0;
+      const resolver = makeFakeResolver({ root: ROOT_FRAME });
+      vi.mocked(resolver.projectBoxToRoot).mockResolvedValue(null);
+      const fake = makeFakeCdp((_t, method) => {
+        if (method === "DOM.scrollIntoViewIfNeeded") return {};
+        if (method === "DOM.getBoxModel") {
+          boxCalls += 1;
+          if (boxCalls === 1) throw new Error("Could not compute box model.");
+          return makeBox(20, 20);
+        }
+        if (method === "DOM.resolveNode") return { object: { objectId: "obj-proj-fail" } };
+        if (method === "Runtime.callFunctionOn") return { result: { value: true } };
+        if (method === "Runtime.releaseObject") return {};
+        return {};
+      });
+      const { ctx } = makeTrackedCtx(fake.port, { sleep: async () => undefined });
+      const target = createActionTarget(resolver);
+      await expect(
+        target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
+      ).rejects.toSatisfy(
+        (err: unknown) => err instanceof PolicyError && err.protocolError.code === "STALE_ELEMENT_REF",
+      );
     });
   });
 });

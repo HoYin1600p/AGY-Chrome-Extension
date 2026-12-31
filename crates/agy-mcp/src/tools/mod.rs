@@ -263,7 +263,7 @@ pub struct BrowserSnapshotParams {
     /// Optional frame ID to restrict the snapshot to.
     #[serde(default)]
     pub frame_id: Option<String>,
-    /// When `true`, include only interactive semantic elements.
+    /// When `true`, include only interactive semantic elements; active `dialog`/`alertdialog`/`alert` modals also retain bounded non-ref header, heading, and concise body text.
     #[serde(default)]
     pub interactive_only: Option<bool>,
     /// When `true`, return a compact snapshot that omits redundant `refs` entries (emitting `refs: []`) and skips unused box measurements. Defaults to `false`.

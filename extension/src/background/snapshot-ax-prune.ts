@@ -10,6 +10,38 @@ export const PRIORITY_FALLBACK_ROLES = new Set<string>([
   "status",
 ]);
 
+export const MODAL_ROLES = new Set<string>([
+  "dialog",
+  "alertdialog",
+  "alert",
+]);
+
+export const MODAL_CONTEXT_MAX_CHARS_PER_LINE = 200;
+export const MODAL_CONTEXT_MAX_LINES = 12;
+export const MODAL_CONTEXT_MAX_BYTES = 1_200;
+
+export interface ModalContextBudget {
+  readonly maxLines: number;
+  readonly maxCharsPerLine: number;
+  readonly maxBytes: number;
+}
+
+export function createModalContextBudget(
+  byteLimit: number,
+  maxStaticTextChars?: number | null,
+): ModalContextBudget {
+  return {
+    maxLines: MODAL_CONTEXT_MAX_LINES,
+    maxCharsPerLine: Math.min(
+      typeof maxStaticTextChars === "number" && Number.isFinite(maxStaticTextChars) && maxStaticTextChars > 0
+        ? Math.floor(maxStaticTextChars)
+        : MODAL_CONTEXT_MAX_CHARS_PER_LINE,
+      MODAL_CONTEXT_MAX_CHARS_PER_LINE,
+    ),
+    maxBytes: Math.min(MODAL_CONTEXT_MAX_BYTES, Math.max(64, Math.floor(byteLimit * 0.35))),
+  };
+}
+
 export const LAYOUT_TABLE_ROLES = new Set<string>([
   "LayoutTable",
   "LayoutTableRow",
@@ -23,6 +55,7 @@ export interface AxPruneNodeLike {
   name?: { value?: unknown };
   value?: { value?: unknown };
   properties?: Array<{ name: string; value?: { value?: unknown } }>;
+  ignoredReasons?: Array<{ name: string; value?: { value?: unknown } }>;
   childIds?: string[];
   parentId?: string;
   backendDOMNodeId?: number;

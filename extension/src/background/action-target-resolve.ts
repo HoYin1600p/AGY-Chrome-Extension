@@ -14,6 +14,7 @@ import {
   ancestorDepsEqual,
   assertAncestorDepsMatch,
   assertFrameAllowedOrThrow,
+  probeNodeConnectedness,
   sameSessionAndFrame,
 } from "./action-target-frame-cdp.js";
 import { hitTestRecursive } from "./action-target-hit-test.js";
@@ -28,8 +29,13 @@ import {
 import type { CdpBoxModelResult } from "./action-target-types.js";
 import {
   GEOMETRY_SETTLE_BUDGET_MS,
+  GEOMETRY_SETTLE_MAX_ITERATIONS,
+  TRANSIENT_VISIBILITY_MAX_RETRIES,
+  TRANSIENT_VISIBILITY_POLL_MS,
+  TRANSIENT_VISIBILITY_RETRY_BUDGET_MS,
   boxesClose,
   isBoxModelUnavailableError,
+  isMissingNodeError,
   makeTarget,
   quadToBoundingBox,
   requireAttachmentGen,
@@ -70,29 +76,162 @@ function makeStale(message: string, outcome: "not_started" | "unknown"): PolicyE
   );
 }
 
+function assertPinnedFrameStable(
+  resolver: ActionTargetResolverPort,
+  tabId: number,
+  attachmentGeneration: AttachmentGeneration,
+  documentGeneration: DocumentGeneration,
+  pinned: PinnedRefIdentity,
+  ctx: OperationContext,
+): void {
+  ctx.assertActive();
+  ctx.assertDocumentGeneration?.(documentGeneration);
+  if (requireAttachmentGen(ctx) !== attachmentGeneration) {
+    throw makeStale("Attachment generation changed during target resolution.", "not_started");
+  }
+  assertFrameAllowedOrThrow(resolver, tabId, pinned.frameId);
+  assertAncestorDepsMatch(resolver, tabId, pinned.ancestorFrameDeps);
+  const liveFrame = resolver.getFrameEntry(tabId, pinned.frameId);
+  if (
+    !liveFrame ||
+    liveFrame.sessionId !== pinned.sessionId ||
+    liveFrame.sessionIncarnation !== pinned.sessionIncarnation ||
+    resolver.getChildDocRevision(tabId, pinned.frameId) !== pinned.childDocRevision
+  ) {
+    throw makeStale(
+      `Frame "${pinned.frameId}" changed during target resolution.`,
+      "not_started",
+    );
+  }
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    const err =
+      signal.reason instanceof Error && signal.reason.name === "AbortError"
+        ? signal.reason
+        : Object.assign(new Error("Operation aborted."), { name: "AbortError" });
+    return Promise.reject(err);
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err =
+        signal.reason instanceof Error && signal.reason.name === "AbortError"
+          ? signal.reason
+          : Object.assign(new Error("Operation aborted."), { name: "AbortError" });
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function tryScrollIntoViewIfNeeded(
+  ctx: OperationContext,
+  tabId: number,
+  attachmentGeneration: AttachmentGeneration,
+  pinned: PinnedRefIdentity,
+): Promise<void> {
+  try {
+    await ctx.scopedCdp.sendCommand(
+      makeTarget(tabId, pinned.sessionId),
+      "DOM.scrollIntoViewIfNeeded",
+      { backendNodeId: pinned.backendNodeId },
+      attachmentGeneration,
+      ctx.signal,
+    );
+  } catch (err) {
+    rethrowIfAborted(err, ctx.signal);
+    if (err instanceof PolicyError) {
+      throw err;
+    }
+  }
+}
+
 async function settleRefBoundingBox(
   resolver: ActionTargetResolverPort,
   tabId: number,
   attachmentGeneration: AttachmentGeneration,
+  documentGeneration: DocumentGeneration,
   pinned: PinnedRefIdentity,
   ctx: OperationContext,
+  options: {
+    readonly allowScroll: boolean;
+    readonly allowVisibilityRetry: boolean;
+  },
 ): Promise<BoundingBox> {
-  const settleDeadline = Date.now() + GEOMETRY_SETTLE_BUDGET_MS;
+  const visibilityDeadline = Math.min(
+    ctx.deadlineAtMs,
+    Date.now() + TRANSIENT_VISIBILITY_RETRY_BUDGET_MS,
+  );
+  let settleDeadline: number | null = null;
   let prevBox: BoundingBox | null = null;
+  let visibilityRetries = 0;
+  let settleIterations = 0;
+  const pinnedScope = makeScope(ctx, tabId, attachmentGeneration, pinned);
+
   while (true) {
-    ctx.assertActive();
-    let boxRes: CdpBoxModelResult;
+    assertPinnedFrameStable(
+      resolver,
+      tabId,
+      attachmentGeneration,
+      documentGeneration,
+      pinned,
+      ctx,
+    );
+    let localBox: BoundingBox | null = null;
+    let boxUnavailable = false;
     try {
-      boxRes = await ctx.scopedCdp.sendCommand<CdpBoxModelResult>(
+      const boxRes = await ctx.scopedCdp.sendCommand<CdpBoxModelResult>(
         makeTarget(tabId, pinned.sessionId),
         "DOM.getBoxModel",
         { backendNodeId: pinned.backendNodeId },
         attachmentGeneration,
         ctx.signal,
       );
+      const localQuad = boxRes?.model?.border ?? boxRes?.model?.content;
+      localBox = localQuad ? quadToBoundingBox(localQuad) : null;
+      if (!localBox || localBox.width <= 0 || localBox.height <= 0) {
+        boxUnavailable = true;
+      }
     } catch (err) {
       rethrowIfAborted(err, ctx.signal);
+      if (err instanceof PolicyError) {
+        throw err;
+      }
+      if (isMissingNodeError(err)) {
+        throw makeStale(
+          `Element ref "${pinned.ref}" is no longer present in the document.`,
+          "not_started",
+        );
+      }
       if (isBoxModelUnavailableError(err)) {
+        boxUnavailable = true;
+      } else {
+        throw err;
+      }
+    }
+
+    if (boxUnavailable) {
+      prevBox = null;
+      settleDeadline = null;
+      assertPinnedFrameStable(
+        resolver,
+        tabId,
+        attachmentGeneration,
+        documentGeneration,
+        pinned,
+        ctx,
+      );
+      if (
+        !options.allowVisibilityRetry ||
+        Date.now() >= visibilityDeadline ||
+        visibilityRetries >= TRANSIENT_VISIBILITY_MAX_RETRIES
+      ) {
         throw new PolicyError(
           makeProtocolError(
             "ELEMENT_NOT_VISIBLE",
@@ -102,26 +241,86 @@ async function settleRefBoundingBox(
           ),
         );
       }
-      throw err;
-    }
-    const localQuad = boxRes?.model?.border ?? boxRes?.model?.content;
-    const localBox = localQuad ? quadToBoundingBox(localQuad) : null;
-    if (!localBox || localBox.width <= 0 || localBox.height <= 0) {
-      throw new PolicyError(
-        makeProtocolError(
-          "ELEMENT_NOT_VISIBLE",
-          `Element ref "${pinned.ref}" has no visible layout box.`,
-          "not_started",
-          true,
-        ),
+      const connectedness = await probeNodeConnectedness(
+        pinnedScope,
+        pinned.backendNodeId,
       );
+      assertPinnedFrameStable(
+        resolver,
+        tabId,
+        attachmentGeneration,
+        documentGeneration,
+        pinned,
+        ctx,
+      );
+      if (connectedness === "not_found") {
+        throw makeStale(
+          `Element ref "${pinned.ref}" is no longer present in the document.`,
+          "not_started",
+        );
+      }
+      if (connectedness !== "connected") {
+        throw new PolicyError(
+          makeProtocolError(
+            "ELEMENT_NOT_VISIBLE",
+            `Element ref "${pinned.ref}" has no visible layout box.`,
+            "not_started",
+            true,
+          ),
+        );
+      }
+      const remainingMs = visibilityDeadline - Date.now();
+      if (remainingMs <= 0 || visibilityRetries >= TRANSIENT_VISIBILITY_MAX_RETRIES) {
+        throw new PolicyError(
+          makeProtocolError(
+            "ELEMENT_NOT_VISIBLE",
+            `Element ref "${pinned.ref}" has no visible layout box.`,
+            "not_started",
+            true,
+          ),
+        );
+      }
+      const sleepMs = Math.min(TRANSIENT_VISIBILITY_POLL_MS, Math.max(1, remainingMs));
+      await ctx.trackRawOperation("visibility_retry", () =>
+        sleepWithAbort(sleepMs, ctx.signal),
+      );
+      assertPinnedFrameStable(
+        resolver,
+        tabId,
+        attachmentGeneration,
+        documentGeneration,
+        pinned,
+        ctx,
+      );
+      if (options.allowScroll) {
+        await tryScrollIntoViewIfNeeded(ctx, tabId, attachmentGeneration, pinned);
+        assertPinnedFrameStable(
+          resolver,
+          tabId,
+          attachmentGeneration,
+          documentGeneration,
+          pinned,
+          ctx,
+        );
+      }
+      visibilityRetries += 1;
+      continue;
     }
+
     const rootBox = await resolver.projectBoxToRoot(
       tabId,
       pinned.frameId,
-      localBox,
+      localBox!,
       ctx.scopedCdp,
       ctx.signal,
+    );
+    assertPinnedFrameStable(
+      resolver,
+      tabId,
+      attachmentGeneration,
+      documentGeneration,
+      pinned,
+      ctx,
     );
     if (!rootBox || rootBox.width <= 0 || rootBox.height <= 0) {
       throw makeStale(
@@ -129,13 +328,23 @@ async function settleRefBoundingBox(
         "not_started",
       );
     }
-    if ((prevBox && boxesClose(prevBox, rootBox)) || Date.now() >= settleDeadline) {
+    if (settleDeadline === null) {
+      settleDeadline = Math.min(
+        ctx.deadlineAtMs,
+        Date.now() + GEOMETRY_SETTLE_BUDGET_MS,
+      );
+    }
+    settleIterations += 1;
+    if (
+      (prevBox && boxesClose(prevBox, rootBox)) ||
+      Date.now() >= settleDeadline ||
+      settleIterations >= GEOMETRY_SETTLE_MAX_ITERATIONS
+    ) {
       return rootBox;
     }
     prevBox = rootBox;
-    await ctx.trackRawOperation(
-      "geometry_settle",
-      () => new Promise<void>((resolve) => setTimeout(resolve, 16)),
+    await ctx.trackRawOperation("geometry_settle", () =>
+      sleepWithAbort(16, ctx.signal),
     );
   }
 }
@@ -277,21 +486,22 @@ export async function resolvePointerTarget(
   assertFrameAllowedOrThrow(resolver, tabId, pinned.frameId);
   assertAncestorDepsMatch(resolver, tabId, pinned.ancestorFrameDeps);
 
-  if (options.allowScroll !== false) {
-    await ctx.scopedCdp
-      .sendCommand(
-        makeTarget(tabId, pinned.sessionId),
-        "DOM.scrollIntoViewIfNeeded",
-        { backendNodeId: pinned.backendNodeId },
-        attachmentGeneration,
-        ctx.signal,
-      )
-      .catch((err) => {
-        rethrowIfAborted(err, ctx.signal);
-      });
+  const allowScroll = options.allowScroll !== false;
+  const allowVisibilityRetry = options.allowVisibilityRetry !== false;
+
+  if (allowScroll) {
+    await tryScrollIntoViewIfNeeded(ctx, tabId, attachmentGeneration, pinned);
   }
 
-  const settledBox = await settleRefBoundingBox(resolver, tabId, attachmentGeneration, pinned, ctx);
+  const settledBox = await settleRefBoundingBox(
+    resolver,
+    tabId,
+    attachmentGeneration,
+    documentGeneration,
+    pinned,
+    ctx,
+    { allowScroll, allowVisibilityRetry },
+  );
   const latestViewport = await resolver.getStrictViewport(tabId, ctx.scopedCdp, ctx.signal);
   const point: CoordinatePoint = {
     x: settledBox.x + settledBox.width / 2,
