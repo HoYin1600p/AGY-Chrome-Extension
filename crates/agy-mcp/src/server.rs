@@ -79,7 +79,14 @@ impl McpServer {
     /// Report connected Chrome profiles, active profile status, controlled tabs, and active dialogs.
     #[tool(
         name = "browser_status",
-        description = "Inspect connected Chrome profiles, active profile state, controlled tabs, pending approvals, and active JavaScript dialogs. Returns connected: false with empty arrays when no profile is connected."
+        description = "Inspect connected Chrome profiles, active profile state, controlled tabs, pending approvals, and active JavaScript dialogs. Returns connected: false with empty arrays when no profile is connected.",
+        annotations(
+            title = "Browser Status",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_status(
         &self,
@@ -92,7 +99,14 @@ impl McpServer {
     /// List open Chrome tabs in the selected profile.
     #[tool(
         name = "browser_tab_list",
-        description = "List open Chrome tabs in the selected profile. Returns controlled tabs by default; set includeAll to true to include uncontrolled tabs."
+        description = "List open Chrome tabs in the selected profile. Returns controlled tabs by default; set includeAll to true to include uncontrolled tabs.",
+        annotations(
+            title = "List Tabs",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_tab_list(
         &self,
@@ -119,7 +133,14 @@ impl McpServer {
     /// Open a browser tab to the specified URL (use `"about:blank"` for a blank tab).
     #[tool(
         name = "browser_tab_open",
-        description = "Open a new Chrome tab to the specified URL (use 'about:blank' for a blank tab) and optionally claim a control lease. Set includeSnapshot to true (cannot be combined with claim: false) to return a compact inline snapshot (to help keep output inline under 10 KiB) within the 8 MiB MCP output budget."
+        description = "Open a new Chrome tab to the specified URL (use 'about:blank' for a blank tab) and optionally claim a control lease. Set includeSnapshot to true (cannot be combined with claim: false) to return a compact inline snapshot (to help keep output inline under 10 KiB) within the 8 MiB MCP output budget.",
+        annotations(
+            title = "Open Tab",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_tab_open(
         &self,
@@ -145,7 +166,14 @@ impl McpServer {
     /// Claim a control lease on an existing Chrome tab.
     #[tool(
         name = "browser_tab_claim",
-        description = "Claim a fenced control lease on an existing Chrome tab. Set takeover to true to atomically displace an existing lease. Never exposes resumeCredential."
+        description = "Claim a fenced control lease on an existing Chrome tab. Set takeover to true to atomically displace an existing lease. Never exposes resumeCredential.",
+        annotations(
+            title = "Claim Tab Lease",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_tab_claim(
         &self,
@@ -179,7 +207,14 @@ impl McpServer {
     /// Release a control lease on a controlled Chrome tab, optionally closing it.
     #[tool(
         name = "browser_tab_release",
-        description = "Release a fenced control lease on a controlled Chrome tab and optionally close the tab when closeTab is true."
+        description = "Release a fenced control lease on a controlled Chrome tab and optionally close the tab when closeTab is true.",
+        annotations(
+            title = "Release Tab Lease",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     pub async fn browser_tab_release(
         &self,
@@ -210,7 +245,14 @@ impl McpServer {
     /// Capture an accessibility and DOM snapshot of a controlled tab.
     #[tool(
         name = "browser_snapshot",
-        description = "Capture an accessibility and DOM snapshot of a controlled Chrome tab with fenced @eN element references and untrusted content provenance metadata. Set compact to true to omit redundant refs entries (emitting refs: []) and skip unused box measurements. Prefer compact: true (and interactiveOnly: true on prose-heavy pages) to help keep output inline under 10 KiB."
+        description = "Capture an accessibility and DOM snapshot of a controlled Chrome tab with fenced @eN element references and untrusted content provenance metadata. Set compact to true to omit redundant refs entries (emitting refs: []) and skip unused box measurements. Prefer compact: true (and interactiveOnly: true on prose-heavy pages) to help keep output inline under 10 KiB.",
+        annotations(
+            title = "Capture Accessibility Snapshot",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_snapshot(
         &self,
@@ -235,7 +277,14 @@ impl McpServer {
     /// Read text from a controlled tab (page, frame, ref, or viewport coordinates).
     #[tool(
         name = "browser_read_text",
-        description = "Read text from a controlled Chrome tab (full page, frameId, @eN ref, or viewport coordinates) wrapped in untrusted content provenance metadata."
+        description = "Read text from a controlled Chrome tab (full page, frameId, @eN ref, or viewport coordinates) wrapped in untrusted content provenance metadata.",
+        annotations(
+            title = "Read Page Text",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_read_text(
         &self,
@@ -260,7 +309,14 @@ impl McpServer {
     /// Navigate a controlled tab (`goto`, `back`, `forward`, or `reload`).
     #[tool(
         name = "browser_navigate",
-        description = "Navigate a controlled Chrome tab using action 'goto', 'back', 'forward', or 'reload'. Set includeSnapshot to true to return a compact inline post-action snapshot within the 8 MiB MCP output budget."
+        description = "Navigate a controlled Chrome tab using action 'goto', 'back', 'forward', or 'reload'. Set includeSnapshot to true to return a compact inline post-action snapshot within the 8 MiB MCP output budget.",
+        annotations(
+            title = "Navigate Tab",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_navigate(
         &self,
@@ -287,7 +343,14 @@ impl McpServer {
     /// Capture a screenshot of a controlled tab, enforcing the 8 MiB MCP output budget.
     #[tool(
         name = "browser_screenshot",
-        description = "Capture a screenshot of a controlled Chrome tab, returning an image content block plus metadata JSON within the 8 MiB MCP output budget. Supports fullPage, clip, and annotate (Set-of-Mark overlays)."
+        description = "Capture a screenshot of a controlled Chrome tab, returning an image content block plus metadata JSON within the 8 MiB MCP output budget. Supports fullPage, clip, and annotate (Set-of-Mark overlays).",
+        annotations(
+            title = "Capture Screenshot",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_screenshot(
         &self,
@@ -312,7 +375,14 @@ impl McpServer {
     /// Click an element reference or viewport coordinates in a controlled tab.
     #[tool(
         name = "browser_click",
-        description = "Click a fenced @eN element reference or viewport CSS coordinates in a controlled Chrome tab. Supports mouse button, clickCount (1..=3), modifiers, force, and includeSnapshot."
+        description = "Click a fenced @eN element reference or viewport CSS coordinates in a controlled Chrome tab. Supports mouse button, clickCount (1..=3), modifiers, force, and includeSnapshot.",
+        annotations(
+            title = "Click Element",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_click(
         &self,
@@ -339,7 +409,14 @@ impl McpServer {
     /// Type text into a targeted or currently focused element in a controlled tab.
     #[tool(
         name = "browser_type",
-        description = "Type text into an optional target element or the currently focused element in a controlled Chrome tab. Supports clearFirst, submit, delayMs (0..=2000), and includeSnapshot."
+        description = "Type text into an optional target element or the currently focused element in a controlled Chrome tab. Supports clearFirst, submit, delayMs (0..=2000), and includeSnapshot.",
+        annotations(
+            title = "Type Text",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_type(
         &self,
@@ -366,7 +443,14 @@ impl McpServer {
     /// Press a keyboard key with optional modifiers in a controlled tab.
     #[tool(
         name = "browser_press_key",
-        description = "Dispatch a key press (with optional modifiers and target element focus) in a controlled Chrome tab. Set includeSnapshot to true to return a compact inline post-action snapshot."
+        description = "Dispatch a key press (with optional modifiers and target element focus) in a controlled Chrome tab. Set includeSnapshot to true to return a compact inline post-action snapshot.",
+        annotations(
+            title = "Press Key",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_press_key(
         &self,
@@ -393,7 +477,14 @@ impl McpServer {
     /// Fill one or more form fields in a controlled tab and optionally submit.
     #[tool(
         name = "browser_fill_form",
-        description = "Fill 1..=64 form fields (text, select, checkbox, or radio) in a controlled Chrome tab and optionally click submitTarget. Rejects radio value 'false' because checked radios cannot be unchecked by clicking. Set includeSnapshot to true to return a compact inline post-action snapshot."
+        description = "Fill 1..=64 form fields (text, select, checkbox, or radio) in a controlled Chrome tab and optionally click submitTarget. Rejects radio value 'false' because checked radios cannot be unchecked by clicking. Set includeSnapshot to true to return a compact inline post-action snapshot.",
+        annotations(
+            title = "Fill Form",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_fill_form(
         &self,
@@ -420,7 +511,14 @@ impl McpServer {
     /// Perform hover, move, or drag pointer interactions in a controlled tab.
     #[tool(
         name = "browser_pointer",
-        description = "Perform a pointer 'hover', 'move', or 'drag' interaction in a controlled Chrome tab. endTarget is required for 'drag' and rejected otherwise; steps must be in 1..=50. Set includeSnapshot to true to return a compact inline post-action snapshot."
+        description = "Perform a pointer 'hover', 'move', or 'drag' interaction in a controlled Chrome tab. endTarget is required for 'drag' and rejected otherwise; steps must be in 1..=50. Set includeSnapshot to true to return a compact inline post-action snapshot.",
+        annotations(
+            title = "Pointer Interaction",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_pointer(
         &self,
@@ -447,7 +545,14 @@ impl McpServer {
     /// Scroll the viewport or a target element in a controlled tab.
     #[tool(
         name = "browser_scroll",
-        description = "Scroll the viewport or an optional target container in a controlled Chrome tab by finite CSS pixel deltas (deltaX, deltaY). Set includeSnapshot to true to return a compact inline post-action snapshot."
+        description = "Scroll the viewport or an optional target container in a controlled Chrome tab by finite CSS pixel deltas (deltaX, deltaY). Set includeSnapshot to true to return a compact inline post-action snapshot.",
+        annotations(
+            title = "Scroll Page",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_scroll(
         &self,
@@ -474,7 +579,14 @@ impl McpServer {
     /// Accept or dismiss an active JavaScript dialog fenced by `dialogGeneration`.
     #[tool(
         name = "browser_dialog",
-        description = "Accept or dismiss an active JavaScript alert/confirm/prompt/beforeunload dialog in a controlled Chrome tab using its fencing dialogGeneration. Set includeSnapshot to true to return a compact inline post-action snapshot."
+        description = "Accept or dismiss an active JavaScript alert/confirm/prompt/beforeunload dialog in a controlled Chrome tab using its fencing dialogGeneration. Set includeSnapshot to true to return a compact inline post-action snapshot.",
+        annotations(
+            title = "Handle JavaScript Dialog",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_dialog(
         &self,
@@ -501,7 +613,14 @@ impl McpServer {
     /// Wait for a condition in a controlled tab with IPC deadline headroom.
     #[tool(
         name = "browser_wait",
-        description = "Wait for a condition (ref_state, text, url, load_state, dialog, download, or approval) in a controlled Chrome tab up to timeoutMs (1..=300000, default 30000). Extends the IPC deadline so timeouts return { satisfied: false } cleanly. Set includeSnapshot to true to return a compact inline post-wait snapshot (ignored when condition.kind is 'approval')."
+        description = "Wait for a condition (ref_state, text, url, load_state, dialog, download, or approval) in a controlled Chrome tab up to timeoutMs (1..=300000, default 30000). Extends the IPC deadline so timeouts return { satisfied: false } cleanly. Set includeSnapshot to true to return a compact inline post-wait snapshot (ignored when condition.kind is 'approval').",
+        annotations(
+            title = "Wait for Condition",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_wait(
         &self,
@@ -531,7 +650,14 @@ impl McpServer {
     /// Read redacted console entries for a controlled tab.
     #[tool(
         name = "browser_console",
-        description = "Read redacted console messages and uncaught exceptions from a controlled Chrome tab. Defaults to limit 100 (range 1..=500) and supports level, sinceSeq, and clear filters within the 8 MiB MCP output budget."
+        description = "Read redacted console messages and uncaught exceptions from a controlled Chrome tab. Defaults to limit 100 (range 1..=500) and supports level, sinceSeq, and clear filters within the 8 MiB MCP output budget.",
+        annotations(
+            title = "Read Console Messages",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_console(
         &self,
@@ -554,7 +680,14 @@ impl McpServer {
     /// Read redacted network request/response entries for a controlled tab.
     #[tool(
         name = "browser_network",
-        description = "Read redacted network requests and responses from a controlled Chrome tab. First call enables capture and does not replay prior network history. Defaults to limit 100 (range 1..=500) and supports urlPattern, statusMin, statusMax, includeBodies, sinceSeq, and clear filters within the 8 MiB MCP output budget."
+        description = "Read redacted network requests and responses from a controlled Chrome tab. First call enables capture and does not replay prior network history. Defaults to limit 100 (range 1..=500) and supports urlPattern, statusMin, statusMax, includeBodies, sinceSeq, and clear filters within the 8 MiB MCP output budget.",
+        annotations(
+            title = "Read Network Telemetry",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_network(
         &self,
@@ -577,7 +710,14 @@ impl McpServer {
     /// List recent Chrome downloads with redacted metadata and basename-only filenames.
     #[tool(
         name = "browser_downloads",
-        description = "List recent Chrome downloads with basename-only filenames and attribution confidence (never exposing host filesystem paths). Defaults to limit 50 (range 1..=200) and supports tabId, state, and sinceMs filters within the 8 MiB MCP output budget."
+        description = "List recent Chrome downloads with basename-only filenames and attribution confidence (never exposing host filesystem paths). Defaults to limit 50 (range 1..=200) and supports tabId, state, and sinceMs filters within the 8 MiB MCP output budget.",
+        annotations(
+            title = "List Downloads",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_downloads(
         &self,
@@ -600,7 +740,14 @@ impl McpServer {
     /// Evaluate a JavaScript expression in a controlled tab's main world.
     #[tool(
         name = "browser_eval",
-        description = "Evaluate a non-empty JavaScript expression in a controlled Chrome tab's main world (or specified exact frameId). Supports awaitPromise, returnByValue, and approvalContinuation within the 8 MiB MCP output budget."
+        description = "Evaluate a non-empty JavaScript expression in a controlled Chrome tab's main world (or specified exact frameId). Supports awaitPromise, returnByValue, and approvalContinuation within the 8 MiB MCP output budget.",
+        annotations(
+            title = "Evaluate JavaScript",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_eval(
         &self,
@@ -627,7 +774,14 @@ impl McpServer {
     /// Hand control of a tab to the human operator and wait for completion or resolution.
     #[tool(
         name = "browser_request_human",
-        description = "Request human intervention on a controlled Chrome tab (e.g. sign-in, CAPTCHA, or approval). Defaults to timeoutMs 120000 (clamped to 1000..=300000) and extends the IPC deadline by 5000 ms within the 8 MiB MCP output budget."
+        description = "Request human intervention on a controlled Chrome tab (e.g. sign-in, CAPTCHA, or approval). Defaults to timeoutMs 120000 (clamped to 1000..=300000) and extends the IPC deadline by 5000 ms within the 8 MiB MCP output budget.",
+        annotations(
+            title = "Request Human Intervention",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     pub async fn browser_request_human(
         &self,
@@ -654,7 +808,14 @@ impl McpServer {
     /// to a file input element in a controlled tab.
     #[tool(
         name = "browser_upload_files",
-        description = "Stage 1..=64 local files via the native host and assign them to a target file input in a controlled Chrome tab. Requires session. On APPROVAL_PENDING, retries carrying approvalContinuation reuse the exact cached staging IDs without re-staging. Set includeSnapshot to true to return a compact inline post-action snapshot."
+        description = "Stage 1..=64 local files via the native host and assign them to a target file input in a controlled Chrome tab. Requires session. On APPROVAL_PENDING, retries carrying approvalContinuation reuse the exact cached staging IDs without re-staging. Set includeSnapshot to true to return a compact inline post-action snapshot.",
+        annotations(
+            title = "Upload Local Files",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn browser_upload_files(
         &self,

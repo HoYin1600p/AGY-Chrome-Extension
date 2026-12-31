@@ -25,12 +25,12 @@ Antigravity plugin for **AGY-Chrome-Extension** — control your real Google Chr
 
 Place the release binary for your OS and architecture (`x86_64` or `aarch64`) into a versioned directory and verify its checksum against `SHA256SUMS.txt`.
 
-> **v0.1.5 platform status:** CI release archives cover **Windows, macOS, and Linux (`x64` & `arm64`)**. Live Chrome for Testing 154 E2E (**44/44**) is verified on **Windows x64** (`x86_64-pc-windows-msvc`; Checks 45–47 syntax-verified pending live CfT run); macOS and Linux live runtime testing is follow-up/community verification.
+> **v0.1.6 platform status:** CI release archives cover **Windows, macOS, and Linux (`x64` & `arm64`)**. Live Chrome for Testing 154 E2E (**44/44**) is verified on **Windows x64** (`x86_64-pc-windows-msvc`; Checks 45–47 syntax-verified pending live CfT run); macOS and Linux live runtime testing is follow-up/community verification.
 
 **Windows (PowerShell):**
 
 ```powershell
-$ver = "0.1.5"
+$ver = "0.1.6"
 $dest = "$env:LOCALAPPDATA\agy-chrome\bin\$ver"
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 Expand-Archive -Path ".\agy-chrome-$ver-x86_64-pc-windows-msvc.zip" -DestinationPath $dest -Force
@@ -41,7 +41,7 @@ Add `$dest` to your user `PATH` so Antigravity can launch `agy-chrome mcp`. (Bin
 **macOS:**
 
 ```sh
-VER="0.1.5"
+VER="0.1.6"
 DEST="$HOME/.agy-chrome/bin/$VER"
 mkdir -p "$DEST"
 tar -xzf "agy-chrome-${VER}-aarch64-apple-darwin.tar.gz" -C "$DEST"   # or x86_64-apple-darwin
@@ -54,7 +54,7 @@ Add `$DEST` to your `PATH` (for example in `~/.zshrc`).
 **Linux:**
 
 ```sh
-VER="0.1.5"
+VER="0.1.6"
 DEST="$HOME/.agy-chrome/bin/$VER"
 mkdir -p "$DEST"
 tar -xzf "agy-chrome-${VER}-x86_64-unknown-linux-gnu.tar.gz" -C "$DEST"   # or aarch64-unknown-linux-gnu
@@ -65,9 +65,9 @@ Add `$DEST` to your `PATH` (for example in `~/.profile` or `~/.bashrc`).
 
 ### 2. Load the Extension & Register Native Messaging
 
-1. Extract the unpacked extension archive (`agy-chrome-extension-0.1.5-unpacked.zip`) to a stable directory (such as `%LOCALAPPDATA%\agy-chrome\extension\` or `~/.agy-chrome/extension/`).
+1. Extract the unpacked extension archive (`agy-chrome-extension-0.1.6-unpacked.zip`) to a stable directory (such as `%LOCALAPPDATA%\agy-chrome\extension\` or `~/.agy-chrome/extension/`).
 2. In your target Chrome profile, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder.
-3. Confirm the 32-character Extension ID on the extension card (pinned v0.1.5 release ID: `pjblccmdlblnnnffhjndmfibbllafhel`) and register the Native Messaging host:
+3. Confirm the 32-character Extension ID on the extension card (pinned v0.1.6 release ID: `pjblccmdlblnnnffhjndmfibbllafhel`) and register the Native Messaging host:
 
    **Windows (PowerShell):**
    ```powershell

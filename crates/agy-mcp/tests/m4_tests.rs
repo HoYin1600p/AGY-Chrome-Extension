@@ -1875,3 +1875,84 @@ async fn upload_files_include_snapshot_canonicalizes_and_has_approval_retry_pari
 
     client.close(task).await;
 }
+
+#[tokio::test]
+async fn all_23_tools_expose_explicit_mcp_annotations() {
+    let backend = Arc::new(MockBackend::new(vec![]));
+    let pool = Arc::new(ClientPool::new(backend));
+    let server = McpServer::new(pool);
+    let (mut client, task) = JsonRpcClient::connect(server).await;
+    let tools_list = client.request("tools/list", serde_json::json!({})).await;
+    let tools = tools_list["result"]["tools"]
+        .as_array()
+        .expect("tools/list must return a tools array");
+    assert_eq!(tools.len(), 23, "expected exactly 23 MCP tools");
+
+    // (name, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
+    let expected: [(&str, bool, bool, bool, bool); 23] = [
+        ("browser_status", true, false, true, true), // exposes site-controlled titles/URLs
+        ("browser_tab_list", true, false, true, true), // exposes site-controlled titles/URLs
+        ("browser_tab_open", false, false, false, true),
+        ("browser_tab_claim", false, true, false, true), // takeover displaces lease; exposes site-controlled title/URL
+        ("browser_tab_release", false, true, true, false), // closeTab is destructive; fenced repeat is safe
+        ("browser_snapshot", true, false, true, true),
+        ("browser_read_text", true, false, true, true),
+        ("browser_navigate", false, true, false, true),
+        ("browser_screenshot", true, false, true, true),
+        ("browser_click", false, true, false, true),
+        ("browser_type", false, true, false, true),
+        ("browser_press_key", false, true, false, true),
+        ("browser_fill_form", false, true, false, true),
+        ("browser_pointer", false, true, false, true),
+        ("browser_scroll", false, false, false, true), // wheel events can trigger handlers/loads
+        ("browser_dialog", false, true, false, true),
+        ("browser_wait", true, false, true, true),
+        ("browser_console", false, true, false, true), // clear:true deletes buffered entries
+        ("browser_network", false, true, false, true), // clear:true deletes buffered entries
+        ("browser_downloads", true, false, true, true), // exposes site-controlled filenames
+        ("browser_eval", false, true, false, true),
+        ("browser_request_human", false, true, false, false), // handoff aborts ops & invalidates approvals
+        ("browser_upload_files", false, true, false, true),
+    ];
+
+    for (name, read_only, destructive, idempotent, open_world) in expected {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing tool {name} in tools/list"));
+        let ann = tool
+            .get("annotations")
+            .and_then(|v| v.as_object())
+            .unwrap_or_else(|| panic!("tool {name} missing annotations object"));
+        let title = ann
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("tool {name} missing annotations.title"));
+        assert!(
+            !title.trim().is_empty(),
+            "tool {name} annotations.title must be non-empty"
+        );
+        assert_eq!(
+            ann.get("readOnlyHint").and_then(|v| v.as_bool()),
+            Some(read_only),
+            "tool {name} readOnlyHint mismatch"
+        );
+        assert_eq!(
+            ann.get("destructiveHint").and_then(|v| v.as_bool()),
+            Some(destructive),
+            "tool {name} destructiveHint mismatch"
+        );
+        assert_eq!(
+            ann.get("idempotentHint").and_then(|v| v.as_bool()),
+            Some(idempotent),
+            "tool {name} idempotentHint mismatch"
+        );
+        assert_eq!(
+            ann.get("openWorldHint").and_then(|v| v.as_bool()),
+            Some(open_world),
+            "tool {name} openWorldHint mismatch"
+        );
+    }
+
+    client.close(task).await;
+}

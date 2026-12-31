@@ -13,7 +13,7 @@ Control your real, logged-in Google Chrome (and Chromium-family) profiles from A
 
 ## Quickstart
 
-1. **Load the unpacked extension & register its pinned ID:** Extract `agy-chrome-extension-0.1.5-unpacked.zip` (or `extension/dist/`), open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and confirm the pinned v0.1.5 unpacked Extension ID **`pjblccmdlblnnnffhjndmfibbllafhel`** (local unpinned dev builds via `--allow-unpinned` produce a folder-dependent ID instead).
+1. **Load the unpacked extension & register its pinned ID:** Extract `agy-chrome-extension-0.1.6-unpacked.zip` (or `extension/dist/`), open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and confirm the pinned v0.1.6 unpacked Extension ID **`pjblccmdlblnnnffhjndmfibbllafhel`** (local unpinned dev builds via `--allow-unpinned` produce a folder-dependent ID instead).
 2. **Install the binary & register the native host:** Extract the `agy-chrome` binary into its versioned directory (see [INSTALL.md](docs/INSTALL.md)), then run:
    ```sh
    agy-chrome install --extension-id <32-char-id>
@@ -38,12 +38,13 @@ See [Architecture](docs/ARCHITECTURE.md#5-mcp-tool-surface-23-orthogonal-tools) 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Wire Protocol & State Machines](docs/PROTOCOL.md)
 - [Security & Privacy Model](docs/SECURITY.md)
+- [Privacy Policy](PRIVACY.md)
 - [Installation Guide](docs/INSTALL.md)
 - [Antigravity Plugin (`agy-chrome-control`)](plugins/agy-chrome-control/README.md)
 
 ## Status
 
-**v0.1.5 — Feature Complete:** Release binaries are CI-built for **Windows, macOS, and Linux (`x64` & `arm64`)** alongside the Manifest V3 TypeScript extension (pinned unpacked ID `pjblccmdlblnnnffhjndmfibbllafhel`), the `agy-chrome-control` Antigravity plugin bundle, and 23 MCP tools over OS-private authenticated IPC. Live Chrome for Testing 154 E2E (**44/44**) is verified on **Windows x64** (Checks 45–47 syntax-verified pending live CfT run); macOS and Linux live runtime testing is follow-up/community verification.
+**v0.1.6 — Feature Complete:** Release binaries are CI-built for **Windows, macOS, and Linux (`x64` & `arm64`)** alongside the Manifest V3 TypeScript extension (pinned unpacked ID `pjblccmdlblnnnffhjndmfibbllafhel`), the `agy-chrome-control` Antigravity plugin bundle, and 23 MCP tools over OS-private authenticated IPC. Live Chrome for Testing 154 E2E (**44/44**) is verified on **Windows x64** (Checks 45–47 syntax-verified pending live CfT run); macOS and Linux live runtime testing is follow-up/community verification.
 
 ## Feedback, Issue Reports & Pull Requests
 
@@ -81,4 +82,4 @@ npm run verify:plugin
 
 MIT — see [LICENSE](LICENSE).
 
-[![M8ven Score](https://m8ven.ai/badge/mcp/hoyin1600p-agy-chrome-extension-q4mshf?v=6b3657da92d5a1c5dfaff69a885d5be7330ca1edca8c88dd8d962104)](https://m8ven.ai/mcp/hoyin1600p-agy-chrome-extension-q4mshf?s=readme)
+[![M8ven Score](https://m8ven.ai/badge/mcp/hoyin1600p/agy-chrome-extension)](https://m8ven.ai/mcp/hoyin1600p/agy-chrome-extension?s=readme)
