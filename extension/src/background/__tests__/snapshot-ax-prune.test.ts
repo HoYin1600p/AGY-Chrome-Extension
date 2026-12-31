@@ -5,6 +5,8 @@ import {
   type PruneSubtreeContext,
   capTextPreservingMasks,
   isDecorativeBulletMarker,
+  isDecorativeBulletSubtree,
+  isFocusedFallbackNode,
   isPriorityFallbackNode,
   shouldPruneRedundantTextSubtree,
 } from "../snapshot-ax-prune.js";
@@ -238,7 +240,7 @@ describe("snapshot-ax-prune", () => {
     ).toBe(false);
   });
 
-  it("identifies dialog/alertdialog/alert/status and focused nodes for priority fallback", () => {
+  it("identifies dialog/alertdialog/alert/status and non-document focused nodes for priority fallback", () => {
     expect(isPriorityFallbackNode({ nodeId: "1" }, "dialog")).toBe(true);
     expect(isPriorityFallbackNode({ nodeId: "2" }, "alertdialog")).toBe(true);
     expect(isPriorityFallbackNode({ nodeId: "3" }, "alert")).toBe(true);
@@ -247,5 +249,74 @@ describe("snapshot-ax-prune", () => {
       isPriorityFallbackNode({ nodeId: "5", properties: [{ name: "focused", value: { value: true } }] }, "textbox"),
     ).toBe(true);
     expect(isPriorityFallbackNode({ nodeId: "6" }, "link")).toBe(false);
+
+    // Document web areas must NOT trigger focused priority fallback.
+    expect(
+      isPriorityFallbackNode({ nodeId: "7", properties: [{ name: "focused", value: { value: true } }] }, "rootwebarea"),
+    ).toBe(false);
+    expect(
+      isPriorityFallbackNode({ nodeId: "8", properties: [{ name: "focused", value: { value: true } }] }, "webarea"),
+    ).toBe(false);
+    expect(
+      isFocusedFallbackNode({ nodeId: "9", properties: [{ name: "focused", value: { value: true } }] }, "rootwebarea"),
+    ).toBe(false);
+    expect(
+      isFocusedFallbackNode({ nodeId: "10", properties: [{ name: "focused", value: { value: true } }] }, "textbox"),
+    ).toBe(true);
+  });
+
+  it("handles empty redactedToken in capTextPreservingMasks without looping", () => {
+    expect(capTextPreservingMasks("abcdef", 3, "")).toEqual({
+      text: "abc\u2026",
+      truncated: true,
+    });
+  });
+
+  it("skips only safe leaf/presentation-only decorative bullet subtrees and allows sibling pruning", () => {
+    // Leaf bullet marker
+    const leafMarker: AxPruneNodeLike[] = [
+      { nodeId: "m", role: { value: "ListMarker" }, name: { value: "\u2022" } },
+    ];
+    expect(isDecorativeBulletSubtree(leafMarker[0]!, new Map(leafMarker.map((n) => [n.nodeId, n])))).toBe(true);
+
+    // ListMarker wrapping StaticText("• ") + InlineTextBox -> safe and allows sibling StaticText pruning
+    const wrappedBullet: AxPruneNodeLike[] = [
+      { nodeId: "li", role: { value: "listitem" }, name: { value: "Item" }, childIds: ["m", "t"] },
+      { nodeId: "m", role: { value: "ListMarker" }, name: { value: "\u2022" }, childIds: ["mt"] },
+      { nodeId: "mt", role: { value: "StaticText" }, name: { value: "\u2022 " }, childIds: ["mib"] },
+      { nodeId: "mib", role: { value: "InlineTextBox" }, name: { value: "\u2022 " } },
+      { nodeId: "t", role: { value: "StaticText" }, name: { value: "Item" } },
+    ];
+    const wrappedMap = new Map(wrappedBullet.map((n) => [n.nodeId, n]));
+    expect(isDecorativeBulletSubtree(wrappedBullet[1]!, wrappedMap)).toBe(true);
+    expect(shouldPruneRedundantTextSubtree(wrappedBullet[0]!, "listitem", "Item", false, "", makeCtx(wrappedBullet))).toBe(true);
+
+    // Non-leaf ListMarker containing an interactive button or arbitrary text -> NOT safe
+    const interactiveMarker: AxPruneNodeLike[] = [
+      { nodeId: "li", role: { value: "listitem" }, name: { value: "Item" }, childIds: ["m", "t"] },
+      { nodeId: "m", role: { value: "ListMarker" }, name: { value: "\u2022" }, childIds: ["btn"] },
+      { nodeId: "btn", role: { value: "button" }, name: { value: "Remove" } },
+      { nodeId: "t", role: { value: "StaticText" }, name: { value: "Item" } },
+    ];
+    const interactiveMap = new Map(interactiveMarker.map((n) => [n.nodeId, n]));
+    expect(isDecorativeBulletSubtree(interactiveMarker[1]!, interactiveMap)).toBe(false);
+    expect(
+      shouldPruneRedundantTextSubtree(interactiveMarker[0]!, "listitem", "Item", false, "", makeCtx(interactiveMarker)),
+    ).toBe(false);
+
+    const namedTextMarker: AxPruneNodeLike[] = [
+      { nodeId: "m", role: { value: "ListMarker" }, name: { value: "\u2022" }, childIds: ["mt"] },
+      { nodeId: "mt", role: { value: "StaticText" }, name: { value: "Note" } },
+    ];
+    expect(isDecorativeBulletSubtree(namedTextMarker[0]!, new Map(namedTextMarker.map((n) => [n.nodeId, n])))).toBe(false);
+  });
+
+  it("does not silently drop a named LayoutTableCell descendant with mismatched name", () => {
+    const nodes: AxPruneNodeLike[] = [
+      { nodeId: "p", role: { value: "row" }, name: { value: "Status" }, childIds: ["ltc"] },
+      { nodeId: "ltc", role: { value: "LayoutTableCell" }, name: { value: "Approved" }, childIds: ["t"] },
+      { nodeId: "t", role: { value: "StaticText" }, name: { value: "Status" } },
+    ];
+    expect(shouldPruneRedundantTextSubtree(nodes[0]!, "row", "Status", false, "", makeCtx(nodes))).toBe(false);
   });
 });

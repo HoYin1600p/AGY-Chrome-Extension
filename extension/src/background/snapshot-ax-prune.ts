@@ -10,6 +10,12 @@ export const PRIORITY_FALLBACK_ROLES = new Set<string>([
   "status",
 ]);
 
+export const LAYOUT_TABLE_ROLES = new Set<string>([
+  "LayoutTable",
+  "LayoutTableRow",
+  "LayoutTableCell",
+]);
+
 export interface AxPruneNodeLike {
   nodeId: string;
   ignored?: boolean;
@@ -52,8 +58,53 @@ export function isDecorativeBulletMarker(role: string, name: string): boolean {
   return role === "ListMarker" && DECORATIVE_BULLET_MARKER_RE.test(name.trim());
 }
 
+export function isFocusedFallbackNode(node: AxPruneNodeLike, lowerRole: string): boolean {
+  if (lowerRole === "rootwebarea" || lowerRole === "webarea") return false;
+  return isAxPropTruthy(node, "focused");
+}
+
 export function isPriorityFallbackNode(node: AxPruneNodeLike, lowerRole: string): boolean {
-  return PRIORITY_FALLBACK_ROLES.has(lowerRole) || isAxPropTruthy(node, "focused");
+  return PRIORITY_FALLBACK_ROLES.has(lowerRole) || isFocusedFallbackNode(node, lowerRole);
+}
+
+function isSafeDecorativeMarkerDescendant(
+  node: AxPruneNodeLike,
+  axById: ReadonlyMap<string, AxPruneNodeLike>,
+  inheritedFrameId: string | undefined,
+  visited: Set<string>,
+): boolean {
+  for (const cid of node.childIds ?? []) {
+    const child = axById.get(cid);
+    if (!child || visited.has(cid) || visited.size > MAX_PRUNE_SUBTREE_NODES) return false;
+    visited.add(cid);
+    const frameId = child.frameId || inheritedFrameId;
+    if (inheritedFrameId && frameId && frameId !== inheritedFrameId) return false;
+    const childRole = readAxStr(child.role);
+    if (childRole === "InlineTextBox") continue;
+    const childName = readAxStr(child.name).trim();
+    const isIgnored = Boolean(child.ignored);
+    const isNone = childRole === "None" || childRole === "none";
+    const isBulletStatic =
+      childRole === "StaticText" &&
+      (childName === "" || DECORATIVE_BULLET_MARKER_RE.test(childName));
+    if (!isIgnored && !isNone && !isBulletStatic) return false;
+    if (isAxPropTruthy(child, "disabled") || Boolean(readAxStr(child.value).trim())) return false;
+    if (!isIgnored && childRole !== "StaticText" && childName !== "" && !DECORATIVE_BULLET_MARKER_RE.test(childName)) {
+      return false;
+    }
+    if (!isSafeDecorativeMarkerDescendant(child, axById, frameId, visited)) return false;
+  }
+  return true;
+}
+
+export function isDecorativeBulletSubtree(
+  axNode: AxPruneNodeLike,
+  axById: ReadonlyMap<string, AxPruneNodeLike>,
+): boolean {
+  if (!isDecorativeBulletMarker(readAxStr(axNode.role), readAxStr(axNode.name))) return false;
+  if (isAxPropTruthy(axNode, "disabled") || Boolean(readAxStr(axNode.value).trim())) return false;
+  const visited = new Set<string>([axNode.nodeId]);
+  return isSafeDecorativeMarkerDescendant(axNode, axById, axNode.frameId, visited);
 }
 
 export function capTextPreservingMasks(
@@ -67,14 +118,16 @@ export function capTextPreservingMasks(
     cut += input.codePointAt(cut)! > 0xffff ? 2 : 1;
   }
   if (cut >= input.length) return { text: input, truncated: false };
-  let maskIdx = input.indexOf(redactedToken);
-  while (maskIdx !== -1 && maskIdx < cut) {
-    const maskEnd = maskIdx + redactedToken.length;
-    if (cut < maskEnd) {
-      cut = maskIdx;
-      break;
+  if (redactedToken.length > 0) {
+    let maskIdx = input.indexOf(redactedToken);
+    while (maskIdx !== -1 && maskIdx < cut) {
+      const maskEnd = maskIdx + redactedToken.length;
+      if (cut < maskEnd) {
+        cut = maskIdx;
+        break;
+      }
+      maskIdx = input.indexOf(redactedToken, maskEnd);
     }
-    maskIdx = input.indexOf(redactedToken, maskEnd);
   }
   return { text: `${input.slice(0, cut)}…`, truncated: true };
 }
@@ -97,7 +150,10 @@ function checkVisibleDescendant(
     if (childName) staticTexts.push(childName);
     return true;
   }
-  if (isDecorativeBulletMarker(childRole, childName) || ctx.structuralContainerRoles.has(childRole)) {
+  if (
+    ctx.structuralContainerRoles.has(childRole) &&
+    (!LAYOUT_TABLE_ROLES.has(childRole) || !childName || normalizeWs(childName) === normParent)
+  ) {
     return true;
   }
   return !childName || normalizeWs(childName) === normParent;
@@ -125,6 +181,9 @@ function inspectPruneSubtree(
     if (ctx.isOverlayNode(child) || ctx.isSensitiveNode(child, lowerRole)) return false;
 
     const skipped = Boolean(child.ignored) || (isAxPropTruthy(child, "hidden") && !ctx.includeHidden);
+    if (!skipped && isDecorativeBulletSubtree(child, ctx.axById)) {
+      continue;
+    }
     const ok =
       skipped || checkVisibleDescendant(child, childRole, lowerRole, normParent, ctx, state.staticTexts);
     if (!ok || !inspectPruneSubtree(child, frameId, normParent, ctx, state)) return false;

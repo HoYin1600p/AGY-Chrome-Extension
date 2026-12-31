@@ -761,4 +761,71 @@ describe("m4-gate", () => {
       expect(approvalStore.getHumanDetails(approvalId)?.summary).toBe("Updated: Fresh Label");
     }
   });
+
+  it("M2-FIX: returns retryable: false on epoch and policyRev APPROVAL_INVALIDATED during continuation consume", async () => {
+    const { settingsStore, policyEngine, approvalStore } = await setup();
+    const createGate = createM4Gate({
+      profileId: "prof_1",
+      browserSessionId: "bsess_1",
+      requester: { clientSessionId: "client_1" },
+      policyEngine,
+      approvalStore,
+    });
+
+    const pending = await createGate.checkOrConsume(
+      makeCheckInput({
+        resolvedTargets: [makeTarget("Pay")],
+        resolveLazyHumanLabel: async () => "Pay",
+      }),
+    );
+    expect(pending.ok).toBe(false);
+    if (pending.ok) return;
+    const { approvalId, operationId } = pending.error.details as {
+      approvalId: string;
+      operationId: string;
+    };
+    await approvalStore.approve(approvalId);
+
+    const replayGate = createM4Gate({
+      profileId: "prof_1",
+      browserSessionId: "bsess_1",
+      requester: { clientSessionId: "client_1" },
+      approvalContinuation: { approvalId, operationId },
+      policyEngine,
+      approvalStore,
+    });
+
+    // Global authority epoch drift (pause + resume) during continuation consume -> retryable: false.
+    const epochDriftRes = await replayGate.checkOrConsume(
+      makeCheckInput({
+        resolvedTargets: [makeTarget("Pay")],
+        resolveLazyHumanLabel: async () => {
+          policyEngine.setPaused(true, "operator");
+          policyEngine.setPaused(false, "operator");
+          return "Pay";
+        },
+      }),
+    );
+    expect(epochDriftRes.ok).toBe(false);
+    if (!epochDriftRes.ok) {
+      expect(epochDriftRes.error.code).toBe("APPROVAL_INVALIDATED");
+      expect(epochDriftRes.error.retryable).toBe(false);
+    }
+
+    // policyRev drift during continuation consume -> retryable: false.
+    const policyDriftRes = await replayGate.checkOrConsume(
+      makeCheckInput({
+        resolvedTargets: [makeTarget("Pay")],
+        resolveLazyHumanLabel: async () => {
+          await settingsStore.update({ autonomyMode: "autonomous" });
+          return "Pay";
+        },
+      }),
+    );
+    expect(policyDriftRes.ok).toBe(false);
+    if (!policyDriftRes.ok) {
+      expect(policyDriftRes.error.code).toBe("APPROVAL_INVALIDATED");
+      expect(policyDriftRes.error.retryable).toBe(false);
+    }
+  });
 });

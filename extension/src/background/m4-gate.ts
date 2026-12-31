@@ -224,7 +224,7 @@ export function createM4Gate(options: CreateM4GateOptions): M4GatePort {
           closeTab: input.closeTab,
         });
 
-      const authorityChangedError = (): ProtocolError =>
+      const authorityChangedError = (isGrantCreation: boolean): ProtocolError =>
         options.policyEngine.isPaused()
           ? makeProtocolError(
               "PAUSED_BY_USER",
@@ -238,7 +238,7 @@ export function createM4Gate(options: CreateM4GateOptions): M4GatePort {
               "APPROVAL_INVALIDATED",
               "Global authority state changed while resolving approval details.",
               "not_started",
-              true,
+              isGrantCreation,
             );
 
       const resolveWithFences = async (
@@ -266,7 +266,7 @@ export function createM4Gate(options: CreateM4GateOptions): M4GatePort {
         }
         const lazyLabel = await input.resolveLazyHumanLabel();
         if (options.policyEngine.getGlobalAuthorityEpoch() !== capturedAuthorityEpoch) {
-          return { kind: "deny", error: authorityChangedError() };
+          return { kind: "deny", error: authorityChangedError(isGrantCreation) };
         }
         const postDecision = evaluatePolicy();
         if (postDecision.outcome === "deny") {
@@ -282,7 +282,7 @@ export function createM4Gate(options: CreateM4GateOptions): M4GatePort {
               "APPROVAL_INVALIDATED",
               "Policy revision changed while resolving approval details.",
               "not_started",
-              true,
+              isGrantCreation,
             ),
           };
         }
@@ -315,11 +315,13 @@ export function createM4Gate(options: CreateM4GateOptions): M4GatePort {
         }
         if (resolved.kind === "allow") {
           return {
-            ok: true,
-            approvalConsumed: false,
-            ...(resolved.lazyLabel !== undefined
-              ? { resolvedLazyLabel: resolved.lazyLabel }
-              : {}),
+            ok: false,
+            error: makeProtocolError(
+              "INTERNAL_ERROR",
+              "Unexpected allow result while validating an approval continuation.",
+              "not_started",
+              false,
+            ),
           };
         }
         const binding = buildBindingTuple(

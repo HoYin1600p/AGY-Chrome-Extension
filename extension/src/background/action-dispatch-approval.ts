@@ -283,9 +283,7 @@ export async function runActionM4Gate(
     ...(input.maskedFields !== undefined ? { maskedFields: input.maskedFields } : {}),
   };
 
-  const useLazyLabel =
-    input.resolveLazyHumanLabel !== undefined &&
-    input.resolvedTargets.length === 1;
+  const useLazyLabel = input.resolveLazyHumanLabel !== undefined;
   const buildDetailsForLabel = input.buildHumanDetails;
 
   const gateResult = await helpers.m4Gate.checkOrConsume({

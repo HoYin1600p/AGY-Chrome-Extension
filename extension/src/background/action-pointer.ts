@@ -154,6 +154,8 @@ export async function performVerifiedClick(
       binding: effectiveBinding,
       force,
       allowLabelHit,
+      approvalConsumed: options.checkApprovalLabel === true,
+      checkLabel: options.checkApprovalLabel === true,
       outcome: "not_started",
       label: "click target",
       missingPointMessage: "Target element lost its valid hit point during re-hit-test.",
@@ -171,6 +173,8 @@ export async function performVerifiedClick(
           binding: effectiveBinding,
           force,
           allowLabelHit,
+          approvalConsumed: options.checkApprovalLabel === true,
+          checkLabel: options.checkApprovalLabel === true,
           outcome: ctx.progress.mutatingDispatched ? "unknown" : "not_started",
           label: "click target",
           missingPointMessage:

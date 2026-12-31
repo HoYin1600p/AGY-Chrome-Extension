@@ -4936,8 +4936,13 @@ describe("action-pointer", () => {
             }),
           });
         };
-        if (mode === "strict") await runStrict(approvalStore, run);
-        else await run();
+        if (mode === "strict") {
+          await expect(runStrict(approvalStore, run)).rejects.toMatchObject({
+            protocolError: { code: "STALE_ELEMENT_REF", outcome: "not_started" },
+          });
+        } else {
+          await run();
+        }
       }
 
       // 2. Icon button removes title attribute on mouseMoved hover.
@@ -4976,8 +4981,13 @@ describe("action-pointer", () => {
             }),
           });
         };
-        if (mode === "strict") await runStrict(approvalStore, run);
-        else await run();
+        if (mode === "strict") {
+          await expect(runStrict(approvalStore, run)).rejects.toMatchObject({
+            protocolError: { code: "STALE_ELEMENT_REF", outcome: "not_started" },
+          });
+        } else {
+          await run();
+        }
       }
 
       // 3. fill_form updates submit button text "Pay $0" -> "Pay $50" after filling field.
@@ -5178,5 +5188,145 @@ describe("action-pointer", () => {
       protocolError: { code: "STALE_ELEMENT_REF", outcome: "not_started" },
     });
     expect(h.calls.filter((c) => c.method.startsWith("Input.dispatch"))).toEqual([]);
+  });
+
+  it("M2-FIX: rejects label drift during mouseMoved, modifier keydown, and between double-click presses when approvalConsumed is true", async () => {
+    const makeBinding = (label: string) => ({
+      frameId: "root",
+      sessionId: null,
+      sessionIncarnation: 1,
+      childDocRevision: 0,
+      backendNodeId: 100,
+      ancestorFrameDeps: [],
+      sensitive: false,
+      label,
+      origin: "https://example.com",
+    });
+
+    const cases = [
+      {
+        name: "mouseMoved",
+        driftAtDescribeCall: 2,
+        modifiers: [] as Array<"shift">,
+        clickCount: 1,
+        expectedOutcome: "not_started" as const,
+        expectPressedBeforeError: false,
+      },
+      {
+        name: "modifier keydown",
+        driftAtDescribeCall: 3,
+        modifiers: ["shift"] as Array<"shift">,
+        clickCount: 1,
+        expectedOutcome: "unknown" as const,
+        expectPressedBeforeError: false,
+      },
+      {
+        name: "double-click",
+        driftAtDescribeCall: 3,
+        modifiers: [] as Array<"shift">,
+        clickCount: 2,
+        expectedOutcome: "unknown" as const,
+        expectPressedBeforeError: true,
+      },
+    ];
+
+    for (const tc of cases) {
+      let describeCalls = 0;
+      const h = makeHarness({
+        onSend: (method) => {
+          if (method === "DOM.describeNode") {
+            describeCalls += 1;
+            const value = describeCalls >= tc.driftAtDescribeCall ? "Delete all" : "Save";
+            return {
+              node: {
+                nodeName: "BUTTON",
+                attributes: [],
+                childNodeCount: 1,
+                children: [{ nodeType: 3, nodeValue: value }],
+              },
+            };
+          }
+          return {};
+        },
+      });
+      (h.deps.actionTarget as unknown as Record<string, unknown>).inspectTargetForApproval =
+        vi.fn(async () => makeBinding("Save"));
+      h.actionTarget.resolvePointerTarget = vi.fn(async () => ({
+        ...makeRecipient(50, 60, 100),
+        sessionIncarnation: 1,
+        childDocRevision: 0,
+      }));
+      const consumingGate = {
+        getApprovalContinuation: () => ({ approvalId: "appr_1", operationId: "op_1" }),
+        getRequester: () => ({ clientSessionId: "client-1" }),
+        validateContinuationIfPresent: async () => ({ ok: true as const }),
+        checkOrConsume: vi.fn(async () => ({
+          ok: true as const,
+          approvalConsumed: true,
+          resolvedLazyLabel: "Save",
+        })),
+      };
+
+      await expect(
+        executeClick(
+          h.ctx,
+          h.deps,
+          {
+            tabId: 1,
+            target: { type: "ref", ref: "@e1", expectedAttachmentGeneration: "4" },
+            modifiers: tc.modifiers,
+            clickCount: tc.clickCount,
+          },
+          LEASE,
+          {
+            heldInputs: h.heldInputs,
+            requester: { clientSessionId: "client-1" },
+            cachedMeta: { url: "https://example.com", title: "Demo" },
+            m4Gate: consumingGate,
+            authorityRevision: 1,
+          },
+        ),
+        tc.name,
+      ).rejects.toMatchObject({
+        protocolError: { code: "STALE_ELEMENT_REF", outcome: tc.expectedOutcome },
+      });
+      const pressCount = h.calls.filter((c) => c.params.type === "mousePressed").length;
+      expect(pressCount, tc.name).toBe(tc.expectPressedBeforeError ? 1 : 0);
+    }
+
+    // Autonomous fast path skips label re-reads after focus, mouseMoved, modifiers, and click 1.
+    const autoH = makeHarness();
+    (autoH.deps.actionTarget as unknown as Record<string, unknown>).inspectTargetForApproval =
+      vi.fn(async () => makeBinding("Save"));
+    autoH.actionTarget.resolvePointerTarget = vi.fn(async () => ({
+      ...makeRecipient(50, 60, 100),
+      sessionIncarnation: 1,
+      childDocRevision: 0,
+    }));
+    const allowGate = {
+      getApprovalContinuation: () => undefined,
+      getRequester: () => ({ clientSessionId: "client-1" }),
+      validateContinuationIfPresent: async () => ({ ok: true as const }),
+      checkOrConsume: vi.fn(async () => ({ ok: true as const, approvalConsumed: false })),
+    };
+    await executeClick(
+      autoH.ctx,
+      autoH.deps,
+      {
+        tabId: 1,
+        target: { type: "ref", ref: "@e1", expectedAttachmentGeneration: "4" },
+        modifiers: ["shift"],
+        clickCount: 2,
+      },
+      LEASE,
+      {
+        heldInputs: autoH.heldInputs,
+        requester: { clientSessionId: "client-1" },
+        cachedMeta: { url: "https://example.com", title: "Demo" },
+        m4Gate: allowGate,
+        authorityRevision: 1,
+      },
+    );
+    expect(autoH.calls.some((c) => c.method === "DOM.describeNode")).toBe(false);
   });
 });

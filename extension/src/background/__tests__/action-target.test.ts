@@ -7929,5 +7929,120 @@ describe("action-target", () => {
         expect(h.mouseEvents).toEqual([]);
       }
     });
+
+    it("M2-FIX: readRecipientApprovalLabel rejects shadowRoots, mismatched childNodeCount, and multi-fragment text", async () => {
+      const { readRecipientApprovalLabel } = await import("../action-dispatch-labels.js");
+      const recipient: ValidatedRecipient = {
+        tabId: 1,
+        attachmentGeneration: "1",
+        documentGeneration: "1",
+        frameId: "root",
+        sessionId: null,
+        sessionIncarnation: 1,
+        origin: "https://a.example",
+        backendNodeId: 222,
+        childDocRevision: 0,
+        ancestorFrameDeps: [],
+        sensitive: false,
+        tagName: "button",
+      };
+
+      const runCase = async (descNode: Record<string, unknown>, isolatedText: string) => {
+        let isolatedCalled = false;
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.describeNode") return { node: descNode };
+          if (method === "Page.createIsolatedWorld") {
+            isolatedCalled = true;
+            return { executionContextId: 77 };
+          }
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-222" } };
+          if (method === "Runtime.callFunctionOn") return { result: { value: isolatedText } };
+          if (method === "Runtime.releaseObject") return {};
+          return {};
+        });
+        const label = await readRecipientApprovalLabel(makeCtx(fake.port), recipient);
+        return { label, isolatedCalled };
+      };
+
+      // Reject shadowRoots even with single text child and matching count.
+      expect(
+        await runCase(
+          {
+            nodeName: "CUSTOM-BTN",
+            attributes: [],
+            shadowRoots: [{ nodeId: 9, shadowRootType: "open" }],
+            childNodeCount: 1,
+            children: [{ nodeType: 3, nodeValue: "Light" }],
+          },
+          "Shadow Label",
+        ),
+      ).toEqual({ label: "Shadow Label", isolatedCalled: true });
+
+      // Reject undersized childNodeCount (0 !== 1) and oversized childNodeCount (2 !== 1).
+      expect(
+        await runCase(
+          {
+            nodeName: "BUTTON",
+            attributes: [],
+            childNodeCount: 0,
+            children: [{ nodeType: 3, nodeValue: "Short" }],
+          },
+          "Full Label",
+        ),
+      ).toEqual({ label: "Full Label", isolatedCalled: true });
+      expect(
+        await runCase(
+          {
+            nodeName: "BUTTON",
+            attributes: [],
+            childNodeCount: 2,
+            children: [{ nodeType: 3, nodeValue: "Short" }],
+          },
+          "Full Label",
+        ),
+      ).toEqual({ label: "Full Label", isolatedCalled: true });
+
+      // Reject missing childNodeCount.
+      expect(
+        await runCase(
+          {
+            nodeName: "BUTTON",
+            attributes: [],
+            children: [{ nodeType: 3, nodeValue: "Short" }],
+          },
+          "Full Label",
+        ),
+      ).toEqual({ label: "Full Label", isolatedCalled: true });
+
+      // Reject multi-fragment comment-split text ($1<!-- -->000).
+      expect(
+        await runCase(
+          {
+            nodeName: "BUTTON",
+            attributes: [],
+            childNodeCount: 3,
+            children: [
+              { nodeType: 3, nodeValue: "$1" },
+              { nodeType: 8, nodeValue: " " },
+              { nodeType: 3, nodeValue: "000" },
+            ],
+          },
+          "$1000",
+        ),
+      ).toEqual({ label: "$1000", isolatedCalled: true });
+
+      // Shortcut accepted on single text child with exact childNodeCount === 1 and no shadowRoots.
+      expect(
+        await runCase(
+          {
+            nodeName: "BUTTON",
+            attributes: [],
+            childNodeCount: 1,
+            children: [{ nodeType: 3, nodeValue: "Confirm" }],
+          },
+          "Should not run",
+        ),
+      ).toEqual({ label: "Confirm", isolatedCalled: false });
+    });
   });
 });

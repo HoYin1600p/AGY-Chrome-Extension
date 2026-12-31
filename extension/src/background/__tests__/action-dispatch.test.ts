@@ -2149,6 +2149,82 @@ describe("HeldInputTracker & dialog witness", () => {
     expect(redirected).toBeUndefined();
   });
 
+  it("M2-FIX: runActionM4Gate forwards resolveLazyHumanLabel directly on multi-target inputs", async () => {
+    const { runActionM4Gate } = await import("../action-dispatch-approval.js");
+    const checkOrConsume = vi.fn(async (input: { resolveLazyHumanLabel?: () => Promise<string | undefined> }) => {
+      expect(input.resolveLazyHumanLabel).toBeTypeOf("function");
+      return {
+        ok: false as const,
+        error: makeProtocolError(
+          "INTERNAL_ERROR",
+          "resolveLazyHumanLabel requires exactly one resolved target.",
+          "not_started",
+          false,
+        ),
+      };
+    });
+    const ctx = {
+      tabId: 1,
+      physicalAttachId: "phys-1",
+      getAttachmentGeneration: () => "1",
+      scopedCdp: { sendCommand: vi.fn(), onEvent: vi.fn(() => () => {}) } as never,
+      signal: new AbortController().signal,
+      progress: createInitialProgress(),
+      deadlineAtMs: Date.now() + 30_000,
+      trackRawOperation: async (_l: string, fn: () => Promise<unknown>) => fn(),
+      isTerminated: () => false,
+      assertActive: () => {},
+      registerCleanup: vi.fn(),
+      unregisterCleanup: vi.fn(),
+    } as unknown as OperationContext;
+    const deps = {
+      policy: { getDocumentGeneration: () => "2" },
+      attachmentCoordinator: { getAttachmentGeneration: () => "1" },
+    } as never;
+    const lease = {
+      session: "sess-1",
+      ownerConnectionId: "conn-1",
+      clientSessionId: "client-1",
+      tabId: 1,
+      leaseGeneration: "1",
+      attachmentGeneration: "1",
+      documentGeneration: "2",
+      resumeCredential: "a".repeat(64),
+    };
+    const target = {
+      frameId: "root",
+      sessionId: null,
+      sessionIncarnation: 1,
+      childDocRevision: 0,
+      backendNodeId: 10,
+      ancestorFrameDeps: [],
+      sensitive: false,
+      origin: "https://a.example",
+    };
+
+    await expect(
+      runActionM4Gate(ctx, deps, lease, {
+        heldInputs: {} as never,
+        requester: { clientSessionId: "client-1" },
+        cachedMeta: { url: "https://a.example", title: "Demo" },
+        m4Gate: {
+          getApprovalContinuation: () => undefined,
+          getRequester: () => ({ clientSessionId: "client-1" }),
+          validateContinuationIfPresent: async () => ({ ok: true as const }),
+          checkOrConsume,
+        },
+      }, {
+        commandName: "browser_pointer",
+        params: {},
+        resolvedTargets: [target, { ...target, backendNodeId: 11 }],
+        summary: "Drag",
+        actionDescription: "Drag",
+        resolveLazyHumanLabel: async () => "Nope",
+      }),
+    ).rejects.toMatchObject({ protocolError: { code: "INTERNAL_ERROR" } });
+    expect(checkOrConsume).toHaveBeenCalledTimes(1);
+  });
+
   it("M4-R14: buildPostActionDelta passes ctx as 5th cleanupHost argument to getFocusedRef", async () => {
     const { buildPostActionDelta } = await import("../action-dispatch.js");
     const getFocusedRef = vi.fn().mockResolvedValue("@e1");

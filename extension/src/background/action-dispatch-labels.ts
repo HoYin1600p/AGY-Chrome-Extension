@@ -99,6 +99,7 @@ export async function readRecipientApprovalLabel(
           nodeName?: string;
           attributes?: string[];
           childNodeCount?: number;
+          shadowRoots?: unknown[];
           children?: Array<{ nodeType?: number; nodeValue?: string }>;
         };
       }>(
@@ -125,14 +126,18 @@ export async function readRecipientApprovalLabel(
         childText = extractDescribeNodeText(desc?.node);
         const children = desc?.node?.children;
         const childCount = desc?.node?.childNodeCount;
-        // Require CDP childNodeCount confirmation so partial/omitted child arrays
-        // still fall through to isolated-world innerText/textContent inspection.
+        const hasShadowRoots =
+          Array.isArray(desc?.node?.shadowRoots) && desc.node.shadowRoots.length > 0;
+        // Only shortcut to DOM.describeNode text when the node has no shadow root
+        // and exactly one text child matching childNodeCount (rejecting comment-split
+        // fragments such as $1<!-- -->000 or partial/omitted child arrays).
         hasCompleteTextOnlyChildren =
+          !hasShadowRoots &&
           Array.isArray(children) &&
-          children.length > 0 &&
-          !children.some((c) => c.nodeType === 1) &&
-          typeof childCount === "number" &&
-          childCount <= children.length;
+          children.length === 1 &&
+          children[0]?.nodeType === 3 &&
+          Number.isInteger(childCount) &&
+          childCount === children.length;
       }
     } catch (err) {
       if (ctx.signal.aborted || (err instanceof Error && err.name === "AbortError")) {

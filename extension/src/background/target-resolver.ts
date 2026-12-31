@@ -62,12 +62,17 @@ import {
 } from "./sensitive-input.js";
 import {
   type AxPruneNodeLike,
+  LAYOUT_TABLE_ROLES,
   PRIORITY_FALLBACK_ROLES,
   capTextPreservingMasks,
-  isDecorativeBulletMarker,
-  isPriorityFallbackNode,
+  isDecorativeBulletSubtree,
   shouldPruneRedundantTextSubtree,
 } from "./snapshot-ax-prune.js";
+import {
+  classifyFallbackPriority,
+  planFallbackEmission,
+  shouldFlattenLayoutTableNode,
+} from "./snapshot-fallback.js";
 
 export type { FrameEntry } from "./frame-reconciler.js";
 export { SENSITIVE_AUTOCOMPLETE_EXACT, hasSensitiveAutocomplete, isSensitiveInputAttrs };
@@ -5033,6 +5038,11 @@ export class TargetResolver implements ActionTargetResolverPort {
           premeasuredAncestorFrameDeps?: ReadonlyArray<AncestorFrameDependency>;
         },
         isDispatchValid?: (frameId: string) => boolean,
+        targetBundle?: {
+          refMap: Map<string, ElementRefEntry>;
+          visibleRefs: ElementRefEntry[];
+          refsMeta: SnapshotRefMeta[];
+        },
       ): Promise<string | null> => {
         if (params.premeasuredBox === undefined && isDispatchValid && !isDispatchValid(params.frameId)) {
           return null;
@@ -5106,8 +5116,11 @@ export class TargetResolver implements ActionTargetResolverPort {
           ...(geometryDeps ? { geometryDeps } : {}),
           ...(ancestorFrameDeps ? { ancestorFrameDeps } : {}),
         };
-        refMap.set(ref, entry);
-        visibleRefs.push(entry);
+        const activeRefMap = targetBundle ? targetBundle.refMap : refMap;
+        const activeVisibleRefs = targetBundle ? targetBundle.visibleRefs : visibleRefs;
+        const activeRefsMeta = targetBundle ? targetBundle.refsMeta : refsMeta;
+        activeRefMap.set(ref, entry);
+        activeVisibleRefs.push(entry);
 
         if (!compact) {
           const rawRefName =
@@ -5120,7 +5133,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             rawRefName !== ""
               ? wrapUntrustedContent(params.origin, rawRefName, { boundary }).content
               : null;
-          refsMeta.push({
+          activeRefsMeta.push({
             ref,
             role: params.role,
             origin: params.origin,
@@ -5284,7 +5297,7 @@ export class TargetResolver implements ActionTargetResolverPort {
               seenBackendIds.add(backendNodeId);
             }
 
-            if (isDecorativeBulletMarker(role, name)) {
+            if (isDecorativeBulletSubtree(axNode, axById)) {
               markSubtreeBackendIds(axNode);
               return;
             }
@@ -5292,9 +5305,29 @@ export class TargetResolver implements ActionTargetResolverPort {
             const interactive = isInteractiveRole(lowerRole);
             const semantic = isSemanticRefRole(lowerRole, name);
             const assignRef = interactive || (!interactiveOnly && semantic);
+            const pruneCtx = {
+              axById,
+              rootFrameId: frameId,
+              includeHidden,
+              structuralContainerRoles: STRUCTURAL_CONTAINER_ROLES,
+              isSensitiveNode: resolveIsSensitive,
+              isOverlayNode: resolveIsOverlay,
+              getsRef: (childLower: string, childName: string) =>
+                isInteractiveRole(childLower) ||
+                (!interactiveOnly && isSemanticRefRole(childLower, childName)),
+              resolveText: (raw: string) => {
+                const sanitized = sanitizeOutgoingString(raw).trim();
+                return this.redactor ? this.redactor.redactText(sanitized) : sanitized;
+              },
+            };
+            const isNamedLayoutTableNode =
+              LAYOUT_TABLE_ROLES.has(role) &&
+              name !== "" &&
+              !shouldFlattenLayoutTableNode(axNode, role, name, pruneCtx);
             const emitLine = interactiveOnly
               ? interactive
               : assignRef ||
+                isNamedLayoutTableNode ||
                 (!STRUCTURAL_CONTAINER_ROLES.has(role) && name !== "") ||
                 role === "RootWebArea" ||
                 role === "WebArea";
@@ -5353,21 +5386,7 @@ export class TargetResolver implements ActionTargetResolverPort {
                 return;
               }
               if (
-                shouldPruneRedundantTextSubtree(axNode, role, name, isSensitiveNode, rawValueText, {
-                  axById,
-                  rootFrameId: frameId,
-                  includeHidden,
-                  structuralContainerRoles: STRUCTURAL_CONTAINER_ROLES,
-                  isSensitiveNode: resolveIsSensitive,
-                  isOverlayNode: resolveIsOverlay,
-                  getsRef: (childLower, childName) =>
-                    isInteractiveRole(childLower) ||
-                    (!interactiveOnly && isSemanticRefRole(childLower, childName)),
-                  resolveText: (raw) => {
-                    const sanitized = sanitizeOutgoingString(raw).trim();
-                    return this.redactor ? this.redactor.redactText(sanitized) : sanitized;
-                  },
-                })
+                shouldPruneRedundantTextSubtree(axNode, role, name, isSensitiveNode, rawValueText, pruneCtx)
               ) {
                 markSubtreeBackendIds(axNode);
                 return;
@@ -5849,29 +5868,21 @@ export class TargetResolver implements ActionTargetResolverPort {
         }
       }
 
-      const rebuildInteractiveFallback = async (): Promise<void> => {
-        fallbackTriggered = true;
-        lines.length = 0;
-        refsMeta = [];
-        visibleRefs = [];
-        refMap.clear();
-        nodeCount = 0;
-        contentBytes = 0;
-        nodeBudgetExhausted = false;
-        byteBudgetExhausted = false;
-        textCapped = false;
+      const rebuildInteractiveFallback = async (): Promise<boolean> => {
+        const fbLines: Array<{ frameId: string; text: string; isNode: boolean; ref?: string }> = [];
+        const fbRefMap = new Map<string, ElementRefEntry>();
+        const fbVisibleRefs: ElementRefEntry[] = [];
+        const fbRefsMeta: SnapshotRefMeta[] = [];
+        const fbBundle = { refMap: fbRefMap, visibleRefs: fbVisibleRefs, refsMeta: fbRefsMeta };
+        let fbNodeCount = 0;
+        let fbContentBytes = 0;
+        let fbNodeBudgetExhausted = false;
+        let fbByteBudgetExhausted = false;
+        let fbDepthLimited = false;
+        let fbLastEmittedFrameId: string | null = null;
+        const useJsonEscaping = maxSerializedContentBytes !== null;
 
         const emittedAxKeys = new Set<string>();
-        const emittedFrameHeaders = new Set<string>();
-        const ensureFrameHeader = (frameId: string, origin: string, depth: number): boolean => {
-          if (emittedFrameHeaders.has(frameId)) return true;
-          emittedFrameHeaders.add(frameId);
-          return pushLine(
-            frameId,
-            `${"  ".repeat(depth)}# frame ${JSON.stringify(frameId)} origin=${origin}`,
-            false,
-          );
-        };
 
         const emitFallbackNode = async (
           block: CachedAxBlock,
@@ -5879,10 +5890,10 @@ export class TargetResolver implements ActionTargetResolverPort {
           axNode: CdpAxNode,
           depth: number,
           inheritedFrameId: string,
-          inPriority: boolean,
+          inPrioritySubtree: boolean,
           visited: Set<string>,
         ): Promise<void> => {
-          if (nodeBudgetExhausted || byteBudgetExhausted) return;
+          if (fbNodeBudgetExhausted) return;
           const axKey = `${block.sessionId ?? "root"}:${axNode.nodeId}`;
           if (visited.has(axKey)) return;
           visited.add(axKey);
@@ -5895,6 +5906,8 @@ export class TargetResolver implements ActionTargetResolverPort {
           if (!frameEntry || !frameEntry.allowed || !this.isFrameAndAncestorsAllowed(state, frameId)) {
             return;
           }
+          recordFrameCaptureStart(frameId);
+
           const role = axString(axNode.role);
           const lowerRole = role.toLowerCase();
           if (role === "InlineTextBox") return;
@@ -5914,10 +5927,19 @@ export class TargetResolver implements ActionTargetResolverPort {
           if (isSensitiveNode && shouldSkipSelf) return;
 
           const inRequestedFrame = requestedFrameId === null || frameId === requestedFrameId;
-          const enterPriority =
-            inPriority || (!shouldSkipSelf && inRequestedFrame && isPriorityFallbackNode(axNode, lowerRole));
+          if (!shouldSkipSelf && inRequestedFrame && depth > maxDepth) {
+            fbDepthLimited = true;
+            return;
+          }
+
+          const priority = classifyFallbackPriority(
+            axNode,
+            lowerRole,
+            !shouldSkipSelf && inRequestedFrame,
+            inPrioritySubtree,
+          );
           let nextDepth = depth;
-          if (enterPriority && !shouldSkipSelf && inRequestedFrame && !emittedAxKeys.has(axKey)) {
+          if (priority.shouldConsider && !shouldSkipSelf && inRequestedFrame && !emittedAxKeys.has(axKey)) {
             const rawName = sanitizeOutgoingString(axString(axNode.name)).trim();
             const rawValueText = sanitizeOutgoingString(axString(axNode.value)).trim();
             const shouldRedactName =
@@ -5933,11 +5955,10 @@ export class TargetResolver implements ActionTargetResolverPort {
             const interactive = isInteractiveRole(lowerRole);
             const isContextHeader = !interactive && PRIORITY_FALLBACK_ROLES.has(lowerRole) && name !== "";
             if (interactive || isContextHeader) {
-              if (nodeCount >= maxNodes) {
-                nodeBudgetExhausted = true;
+              if (fbNodeCount >= maxNodes) {
+                fbNodeBudgetExhausted = true;
                 return;
               }
-              if (!ensureFrameHeader(frameId, frameEntry.origin, block.baseDepth)) return;
               const valueText = isSensitiveNode
                 ? REDACTED_VALUE
                 : this.redactor
@@ -5948,29 +5969,55 @@ export class TargetResolver implements ActionTargetResolverPort {
               const valuePart = valueText !== "" ? ` value=${JSON.stringify(valueText)}` : "";
               const predictedPrefix = interactive ? `[@e${state.nextRefNum}] ` : "";
               const lineText = `${"  ".repeat(depth)}${predictedPrefix}${role || "node"}${namePart}${valuePart}${disabledTag}`;
-              if (!canPushLine(lineText)) {
-                byteBudgetExhausted = true;
-                return;
+              const plan = planFallbackEmission({
+                currentBytes: fbContentBytes,
+                lineCount: fbLines.length,
+                byteLimit: effectiveContentByteLimit,
+                useJsonEscaping,
+                lastEmittedFrameId: fbLastEmittedFrameId,
+                frameId,
+                frameOrigin: frameEntry.origin,
+                headerDepth: block.baseDepth,
+                nodeLine: lineText,
+              });
+              if (!plan.fits) {
+                // Skip oversized candidate instead of aborting the pass so smaller controls still fit.
+                fbByteBudgetExhausted = true;
+              } else {
+                let allocatedRef: string | null = null;
+                if (interactive) {
+                  allocatedRef = await addRefEntry(
+                    {
+                      role: lowerRole || role,
+                      name,
+                      frameId,
+                      sessionId: block.sessionId,
+                      sessionIncarnation: frameEntry.sessionIncarnation,
+                      origin: frameEntry.origin,
+                      backendNodeId,
+                      nodeId: domMatch?.nodeId ?? null,
+                      premeasuredBox: null,
+                    },
+                    undefined,
+                    fbBundle,
+                  );
+                }
+                if (!interactive || allocatedRef !== null) {
+                  if (plan.headerLine !== null) {
+                    fbLines.push({ frameId, text: plan.headerLine, isNode: false });
+                  }
+                  fbLines.push(
+                    allocatedRef !== null
+                      ? { frameId, text: lineText, isNode: true, ref: allocatedRef }
+                      : { frameId, text: lineText, isNode: true },
+                  );
+                  fbContentBytes += plan.totalExtraBytes;
+                  fbLastEmittedFrameId = frameId;
+                  emittedAxKeys.add(axKey);
+                  fbNodeCount += 1;
+                  nextDepth = depth + 1;
+                }
               }
-              let allocatedRef: string | null = null;
-              if (interactive) {
-                allocatedRef = await addRefEntry({
-                  role: lowerRole || role,
-                  name,
-                  frameId,
-                  sessionId: block.sessionId,
-                  sessionIncarnation: frameEntry.sessionIncarnation,
-                  origin: frameEntry.origin,
-                  backendNodeId,
-                  nodeId: domMatch?.nodeId ?? null,
-                  premeasuredBox: null,
-                });
-                if (allocatedRef === null) return;
-              }
-              pushLine(frameId, lineText, true, allocatedRef ?? undefined);
-              emittedAxKeys.add(axKey);
-              nodeCount += 1;
-              nextDepth = depth + 1;
             }
           }
           if (isSensitiveNode) return;
@@ -5978,15 +6025,23 @@ export class TargetResolver implements ActionTargetResolverPort {
             for (const cid of axNode.childIds) {
               const child = axById.get(cid);
               if (!child) continue;
-              await emitFallbackNode(block, axById, child, nextDepth, frameId, enterPriority, visited);
-              if (nodeBudgetExhausted || byteBudgetExhausted) return;
+              await emitFallbackNode(
+                block,
+                axById,
+                child,
+                nextDepth,
+                frameId,
+                priority.propagateToChildren,
+                visited,
+              );
+              if (fbNodeBudgetExhausted) return;
             }
           }
         };
 
         const runFallbackPass = async (priorityOnly: boolean): Promise<void> => {
           for (const block of cachedAxBlocks) {
-            if (nodeBudgetExhausted || byteBudgetExhausted) return;
+            if (fbNodeBudgetExhausted) return;
             const axById = new Map<string, CdpAxNode>();
             const hasParent = new Set<string>();
             for (const n of block.axNodes) {
@@ -6009,18 +6064,44 @@ export class TargetResolver implements ActionTargetResolverPort {
                 !priorityOnly,
                 visited,
               );
-              if (nodeBudgetExhausted || byteBudgetExhausted) return;
+              if (fbNodeBudgetExhausted) return;
             }
           }
         };
 
         await runFallbackPass(true);
-        if (!nodeBudgetExhausted && !byteBudgetExhausted) {
+        if (!fbNodeBudgetExhausted) {
           await runFallbackPass(false);
         }
+
+        if (fbNodeCount === 0) {
+          // Retain the original bounded snapshot when zero actionable/context nodes fit.
+          return false;
+        }
+
+        fallbackTriggered = true;
+        lines.length = 0;
+        lines.push(...fbLines);
+        refMap.clear();
+        for (const [ref, entry] of fbRefMap.entries()) {
+          refMap.set(ref, entry);
+        }
+        visibleRefs = fbVisibleRefs;
+        refsMeta = fbRefsMeta;
+        nodeCount = fbNodeCount;
+        contentBytes = fbContentBytes;
+        nodeBudgetExhausted = fbNodeBudgetExhausted;
+        byteBudgetExhausted = fbByteBudgetExhausted;
+        depthLimited = depthLimited || fbDepthLimited;
+        textCapped = false;
+        return true;
       };
 
-      if (inlineFallbackInteractive && byteBudgetExhausted && cachedAxBlocks.length > 0) {
+      if (
+        inlineFallbackInteractive &&
+        (byteBudgetExhausted || nodeBudgetExhausted) &&
+        cachedAxBlocks.length > 0
+      ) {
         await rebuildInteractiveFallback();
       }
 
@@ -6129,7 +6210,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         cachedAxBlocks.length > 0
       ) {
         const preFallbackNextRef = state.nextRefNum;
-        await rebuildInteractiveFallback();
+        const committedFallback = await rebuildInteractiveFallback();
         if (state.nextRefNum !== preFallbackNextRef) {
           assertSnapshotDispatchValid();
           await raceWithSignal(
@@ -6138,9 +6219,11 @@ export class TargetResolver implements ActionTargetResolverPort {
           );
           assertSnapshotDispatchValid();
         }
-        finalLines = lines;
-        applyChangedFramesFilter();
-        finalized = buildFinalContent(finalLines);
+        if (committedFallback) {
+          finalLines = lines;
+          applyChangedFramesFilter();
+          finalized = buildFinalContent(finalLines);
+        }
       }
       if (
         maxSerializedContentBytes !== null &&
