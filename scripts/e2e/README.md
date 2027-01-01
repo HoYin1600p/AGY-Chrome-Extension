@@ -58,7 +58,7 @@ Optional flags:
   deletes temporary directories, and emits the final JSON pass summary only
   after teardown succeeds.
 
-## Checks (48; Checks 45–48 pending live CfT run)
+## Checks (49; Checks 45–49 pending live CfT run)
 
 1. `agy-chrome doctor --json` returns `ok: true` with `warnings: []`.
 2. Native host connects and publishes a live profile descriptor with `profileId` and `browserSessionId`.
@@ -336,3 +336,40 @@ Optional flags:
       opens the modal after the reflow completes (live MCP IPC timing between
       the trigger click and target click is best-effort and recorded via page
       wall-clock epochs without flaking on CI scheduling jitter).
+49. v0.1.8 slotted Colab modal hierarchy, status-bar landmark survival, and
+    `360 ms` reflow click recovery (`/v018-colab-slotted-sim`; Checks 45–49
+    remain syntax-verified pending live CfT execution — 44/44 live baseline
+    unchanged):
+    - Models the exact slotted dialog hierarchy
+      `MD-DIALOG#sessions-dialog[open]` -> open shadow root `DIALOG[open]` with
+      `<slot name="headline|content|actions">` -> light-DOM
+      `FORM[slot="content"]` -> `COLAB-SESSIONS-DIALOG` open shadow root, placed
+      behind >64 background shadow buttons (`80` `<v018-bg-btn>` open-shadow
+      controls).
+    - **49a (`?fixture=populated`):** Deterministically populated session row
+      (`notebook-alpha`, `L4`, `"Last execution"`, `MD-ICON-BUTTON` trash-can
+      button) verified via `browser_wait(kind: "text", text: "Last execution",
+      present: true)` and `browser_snapshot({ compact: true, interactiveOnly:
+      true })`, confirming exactly one `@eN` terminate ref and clicking it to
+      reach `V018_SESSION_TERMINATED=true`.
+    - **49b (`?fixture=delayed`):** Populates the slotted
+      `COLAB-SESSIONS-DIALOG` shadow table after `160 ms`; verifies
+      `browser_wait(kind: "text", text: "Last execution", present: true)`,
+      `browser_snapshot({ compact: true, interactiveOnly: true })`, and clicking
+      the single `@eN` trash-can button.
+    - **49c (`?fixture=empty`):** Renders `"No active sessions."` with no
+      `"Last execution"` row; verifies `browser_wait(kind: "text", text: "Last
+      execution", present: true)` returns `satisfied: false` cleanly and
+      `browser_snapshot({ compact: true, interactiveOnly: true })` retains the
+      empty modal message without terminate refs.
+    - **49d (status-bar survival):** On an inline-truncating view
+      (`Refresh Status` with `includeSnapshot: true` over 120 filler rows and 80
+      background shadow buttons), asserts `truncated === true`, `<= 10,240 B`
+      `.raw`, and that `COLAB-STATUS-BAR` (`role="region"`,
+      `aria-label="Runtime status bar"`) plus its `L4 (Python 3)` button survive
+      in `delta.snapshot`.
+    - **49e (`360 ms` reflow retry):** Triggers a `360 ms` `display: none`
+      reflow on `Manage sessions` (beyond the v0.1.7 `280 ms` cap, within the
+      v0.1.8 `500 ms` budget) right before clicking its existing `@eN` ref,
+      verifying click success without `ELEMENT_NOT_VISIBLE` and recording
+      best-effort overlap epochs without flaking on CI scheduling jitter.

@@ -1060,4 +1060,236 @@ describe("MinPolicy lease store", () => {
     expect(policy.isPaused()).toBe(false);
     expect(policy.getPauseReason()).toBeNull();
   });
+
+  it("supports lost-HelloAck recovery via previousResumeCredential while frozen and purges it on first verified request", async () => {
+    const storage = createMemoryStorage();
+    const randomHex = makeHexSequence();
+    const policy = new MinPolicy({
+      storage,
+      ownExtensionId: OWN_EXT_ID,
+      graceMs: DEFAULT_LEASE_GRACE_MS,
+      randomHex,
+    });
+
+    const initial = await policy.createLease({
+      session: "sess_lost_ack",
+      ownerConnectionId: "conn_1",
+      clientSessionId: "cs_1",
+      tabId: 77,
+    });
+    const credA = initial.resumeCredential;
+
+    // Disconnect conn_1 and resume on conn_2 (rotating credA -> credB), simulating lost HelloAck.
+    expect(await policy.freezeForDisconnect("cs_1", "conn_1", "eof")).toBe(1);
+    const firstResume = await policy.resumeClaims("cs_1", "conn_2", [
+      { session: "sess_lost_ack", resumeCredential: credA },
+    ]);
+    expect(firstResume).toHaveLength(1);
+    const credB = firstResume[0]!.resumeCredential;
+    expect(credB).not.toBe(credA);
+
+    // While conn_2 is active (not frozen), replaying credA MUST be rejected.
+    const activeReplay = await policy.resumeClaims("cs_1", "conn_3", [
+      { session: "sess_lost_ack", resumeCredential: credA },
+    ]);
+    expect(activeReplay).toEqual([]);
+
+    // conn_2 disconnects BEFORE executing any verified request -> lease is frozen with previousResumeCredential = credA.
+    expect(await policy.freezeForDisconnect("cs_1", "conn_2", "lost_ack_eof")).toBe(1);
+
+    // Persist/reload preserves valid previousResumeCredential internally.
+    const reloaded = new MinPolicy({
+      storage,
+      ownExtensionId: OWN_EXT_ID,
+      graceMs: DEFAULT_LEASE_GRACE_MS,
+      randomHex,
+    });
+    await reloaded.load();
+    expect(reloaded.getLeaseForTab(77)?.previousResumeCredential).toBe(credA);
+
+    // Recovery using credA succeeds while frozen and rotates to credC.
+    const recovery = await reloaded.resumeClaims("cs_1", "conn_3", [
+      { session: "sess_lost_ack", resumeCredential: credA },
+    ]);
+    expect(recovery).toHaveLength(1);
+    const credC = recovery[0]!.resumeCredential;
+    expect(credC).not.toBe(credA);
+    expect(credC).not.toBe(credB);
+
+    // First verified request on conn_3 synchronously deletes previousResumeCredential and persists.
+    const verified = reloaded.verifyLeaseOwner(77, "sess_lost_ack", "conn_3");
+    expect(verified.ok).toBe(true);
+    if (verified.ok) {
+      expect(verified.lease.previousResumeCredential).toBeUndefined();
+    }
+    await reloaded.waitForPendingLeaseMutations();
+    expect(reloaded.getLeaseForTab(77)?.previousResumeCredential).toBeUndefined();
+
+    // After a later disconnect, credA can NEVER be replayed again.
+    expect(await reloaded.freezeForDisconnect("cs_1", "conn_3", "later_eof")).toBe(1);
+    const postVerifyReplay = await reloaded.resumeClaims("cs_1", "conn_4", [
+      { session: "sess_lost_ack", resumeCredential: credA },
+    ]);
+    expect(postVerifyReplay).toEqual([]);
+
+    // Current credential credC still resumes cleanly.
+    const validResume = await reloaded.resumeClaims("cs_1", "conn_4", [
+      { session: "sess_lost_ack", resumeCredential: credC },
+    ]);
+    expect(validResume).toHaveLength(1);
+  });
+
+  it("drops malformed persisted previousResumeCredential records on load", async () => {
+    const storage = createMemoryStorage();
+    await storage.set({
+      agy_m1_leases_v1: {
+        nextLeaseGeneration: "2",
+        leases: [
+          {
+            session: "sess_bad_prev",
+            ownerConnectionId: "conn_1",
+            clientSessionId: "cs_1",
+            tabId: 88,
+            leaseGeneration: "1",
+            documentGeneration: "1",
+            resumeCredential: "a".repeat(64),
+            previousResumeCredential: "not-hex",
+          },
+        ],
+      },
+    });
+    const policy = new MinPolicy({ storage, ownExtensionId: OWN_EXT_ID });
+    await policy.load();
+    expect(policy.getLeaseForTab(88)).toBeUndefined();
+  });
+
+  it("classifies TAB_LEASE_CONFLICT with distinct messages, retryability, and details", async () => {
+    const storage = createMemoryStorage();
+    const policy = new MinPolicy({
+      storage,
+      ownExtensionId: OWN_EXT_ID,
+      graceMs: DEFAULT_LEASE_GRACE_MS,
+      randomHex: makeHexSequence(),
+    });
+    const lease = await policy.createLease({
+      session: "sess_owner",
+      ownerConnectionId: "conn_1",
+      clientSessionId: "cs_1",
+      tabId: 12,
+    });
+
+    // Active + mismatched session.
+    const activeMismatchSess = policy.verifyLeaseOwner(12, "sess_other", "conn_1");
+    expect(activeMismatchSess.ok).toBe(false);
+    if (!activeMismatchSess.ok) {
+      expect(activeMismatchSess.error.code).toBe("TAB_LEASE_CONFLICT");
+      expect(activeMismatchSess.error.retryable).toBe(false);
+      expect(activeMismatchSess.error.message).toContain(`generation ${lease.leaseGeneration}`);
+      expect(activeMismatchSess.error.details).toEqual({
+        leaseGeneration: lease.leaseGeneration,
+        reason: "session_mismatch",
+      });
+    }
+
+    // Active + matching session + mismatched connectionId.
+    const activeMismatchConn = policy.verifyLeaseOwner(12, "sess_owner", "conn_other");
+    expect(activeMismatchConn.ok).toBe(false);
+    if (!activeMismatchConn.ok) {
+      expect(activeMismatchConn.error.code).toBe("TAB_LEASE_CONFLICT");
+      expect(activeMismatchConn.error.retryable).toBe(false);
+      expect(activeMismatchConn.error.message).toContain("takeover: true");
+      expect(activeMismatchConn.error.details).toEqual({
+        leaseGeneration: lease.leaseGeneration,
+        reason: "connection_mismatch",
+      });
+    }
+
+    // Freeze lease.
+    await policy.freezeForDisconnect("cs_1", "conn_1", "drop");
+
+    // Frozen + matching session -> retryable: true.
+    const frozenMatch = policy.verifyLeaseOwner(12, "sess_owner", "conn_1");
+    expect(frozenMatch.ok).toBe(false);
+    if (!frozenMatch.ok) {
+      expect(frozenMatch.error.code).toBe("TAB_LEASE_CONFLICT");
+      expect(frozenMatch.error.retryable).toBe(true);
+      expect(frozenMatch.error.message).toContain(`generation ${lease.leaseGeneration}`);
+      expect(frozenMatch.error.details).toEqual({
+        leaseGeneration: lease.leaseGeneration,
+        reason: "lease_frozen_awaiting_resume",
+      });
+    }
+
+    // Frozen + mismatched session -> retryable: false.
+    const frozenMismatch = policy.verifyLeaseOwner(12, "sess_other", "conn_2");
+    expect(frozenMismatch.ok).toBe(false);
+    if (!frozenMismatch.ok) {
+      expect(frozenMismatch.error.code).toBe("TAB_LEASE_CONFLICT");
+      expect(frozenMismatch.error.retryable).toBe(false);
+      expect(frozenMismatch.error.details).toEqual({
+        leaseGeneration: lease.leaseGeneration,
+        reason: "session_mismatch",
+      });
+    }
+  });
+
+  it("waitForPendingLeaseMutations awaits a single snapshot and rejects cleanly on AbortSignal", async () => {
+    const base = createMemoryStorage();
+    const resolvers: Array<() => void> = [];
+    const storage: SessionStorageLike = {
+      get: (k) => base.get(k),
+      set: async (items) => {
+        await new Promise<void>((resolve) => {
+          resolvers.push(resolve);
+        });
+        return base.set(items);
+      },
+    };
+    const policy = new MinPolicy({
+      storage,
+      ownExtensionId: OWN_EXT_ID,
+      randomHex: makeHexSequence(),
+    });
+
+    // No active mutations resolves immediately.
+    await policy.waitForPendingLeaseMutations();
+
+    // Start mutation #1 (held on storage.set).
+    const tx1 = policy.createLease({
+      session: "sess_w1",
+      ownerConnectionId: "conn_1",
+      clientSessionId: "cs_1",
+      tabId: 1,
+    });
+    // Aborting wait rejects cleanly with AbortError.
+    const ac = new AbortController();
+    const abortedWait = policy.waitForPendingLeaseMutations(ac.signal);
+    ac.abort(new Error("cancelled"));
+    await expect(abortedWait).rejects.toThrow("cancelled");
+
+    // Snapshot wait resolves after tx1 completes even if tx2 is appended while waiting.
+    const snapshotWait = policy.waitForPendingLeaseMutations();
+    let tx2Done = false;
+    const tx2 = policy
+      .createLease({
+        session: "sess_w2",
+        ownerConnectionId: "conn_1",
+        clientSessionId: "cs_1",
+        tabId: 2,
+      })
+      .then((res) => {
+        tx2Done = true;
+        return res;
+      });
+
+    // Resolve tx1 only (tx2 stays blocked on resolvers[1]).
+    resolvers.shift()!();
+    await tx1;
+    await snapshotWait;
+    expect(tx2Done).toBe(false);
+
+    // Finish tx2 so no pending promise leaks.
+    resolvers.shift()!();
+    await tx2;
+  });
 });

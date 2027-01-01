@@ -25,6 +25,7 @@ export interface LeaseStoreState extends LeaseFloorState, RetiredConnectionState
   nextLeaseGeneration: bigint;
   persistChain: Promise<void>;
   leaseTxChain: Promise<void>;
+  activeLeaseTxCount: number;
   paused: boolean;
   pauseReason: string | null;
   persistedAuthorityEpoch: number;
@@ -71,19 +72,69 @@ export async function persistMutationOrMarkDirty(state: LeaseStoreState): Promis
   }
 }
 
+function makeAbortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) {
+    return signal.reason;
+  }
+  const err = new Error(
+    typeof signal.reason === "string" && signal.reason.length > 0
+      ? signal.reason
+      : "Operation aborted.",
+  );
+  err.name = "AbortError";
+  return err;
+}
+
+export async function waitForPendingLeaseMutationsState(
+  state: LeaseStoreState,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
+  if (state.activeLeaseTxCount === 0) {
+    return;
+  }
+  const snapshot = state.leaseTxChain;
+  if (!signal) {
+    await snapshot;
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(makeAbortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    snapshot.then(
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      },
+    );
+  });
+}
+
 export async function withLeaseTx<T>(
   state: LeaseStoreState,
   fn: () => Promise<T>,
   skipDirtyFlush = false,
+  tracksLeaseMutation = true,
 ): Promise<T> {
+  if (tracksLeaseMutation) {
+    state.activeLeaseTxCount += 1;
+  }
   const prev = state.leaseTxChain;
   let release!: () => void;
   const current = new Promise<void>((resolve) => {
     release = resolve;
   });
   state.leaseTxChain = current;
-  await prev;
   try {
+    await prev;
     if (!skipDirtyFlush && state.leasesDirty && state.storage) {
       try {
         await persistLeases(state);
@@ -94,6 +145,9 @@ export async function withLeaseTx<T>(
     }
     return await fn();
   } finally {
+    if (tracksLeaseMutation) {
+      state.activeLeaseTxCount -= 1;
+    }
     release();
   }
 }

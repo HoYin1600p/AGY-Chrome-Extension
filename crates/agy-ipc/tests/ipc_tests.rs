@@ -3,9 +3,10 @@ use agy_ipc::{
     LINUX_SUN_PATH_MAX_BYTES, LiveProfile, MACOS_SUN_PATH_MAX_BYTES, ProbeStatus, ServerIdentity,
     compute_auth_proof, descriptor_file_name, discover_profiles_with_probe, ensure_private_dir,
     generate_instance_hex16, generate_secret_hex64, perform_client_handshake,
-    perform_server_handshake, pipe_or_socket_path_in_dir, remove_descriptor_guarded,
-    select_profile, should_unlink_socket, sid_hash12, validate_instance_hex16,
-    validate_unix_socket_path_for_limit, verify_auth_proof, write_descriptor_atomic,
+    perform_server_handshake, perform_server_handshake_fallible, pipe_or_socket_path_in_dir,
+    remove_descriptor_guarded, select_profile, should_unlink_socket, sid_hash12,
+    validate_instance_hex16, validate_unix_socket_path_for_limit, verify_auth_proof,
+    write_descriptor_atomic,
 };
 use agy_protocol::{
     AuthChallengeEnvelope, AuthErrorCode, BrowserSessionId, ConnectionId, Envelope, ErrorCode,
@@ -235,6 +236,99 @@ async fn handshake_forwards_non_empty_resume_claims_after_auth() {
         LeaseGeneration::from_u64(3)
     );
     assert_eq!(server_res.resumed_sessions, client_res.resumed_sessions);
+}
+
+#[tokio::test]
+async fn handshake_fallible_aborts_before_hello_ack_when_on_resume_errors() {
+    let secret = generate_secret_hex64();
+    let identity = sample_identity();
+    let claim = ResumeCredentialClaim {
+        session: SessionHandle::new("sess_abort").expect("session"),
+        resume_credential: generate_secret_hex64(),
+    };
+
+    let (mut client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let server_secret = secret.clone();
+
+    let server_task = tokio::spawn(async move {
+        let res = perform_server_handshake_fallible(
+            &mut server_io,
+            &server_secret,
+            &identity,
+            |_conn_id, _csid, _claims| async move {
+                Err(agy_ipc::IpcError::Timeout(
+                    "simulated resume relay timeout".to_owned(),
+                ))
+            },
+        )
+        .await;
+        drop(server_io);
+        res
+    });
+
+    let hello = Envelope::Hello(HelloEnvelope {
+        v: PROTOCOL_VERSION_MAX,
+        client_name: "mcp-test".to_owned(),
+        client_version: "0.1.0".to_owned(),
+        min_protocol_version: PROTOCOL_VERSION_MIN,
+        max_protocol_version: PROTOCOL_VERSION_MAX,
+        client_nonce: generate_secret_hex64(),
+        profile_id: None,
+        browser_session_id: None,
+        instance_id: None,
+        host_generation: None,
+        capabilities: Vec::new(),
+    });
+    let client_nonce = match &hello {
+        Envelope::Hello(h) => h.client_nonce.clone(),
+        _ => unreachable!(),
+    };
+    write_frame_async(&mut client_io, &hello, MAX_IPC_FRAME_BYTES)
+        .await
+        .expect("send hello");
+
+    let ch = match read_frame_async::<_, Envelope>(&mut client_io, MAX_IPC_FRAME_BYTES)
+        .await
+        .expect("read challenge")
+        .expect("challenge frame")
+    {
+        Envelope::AuthChallenge(c) => c,
+        other => panic!("expected auth_challenge, got {}", other.kind()),
+    };
+    let client_proof = compute_auth_proof(
+        &secret,
+        "client",
+        ch.connection_id.as_str(),
+        &client_nonce,
+        &ch.server_nonce,
+    )
+    .expect("client proof");
+    let resp = Envelope::AuthResponse(agy_protocol::AuthResponseEnvelope {
+        v: PROTOCOL_VERSION_MAX,
+        connection_id: ch.connection_id,
+        client_session_id: "cs_fallible".to_owned(),
+        client_proof,
+        resume_credentials: Some(vec![claim]),
+    });
+    write_frame_async(&mut client_io, &resp, MAX_IPC_FRAME_BYTES)
+        .await
+        .expect("send auth_response");
+
+    // Server must close the stream without writing HelloAck (or any other frame).
+    let trailing = read_frame_async::<_, Envelope>(&mut client_io, MAX_IPC_FRAME_BYTES)
+        .await
+        .expect("read trailing EOF");
+    assert!(
+        trailing.is_none(),
+        "server must not emit hello_ack or any frame on resume error, got {:?}",
+        trailing.map(|e| e.kind())
+    );
+
+    let srv_err = server_task
+        .await
+        .expect("join")
+        .expect_err("server handshake must fail");
+    assert!(matches!(srv_err, agy_ipc::IpcError::Timeout(_)));
 }
 
 #[tokio::test]

@@ -22,8 +22,13 @@ interface MockNode {
   nodeName?: string;
   nodeValue?: string;
   attributes?: Record<string, string>;
+  parentNode?: MockNode | { nodeType: number; host?: MockNode } | null;
+  assignedSlot?: MockNode | null;
+  host?: MockNode;
+  inert?: boolean;
+  children?: MockNode[];
   childNodes?: MockNode[];
-  shadowRoot?: { mode?: string; childNodes?: MockNode[] } | null;
+  shadowRoot?: { mode?: string; nodeType?: number; host?: MockNode; childNodes?: MockNode[]; querySelector?: (selector: string) => MockNode | null; querySelectorAll?: (selector: string) => MockNode[] } | null;
   assignedNodes?: () => MockNode[];
   innerText?: string;
   textContent?: string;
@@ -35,6 +40,8 @@ interface MockNode {
   hasAttribute?: (name: string) => boolean;
   querySelector?: (selector: string) => MockNode | null;
   querySelectorAll?: (selector: string) => MockNode[];
+  checkVisibility?: (opts?: unknown) => boolean;
+  getBoundingClientRect?: () => { width: number; height: number };
 }
 
 function el(
@@ -769,5 +776,165 @@ describe("dom-text-scripts", () => {
     } finally {
       performance.now = origNow;
     }
+  });
+
+  it("Slice C: validates composed modal ancestry, handles 0x0 MD-DIALOG host, stacked modals, shared deadline, and read_text native overflow fallback", () => {
+    // 1. display:none modal, hidden ancestor, overlay ancestor are all rejected by collectActiveModalTargets.
+    const hiddenModal = el("DIALOG", {
+      attributes: { open: "" },
+      style: { display: "none" },
+      childNodes: [text("HIDDEN_MODAL_NEEDLE")],
+    });
+    const hiddenAncestor = el("DIV", {
+      attributes: { hidden: "" },
+    });
+    const insideHiddenAncestor = el("DIALOG", {
+      attributes: { open: "" },
+      parentNode: hiddenAncestor,
+      childNodes: [text("HIDDEN_ANCESTOR_NEEDLE")],
+    });
+    hiddenAncestor.childNodes = [insideHiddenAncestor];
+
+    const overlayAncestor = el("AGY-CHROME-OVERLAY", {});
+    const insideOverlay = el("DIALOG", {
+      attributes: { open: "" },
+      parentNode: overlayAncestor,
+      childNodes: [text("OVERLAY_ANCESTOR_NEEDLE")],
+    });
+    overlayAncestor.childNodes = [insideOverlay];
+
+    const blockedBody = el("BODY", {
+      innerText: "Normal text",
+      childNodes: [hiddenModal, hiddenAncestor, overlayAncestor],
+      querySelectorAll: (sel: string) =>
+        sel.includes("dialog[open]") ? [hiddenModal, insideHiddenAncestor, insideOverlay] : [],
+      querySelector: (sel: string) => (sel.includes("agy-chrome-overlay") ? overlayAncestor : null),
+    });
+    expect(runScript(buildTextWaitExpression("HIDDEN_MODAL_NEEDLE"), blockedBody)).toMatchObject({
+      matched: false,
+    });
+    expect(runScript(buildTextWaitExpression("HIDDEN_ANCESTOR_NEEDLE"), blockedBody)).toMatchObject({
+      matched: false,
+    });
+    expect(runScript(buildTextWaitExpression("OVERLAY_ANCESTOR_NEEDLE"), blockedBody)).toMatchObject({
+      matched: false,
+    });
+
+    // 2. 0x0 display:contents MD-DIALOG host targets its rendered inner DIALOG[open].
+    const mdDialog = el("MD-DIALOG", {
+      attributes: { open: "" },
+      style: { display: "contents" },
+      getBoundingClientRect: () => ({ width: 0, height: 0 }),
+    });
+    const innerOpenDialog = el("DIALOG", {
+      attributes: { open: "" },
+      childNodes: [text("Manage sessions")],
+      getBoundingClientRect: () => ({ width: 420, height: 300 }),
+      checkVisibility: () => true,
+    });
+    const mdShadow = {
+      mode: "open",
+      nodeType: 11,
+      host: mdDialog,
+      childNodes: [innerOpenDialog],
+      querySelector: (sel: string) => (sel === "dialog[open]" ? innerOpenDialog : null),
+      querySelectorAll: (sel: string) => (sel.includes("dialog[open]") ? [innerOpenDialog] : []),
+    };
+    innerOpenDialog.parentNode = mdShadow;
+    mdDialog.shadowRoot = mdShadow;
+
+    const mdBody = el("BODY", {
+      innerText: "Notebook background",
+      childNodes: [mdDialog],
+      querySelectorAll: (sel: string) => (sel === "*" ? [mdDialog] : []),
+      querySelector: () => null,
+    });
+    mdDialog.parentNode = mdBody;
+    expect(runScript(buildTextWaitExpression("Manage sessions"), mdBody)).toMatchObject({
+      matched: true,
+      snippet: "Manage sessions",
+      overflow: false,
+    });
+
+    // 3. Stacked modals: needle in second modal still matches.
+    const modal1 = el("DIV", {
+      attributes: { role: "dialog" },
+      childNodes: [text("First modal")],
+    });
+    const modal2 = el("DIV", {
+      attributes: { role: "alertdialog" },
+      childNodes: [text("Second stacked modal target")],
+    });
+    const stackedBody = el("BODY", {
+      innerText: "",
+      childNodes: [modal1, modal2],
+      querySelectorAll: (sel: string) =>
+        sel.includes("dialog[open]") ? [modal1, modal2] : [],
+      querySelector: () => null,
+    });
+    modal1.parentNode = stackedBody;
+    modal2.parentNode = stackedBody;
+    expect(runScript(buildTextWaitExpression("Second stacked modal target"), stackedBody)).toMatchObject({
+      matched: true,
+      snippet: "Second stacked modal target",
+      overflow: false,
+    });
+
+    // 4. Shared extraction deadline fails closed (overflow: true) across modal + fallback.
+    const origNow = performance.now.bind(performance);
+    let tick = 0;
+    performance.now = () => {
+      tick += 1;
+      // Call 1 sets sharedDeadlineMs = 0 + 150; subsequent calls exceed 150.
+      return tick === 1 ? 0 : 200;
+    };
+    try {
+      const deadlineBody = el("BODY", {
+        innerText: "",
+        childNodes: [modal1],
+        querySelectorAll: (sel: string) => (sel.includes("dialog[open]") ? [modal1] : []),
+        querySelector: () => null,
+      });
+      expect(runScript(buildTextWaitExpression("Missing Needle"), deadlineBody)).toEqual({
+        matched: false,
+        snippet: "",
+        overflow: true,
+      });
+    } finally {
+      performance.now = origNow;
+    }
+
+    // 5. Large page with a shadow child: read_text falls back to longer native innerText with overflow: true,
+    //    while buildTextWaitExpression does NOT use the shadow-blind native overflow fallback.
+    const manyKids: MockNode[] = [
+      el("DIV", { innerText: "Head", childNodes: [text("Head")] }),
+    ];
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_NODES + 5; i++) {
+      manyKids.push(el("SPAN", {}));
+    }
+    const tailShadow = el("MY-FOOTER", {
+      shadowRoot: { mode: "open", childNodes: [text("Shadow Footer")] },
+    });
+    manyKids.push(tailShadow);
+    const nativeBodyText = `Head ${"A".repeat(500)}`;
+    const largeShadowBody = el("BODY", {
+      innerText: nativeBodyText,
+      childNodes: manyKids,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+    const readRes = runScript(buildPageReadTextExpression(), largeShadowBody) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(readRes.overflow).toBe(true);
+    expect(readRes.text).toBe(nativeBodyText);
+
+    const waitRes = runScript(buildTextWaitExpression("Shadow Footer"), largeShadowBody) as {
+      matched: boolean;
+      overflow: boolean;
+    };
+    expect(waitRes.overflow).toBe(true);
+    expect(waitRes.matched).toBe(false);
   });
 });

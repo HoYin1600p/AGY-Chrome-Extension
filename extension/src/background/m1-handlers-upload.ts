@@ -55,6 +55,7 @@ async function runWithInFlightRequest(
   }, deadlineMs);
 
   try {
+    await deps.policy.waitForPendingLeaseMutations(controller.signal);
     const result = await execute(controller.signal, deadlineAt);
     return {
       v: 1,

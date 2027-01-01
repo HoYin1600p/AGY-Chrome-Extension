@@ -35,6 +35,7 @@ import {
   loadPolicyState,
   persistLeases,
   setPausedState,
+  waitForPendingLeaseMutationsState,
 } from "./min-policy-storage.js";
 import {
   type CreateLeaseInput,
@@ -121,6 +122,7 @@ export class MinPolicy {
       nextLeaseGeneration: 1n,
       persistChain: Promise.resolve(),
       leaseTxChain: Promise.resolve(),
+      activeLeaseTxCount: 0,
       leasesDirty: false,
       paused: false,
       pauseReason: null,
@@ -211,6 +213,10 @@ export class MinPolicy {
 
   public persist(): Promise<void> {
     return persistLeases(this.state);
+  }
+
+  public waitForPendingLeaseMutations(signal?: AbortSignal): Promise<void> {
+    return waitForPendingLeaseMutationsState(this.state, signal);
   }
 
   public retireConnection(clientSessionId: string, connectionId: ConnectionId): void {

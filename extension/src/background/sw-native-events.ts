@@ -354,7 +354,7 @@ export function createM1HandlerCallbacks(deps: {
         browserSessionId: id?.browserSessionId ?? "bs_pending",
         instanceId: id?.instanceId ?? "inst_pending",
         profileLabel: deps.settingsStore.get().profileLabel ?? null,
-        extensionVersion: chrome.runtime.getManifest?.().version ?? "0.1.7",
+        extensionVersion: chrome.runtime.getManifest?.().version ?? "0.1.8",
       };
     },
     getHostGeneration: () => deps.bridge.getHostGeneration(),

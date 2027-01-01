@@ -373,6 +373,20 @@ async function settleRefBoundingBox(
   }
 }
 
+function isPointInsideViewport(
+  point: CoordinatePoint,
+  vp: StrictViewportMetrics,
+): boolean {
+  return (
+    Number.isFinite(point.x) &&
+    Number.isFinite(point.y) &&
+    point.x >= 0 &&
+    point.x <= vp.viewportWidth &&
+    point.y >= 0 &&
+    point.y <= vp.viewportHeight
+  );
+}
+
 async function resolveCoordsPointerTarget(
   resolver: ActionTargetResolverPort,
   overlaySuppressor: OverlaySuppressor | undefined,
@@ -517,7 +531,7 @@ export async function resolvePointerTarget(
     await tryScrollIntoViewIfNeeded(ctx, tabId, attachmentGeneration, pinned);
   }
 
-  const settledBox = await settleRefBoundingBox(
+  let settledBox = await settleRefBoundingBox(
     resolver,
     tabId,
     attachmentGeneration,
@@ -526,19 +540,37 @@ export async function resolvePointerTarget(
     ctx,
     { allowScroll, allowVisibilityRetry },
   );
-  const latestViewport = await resolver.getStrictViewport(tabId, ctx.scopedCdp, ctx.signal);
-  const point: CoordinatePoint = {
+  let latestViewport = await resolver.getStrictViewport(tabId, ctx.scopedCdp, ctx.signal);
+  let point: CoordinatePoint = {
     x: settledBox.x + settledBox.width / 2,
     y: settledBox.y + settledBox.height / 2,
   };
-  if (
-    !Number.isFinite(point.x) ||
-    !Number.isFinite(point.y) ||
-    point.x < 0 ||
-    point.x > latestViewport.viewportWidth ||
-    point.y < 0 ||
-    point.y > latestViewport.viewportHeight
-  ) {
+  if (!isPointInsideViewport(point, latestViewport) && allowScroll && Date.now() < ctx.deadlineAtMs) {
+    await tryScrollIntoViewIfNeeded(ctx, tabId, attachmentGeneration, pinned);
+    assertPinnedFrameStable(
+      resolver,
+      tabId,
+      attachmentGeneration,
+      documentGeneration,
+      pinned,
+      ctx,
+    );
+    settledBox = await settleRefBoundingBox(
+      resolver,
+      tabId,
+      attachmentGeneration,
+      documentGeneration,
+      pinned,
+      ctx,
+      { allowScroll: false, allowVisibilityRetry: false },
+    );
+    latestViewport = await resolver.getStrictViewport(tabId, ctx.scopedCdp, ctx.signal);
+    point = {
+      x: settledBox.x + settledBox.width / 2,
+      y: settledBox.y + settledBox.height / 2,
+    };
+  }
+  if (!isPointInsideViewport(point, latestViewport)) {
     throw new PolicyError(
       makeProtocolError(
         "ELEMENT_NOT_VISIBLE",

@@ -104,6 +104,13 @@ const SHARED_FLAT_DOM_HELPERS = `
     }
   }
 
+  function isFastSkippableEl(el, tag) {
+    if (SKIPPED_TAGS[tag]) return true;
+    if (hasAttr(el, "hidden") || el.hidden === true) return true;
+    if (tag === "DIALOG" && !hasAttr(el, "open") && el.open !== true && !hasAttr(el, "popover")) return true;
+    return false;
+  }
+
   function isUnrenderedEl(el, tag, style) {
     if (SKIPPED_TAGS[tag]) return true;
     if (style && style.display === "none") return true;
@@ -241,7 +248,217 @@ const SHARED_FLAT_DOM_HELPERS = `
     return false;
   }
 
-  function extractFlatDomText(root, redactedToken, treatAsTargetedNode) {
+  function composedParent(node) {
+    if (!node) return null;
+    if (node.assignedSlot) return node.assignedSlot;
+    if (node.parentNode) return node.parentNode;
+    if (node.nodeType === 11 && node.host) return node.host;
+    return null;
+  }
+
+  function isElementHiddenOrBlocked(el) {
+    var tag = String(el.tagName || el.nodeName || "").toUpperCase();
+    if (isOverlayEl(el) || isSensitiveControl(el) || SKIPPED_TAGS[tag]) return true;
+    if (hasAttr(el, "hidden") || el.hidden === true) return true;
+    if (tag === "DIALOG" && !hasAttr(el, "open") && el.open !== true && !hasAttr(el, "popover")) return true;
+    if (hasAttr(el, "inert") || el.inert === true) return true;
+    if (getAttr(el, "aria-hidden").trim().toLowerCase() === "true") return true;
+    var style = readStyle(el);
+    if (style && (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse")) {
+      return true;
+    }
+    return false;
+  }
+
+  function isComposedAncestryValid(el) {
+    var cur = el;
+    var steps = 0;
+    while (cur && steps < 256) {
+      steps++;
+      if (cur.nodeType === 1 && isElementHiddenOrBlocked(cur)) return false;
+      cur = composedParent(cur);
+    }
+    return !(cur && steps >= 256);
+  }
+
+  function isTargetRendered(el) {
+    if (typeof el.checkVisibility === "function") {
+      try {
+        if (!el.checkVisibility({ visibilityProperty: true })) return false;
+      } catch (_err) {
+        return false;
+      }
+    }
+    if (typeof el.getBoundingClientRect === "function") {
+      try {
+        var rect = el.getBoundingClientRect();
+        if (rect && typeof rect.width === "number" && typeof rect.height === "number") {
+          if (rect.width <= 0 || rect.height <= 0) return false;
+        }
+      } catch (_err2) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function findInnerOpenDialog(el) {
+    var sr = getOpenShadowRoot(el);
+    if (!sr) return null;
+    if (typeof sr.querySelector === "function") {
+      try {
+        var d = sr.querySelector("dialog[open]");
+        if (d && d.nodeType === 1) return d;
+      } catch (_err) {}
+    }
+    var stack = sr.childNodes ? [sr] : [];
+    var seen = new Set();
+    var steps = 0;
+    while (stack.length > 0 && steps < 256) {
+      var cur = stack.pop();
+      if (!cur || seen.has(cur)) continue;
+      seen.add(cur);
+      steps++;
+      if (cur.nodeType === 1) {
+        var tag = String(cur.tagName || cur.nodeName || "").toUpperCase();
+        if (tag === "DIALOG" && (hasAttr(cur, "open") || cur.open === true)) return cur;
+      }
+      var kids = cur.childNodes;
+      if (kids) {
+        for (var i = kids.length - 1; i >= 0; i--) {
+          if (kids[i] && kids[i].nodeType === 1) stack.push(kids[i]);
+        }
+      }
+    }
+    return null;
+  }
+
+  function isModalCandidateEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var tag = String(el.tagName || el.nodeName || "").toUpperCase();
+    if (tag === "DIALOG" && (hasAttr(el, "open") || el.open === true)) return true;
+    var role = getAttr(el, "role").trim().toLowerCase();
+    if (role === "dialog" || role === "alertdialog") return true;
+    if (getAttr(el, "aria-modal").trim().toLowerCase() === "true") return true;
+    return false;
+  }
+
+  function collectActiveModalTargets(root, deadlineMs) {
+    var targets = [];
+    var incomplete = false;
+    if (!root) return { targets: targets, incomplete: false };
+    var MAX_MODAL_TARGETS = 32;
+    var MAX_MODAL_SHADOW_ROOTS = 1024;
+    var MAX_MODAL_SCAN_ELEMENTS = 50000;
+    var seenTargets = new Set();
+    var seenRoots = new Set();
+    var rootStack = [root];
+    var shadowRootsScanned = 0;
+    var elementsScanned = 0;
+    var MODAL_SEL = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+
+    function considerCandidate(cand) {
+      if (!cand || cand.nodeType !== 1) return;
+      var innerDialog = findInnerOpenDialog(cand);
+      var target = innerDialog || cand;
+      if (seenTargets.has(target)) return;
+      if (!isComposedAncestryValid(target)) return;
+      if (!isTargetRendered(target)) return;
+      seenTargets.add(target);
+      if (targets.length >= MAX_MODAL_TARGETS) {
+        incomplete = true;
+        return;
+      }
+      targets.push(target);
+    }
+
+    function pushShadowRootsFromScope(scope) {
+      if (typeof scope.querySelectorAll === "function") {
+        var els = null;
+        try { els = scope.querySelectorAll("*"); } catch (_err) { incomplete = true; return; }
+        if (!els) return;
+        var remaining = MAX_MODAL_SCAN_ELEMENTS - elementsScanned;
+        if (remaining <= 0) {
+          incomplete = true;
+          return;
+        }
+        var minIdx = els.length > remaining ? els.length - remaining : 0;
+        if (minIdx > 0) incomplete = true;
+        for (var ei = els.length - 1; ei >= minIdx; ei--) {
+          elementsScanned++;
+          if ((elementsScanned & 1023) === 0 && nowMs() >= deadlineMs) {
+            incomplete = true;
+            return;
+          }
+          var sr = getOpenShadowRoot(els[ei]);
+          if (sr && !seenRoots.has(sr)) rootStack.push(sr);
+        }
+        return;
+      }
+      var walkStack = [scope];
+      var walkSeen = new Set();
+      while (walkStack.length > 0) {
+        var wCur = walkStack.pop();
+        if (!wCur || walkSeen.has(wCur)) continue;
+        walkSeen.add(wCur);
+        elementsScanned++;
+        if (elementsScanned > MAX_MODAL_SCAN_ELEMENTS || ((elementsScanned & 1023) === 0 && nowMs() >= deadlineMs)) {
+          incomplete = true;
+          return;
+        }
+        if (wCur.nodeType === 1) {
+          if (isModalCandidateEl(wCur)) considerCandidate(wCur);
+          var wSr = getOpenShadowRoot(wCur);
+          if (wSr && !seenRoots.has(wSr)) rootStack.push(wSr);
+        }
+        var wKids = wCur.childNodes;
+        if (wKids) {
+          for (var wk = wKids.length - 1; wk >= 0; wk--) {
+            if (wKids[wk] && wKids[wk].nodeType === 1) walkStack.push(wKids[wk]);
+          }
+        }
+      }
+    }
+
+    while (rootStack.length > 0) {
+      if (nowMs() >= deadlineMs) {
+        incomplete = true;
+        break;
+      }
+      var scope = rootStack.pop();
+      if (!scope || seenRoots.has(scope)) continue;
+      if (scope !== root && shadowRootsScanned >= MAX_MODAL_SHADOW_ROOTS) {
+        incomplete = true;
+        break;
+      }
+      seenRoots.add(scope);
+      if (scope !== root) shadowRootsScanned++;
+      if (scope.nodeType === 1 && isModalCandidateEl(scope)) {
+        considerCandidate(scope);
+      }
+      if (typeof scope.querySelectorAll === "function") {
+        try {
+          var found = scope.querySelectorAll(MODAL_SEL);
+          if (found) {
+            for (var fi = 0; fi < found.length; fi++) {
+              if (nowMs() >= deadlineMs) {
+                incomplete = true;
+                break;
+              }
+              considerCandidate(found[fi]);
+            }
+          }
+        } catch (_err2) {
+          incomplete = true;
+        }
+      }
+      pushShadowRootsFromScope(scope);
+    }
+    if (rootStack.length > 0) incomplete = true;
+    return { targets: targets, incomplete: incomplete };
+  }
+
+  function extractFlatDomText(root, redactedToken, treatAsTargetedNode, allowNativeOverflowFallback, sharedDeadlineMs) {
     if (!root) return { text: "", overflow: false };
     var rootTag = String(root.tagName || root.nodeName || "").toUpperCase();
     if (isOverlayEl(root)) return { text: "", overflow: false };
@@ -264,10 +481,13 @@ const SHARED_FLAT_DOM_HELPERS = `
     }
 
     var startMs = nowMs();
+    var hasSharedDeadline = typeof sharedDeadlineMs === "number";
+    var markDeadlineMs = hasSharedDeadline ? sharedDeadlineMs : startMs + MAX_MS;
     var markNodes = 0;
     var markOverflow = false;
     var overlaySeen = false;
     var sensitiveSelectSeen = false;
+    var shadowOrSlotSeen = false;
     var rootNeedsWalk = false;
     var noNative = new Set();
     var markVisited = new Set();
@@ -305,7 +525,7 @@ const SHARED_FLAT_DOM_HELPERS = `
       var mNode = stack.pop();
       if (!mNode || markVisited.has(mNode)) continue;
       markNodes++;
-      if (markNodes > MAX_NODES || nowMs() - startMs >= MAX_MS) {
+      if (markNodes > MAX_NODES || nowMs() >= markDeadlineMs) {
         markOverflow = true;
         break;
       }
@@ -334,10 +554,12 @@ const SHARED_FLAT_DOM_HELPERS = `
         }
         var mSr = getOpenShadowRoot(mNode);
         if (mSr) {
+          shadowOrSlotSeen = true;
           markNoNative(mNode);
           pushMarkChildren(mSr.childNodes, mNode);
         }
         if (mTag === "SLOT") {
+          shadowOrSlotSeen = true;
           markNoNative(mNode);
           var mAssigned = typeof mNode.assignedNodes === "function" ? mNode.assignedNodes() : null;
           if (mAssigned && mAssigned.length > 0) {
@@ -371,7 +593,22 @@ const SHARED_FLAT_DOM_HELPERS = `
           sensitiveSelectSeen = true;
         }
       }
-      if (!overlaySeen && !sensitiveSelectSeen) {
+      if (!shadowOrSlotSeen) {
+        var tailKids = root.children || root.childNodes;
+        if (tailKids && tailKids.length > 0) {
+          var tailStart = tailKids.length > 64 ? tailKids.length - 64 : 0;
+          for (var ti = tailKids.length - 1; ti >= tailStart; ti--) {
+            var tc = tailKids[ti];
+            if (!tc || tc.nodeType !== 1) continue;
+            var tcTag = String(tc.tagName || tc.nodeName || "").toUpperCase();
+            if (getOpenShadowRoot(tc) || tcTag === "SLOT") {
+              shadowOrSlotSeen = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!overlaySeen && !sensitiveSelectSeen && !shadowOrSlotSeen) {
         var overflowFallback =
           typeof root.innerText === "string" ? root.innerText : (root.textContent || "");
         return { text: overflowFallback, overflow: true };
@@ -383,13 +620,15 @@ const SHARED_FLAT_DOM_HELPERS = `
       return { text: root.innerText, overflow: false };
     }
 
-    var walkStartMs = markOverflow ? nowMs() : startMs;
+    var walkDeadlineMs = hasSharedDeadline
+      ? sharedDeadlineMs
+      : (markOverflow ? nowMs() + MAX_MS : startMs + MAX_MS);
     var nodesVisited = 0;
     var overflow = false;
 
     function checkTimeAndNodes() {
       nodesVisited++;
-      if (nodesVisited > MAX_NODES || nowMs() - walkStartMs >= MAX_MS) {
+      if (nodesVisited > MAX_NODES || nowMs() >= walkDeadlineMs) {
         overflow = true;
         return false;
       }
@@ -496,6 +735,10 @@ const SHARED_FLAT_DOM_HELPERS = `
         var isCell = false;
         if (child && child.nodeType === 1) {
           var cTag = String(child.tagName || child.nodeName || "").toUpperCase();
+          if (isFastSkippableEl(child, cTag)) {
+            if (!checkTimeAndNodes()) return;
+            continue;
+          }
           var cStyle = readStyle(child);
           isCell = isTableCellEl(cTag, cStyle);
           if (isCell && prevCellHadSibling && hasEmittedText && !pendingNewline) {
@@ -540,8 +783,12 @@ const SHARED_FLAT_DOM_HELPERS = `
       }
 
       var tag = String(node.tagName || node.nodeName || "").toUpperCase();
-      if (isOverlayEl(node)) return;
+      if (isOverlayEl(node)) {
+        overlaySeen = true;
+        return;
+      }
       if (isSensitiveControl(node)) {
+        if (tag === "SELECT") sensitiveSelectSeen = true;
         return;
       }
 
@@ -623,7 +870,19 @@ const SHARED_FLAT_DOM_HELPERS = `
 
     var rootStyle = root.nodeType === 1 ? readStyle(root) : null;
     walkNode(root, 0, false, "", "", rootStyle);
-    return { text: chunks.join(""), overflow: overflow || markOverflow };
+    var walkedText = chunks.join("");
+    var totalOverflow = overflow || markOverflow;
+    if (
+      allowNativeOverflowFallback &&
+      totalOverflow &&
+      !overlaySeen &&
+      !sensitiveSelectSeen &&
+      typeof root.innerText === "string" &&
+      root.innerText.length > walkedText.length
+    ) {
+      return { text: root.innerText, overflow: true };
+    }
+    return { text: walkedText, overflow: totalOverflow };
   }
 `;
 
@@ -631,7 +890,7 @@ export function buildPageReadTextExpression(): string {
   return `(() => {
   ${SHARED_FLAT_DOM_HELPERS}
   var root = document.body || document.documentElement;
-  return extractFlatDomText(root, "[REDACTED]", false);
+  return extractFlatDomText(root, "[REDACTED]", false, true);
 })()`;
 }
 
@@ -722,7 +981,23 @@ export function buildTextWaitExpression(text: string): string {
   if (nativeFull.indexOf(needle) !== -1 && !hasOverlay(root) && !hasSensitiveSelect(root)) {
     return buildMatchResult(nativeFull, false);
   }
-  var flat = extractFlatDomText(root, "[REDACTED]", false);
-  return buildMatchResult(flat.text, flat.overflow);
+  var sharedDeadlineMs = nowMs() + MAX_MS;
+  var modalScan = collectActiveModalTargets(root, sharedDeadlineMs);
+  var anyModalOverflow = modalScan.incomplete;
+  for (var mi = 0; mi < modalScan.targets.length; mi++) {
+    if (nowMs() >= sharedDeadlineMs) {
+      anyModalOverflow = true;
+      break;
+    }
+    var mFlat = extractFlatDomText(modalScan.targets[mi], "[REDACTED]", false, false, sharedDeadlineMs);
+    if (mFlat.overflow) anyModalOverflow = true;
+    var mMatch = buildMatchResult(mFlat.text, mFlat.overflow);
+    if (mMatch.matched) return mMatch;
+  }
+  if (nowMs() >= sharedDeadlineMs) {
+    return { matched: false, snippet: "", overflow: true };
+  }
+  var flat = extractFlatDomText(root, "[REDACTED]", false, false, sharedDeadlineMs);
+  return buildMatchResult(flat.text, flat.overflow || anyModalOverflow);
 })()`;
 }

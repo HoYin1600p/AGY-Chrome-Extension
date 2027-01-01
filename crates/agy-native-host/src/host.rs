@@ -10,7 +10,7 @@ use crate::nmh_io::{spawn_nmh_reader, spawn_nmh_writer};
 use crate::staging::{StagingRootGuard, StagingStore, sweep_stale_staging_dirs};
 use agy_ipc::{
     InstanceDescriptor, IpcListener, IpcStream, ServerIdentity, generate_instance_hex16,
-    generate_secret_hex64, perform_server_handshake, primary_runtime_dir,
+    generate_secret_hex64, perform_server_handshake_fallible, primary_runtime_dir,
     remove_descriptor_guarded, write_descriptor_atomic,
 };
 use agy_protocol::{
@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 /// Maximum time an unauthenticated IPC peer has to complete the mutual HMAC handshake.
-const IPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const IPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Metadata published once the host has completed the NMH handshake, bound IPC,
 /// and atomically written its `InstanceDescriptor`.
@@ -365,7 +365,7 @@ async fn run_ipc_accept_loop(
             let resumed_owner: Arc<Mutex<Option<(ConnectionId, String)>>> =
                 Arc::new(Mutex::new(None));
             let resumed_owner_cb = Arc::clone(&resumed_owner);
-            let hs_fut = perform_server_handshake(
+            let hs_fut = perform_server_handshake_fallible(
                 &mut stream,
                 &hs_secret,
                 &hs_identity,

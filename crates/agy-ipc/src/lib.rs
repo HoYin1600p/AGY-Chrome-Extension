@@ -14,7 +14,7 @@ mod transport_win;
 pub use auth::{
     AUTH_TRANSCRIPT_PREFIX, ClientHandshakeResult, ServerHandshakeResult, ServerIdentity,
     compute_auth_proof, generate_instance_hex16, generate_secret_hex64, perform_client_handshake,
-    perform_server_handshake, verify_auth_proof,
+    perform_server_handshake, perform_server_handshake_fallible, verify_auth_proof,
 };
 pub use error::{IpcError, ProfileCandidate};
 #[cfg(windows)]

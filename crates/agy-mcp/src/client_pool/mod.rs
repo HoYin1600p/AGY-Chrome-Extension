@@ -28,6 +28,14 @@ use tracing::debug;
 use types::{ConnectionEndpoint, remaining_deadline_ms};
 use uuid::Uuid;
 
+/// Minimum handshake timeout applied when presenting resume credentials so a
+/// short caller deadline cannot abort an in-flight lease rotation prematurely.
+const MIN_CREDENTIAL_HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
+
+/// Consecutive credential-bearing timeout or disconnect failures before the next
+/// connect falls back to empty claims while keeping `ResumeStore` intact.
+const MAX_CONSECUTIVE_RESUME_FAILURES: u32 = 2;
+
 /// Lazy multiplexed IPC connection pool maintaining a stable `clientSessionId` and a
 /// private per-profile resume credential store (never exposed in MCP tool outputs).
 pub struct ClientPool {
@@ -36,6 +44,7 @@ pub struct ClientPool {
     connections: Arc<Mutex<HashMap<ProfileId, Arc<PooledConnection>>>>,
     connect_locks: Mutex<HashMap<ProfileId, Arc<Mutex<()>>>>,
     resume_store: ResumeStore,
+    consecutive_resume_failures: Arc<Mutex<HashMap<ProfileId, u32>>>,
     next_request_id: AtomicU64,
     default_deadline_ms: u64,
 }
@@ -59,6 +68,7 @@ impl ClientPool {
             connections: Arc::new(Mutex::new(HashMap::new())),
             connect_locks: Mutex::new(HashMap::new()),
             resume_store: Arc::new(Mutex::new(ResumeState::default())),
+            consecutive_resume_failures: Arc::new(Mutex::new(HashMap::new())),
             next_request_id: AtomicU64::new(1),
             default_deadline_ms: DEFAULT_COMMAND_DEADLINE_MS,
         }
@@ -602,8 +612,11 @@ impl ClientPool {
         }
 
         let remaining_ms = remaining_deadline_ms(deadline, total_deadline_ms, Outcome::NotStarted)?;
-        let (handshake_start_seq, resume_claims) =
+        let (handshake_start_seq, stored_claims) =
             self.snapshot_resume_claims_with_seq(profile_id).await;
+        let resume_claims = self
+            .select_claims_for_connect(profile_id, stored_claims)
+            .await;
 
         let hs_task = self.spawn_handshake_task(
             connect_guard,
@@ -616,6 +629,28 @@ impl ClientPool {
         );
 
         await_handshake_task(hs_task, deadline, total_deadline_ms, cancel_token).await
+    }
+
+    async fn select_claims_for_connect(
+        &self,
+        profile_id: &ProfileId,
+        stored_claims: Vec<ResumeCredentialClaim>,
+    ) -> Vec<ResumeCredentialClaim> {
+        let mut failures = self.consecutive_resume_failures.lock().await;
+        if stored_claims.is_empty() {
+            failures.remove(profile_id);
+            return Vec::new();
+        }
+        let count = failures.get(profile_id).copied().unwrap_or(0);
+        if count >= MAX_CONSECUTIVE_RESUME_FAILURES {
+            debug!(
+                profile = %profile_id,
+                failures = count,
+                "falling back to empty resume claims while preserving stored credentials"
+            );
+            return Vec::new();
+        }
+        stored_claims
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -637,29 +672,41 @@ impl ClientPool {
         let backend = Arc::clone(&self.backend);
         let client_session_id = self.client_session_id.clone();
         let store_for_task = Arc::clone(&self.resume_store);
+        let failures_for_task = Arc::clone(&self.consecutive_resume_failures);
         let connections_for_task = Arc::clone(&self.connections);
         let profile_id_for_task = profile_owned.summary.profile_id.clone();
-        let hs_timeout = Duration::from_millis(remaining_ms);
+        let has_claims = !claims_for_task.is_empty();
+        let hs_timeout_ms = if has_claims {
+            remaining_ms.max(MIN_CREDENTIAL_HANDSHAKE_TIMEOUT_MS)
+        } else {
+            remaining_ms
+        };
+        let reported_ms = if has_claims {
+            hs_timeout_ms
+        } else {
+            total_deadline_ms
+        };
+        let hs_timeout = Duration::from_millis(hs_timeout_ms);
         tokio::spawn(async move {
             let _owned_guard = connect_guard;
-            let output = tokio::time::timeout(
+            let res = run_handshake_attempt(
+                &backend,
+                &profile_owned,
+                &client_session_id,
+                claims_for_task.clone(),
                 hs_timeout,
-                backend.connect_and_handshake(
-                    &profile_owned,
-                    &client_session_id,
-                    claims_for_task.clone(),
-                    hs_timeout,
-                ),
+                reported_ms,
             )
-            .await
-            .map_err(|_| {
-                ProtocolError::new(
-                    ErrorCode::Timeout,
-                    format!("IPC connect/handshake exceeded deadline of {total_deadline_ms} ms"),
-                    false,
-                    Outcome::NotStarted,
+            .await;
+            if has_claims {
+                record_resume_failure_outcome(
+                    &failures_for_task,
+                    &profile_id_for_task,
+                    res.as_ref().err(),
                 )
-            })??;
+                .await;
+            }
+            let output = res?;
             apply_resumed_credentials(
                 &store_for_task,
                 &profile_id_for_task,
@@ -759,6 +806,17 @@ impl ClientPool {
             .map_or(0, |conn| conn.outbound_queue_len())
     }
 
+    /// Return the number of stored resume credentials for `profile_id`.
+    #[doc(hidden)]
+    pub async fn resume_claim_count(&self, profile_id: &ProfileId) -> usize {
+        self.resume_store
+            .lock()
+            .await
+            .creds
+            .get(profile_id)
+            .map_or(0, HashMap::len)
+    }
+
     async fn evict_if_same(&self, profile_id: &ProfileId, conn: &Arc<PooledConnection>) {
         let mut guard = self.connections.lock().await;
         if let Some(existing) = guard.get(profile_id)
@@ -790,6 +848,47 @@ async fn acquire_connect_guard(
                 Outcome::NotStarted,
             )
         }),
+    }
+}
+
+async fn run_handshake_attempt(
+    backend: &Arc<dyn ProfileBackend>,
+    profile: &DiscoveredProfile,
+    client_session_id: &str,
+    claims: Vec<ResumeCredentialClaim>,
+    hs_timeout: Duration,
+    reported_deadline_ms: u64,
+) -> Result<HandshakeOutput, ProtocolError> {
+    tokio::time::timeout(
+        hs_timeout,
+        backend.connect_and_handshake(profile, client_session_id, claims, hs_timeout),
+    )
+    .await
+    .map_err(|_| {
+        ProtocolError::new(
+            ErrorCode::Timeout,
+            format!("IPC connect/handshake exceeded deadline of {reported_deadline_ms} ms"),
+            false,
+            Outcome::NotStarted,
+        )
+    })?
+}
+
+async fn record_resume_failure_outcome(
+    failures_map: &Arc<Mutex<HashMap<ProfileId, u32>>>,
+    profile_id: &ProfileId,
+    err: Option<&ProtocolError>,
+) {
+    let mut guard = failures_map.lock().await;
+    match err {
+        None => {
+            guard.remove(profile_id);
+        }
+        Some(e) if matches!(e.code, ErrorCode::Timeout | ErrorCode::IpcDisconnected) => {
+            let entry = guard.entry(profile_id.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+        Some(_) => {}
     }
 }
 

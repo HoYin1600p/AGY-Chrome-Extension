@@ -130,7 +130,12 @@ function findEligibleClaimTarget(
   if (target.graceExpiresAtMs !== undefined && nowMs > target.graceExpiresAtMs) {
     return undefined;
   }
-  if (!constantTimeHexEqual(target.resumeCredential, claim.resumeCredential)) {
+  const matchesCurrent = constantTimeHexEqual(target.resumeCredential, claim.resumeCredential);
+  const matchesPreviousFrozen =
+    target.frozenAtMs !== undefined &&
+    target.previousResumeCredential !== undefined &&
+    constantTimeHexEqual(target.previousResumeCredential, claim.resumeCredential);
+  if (!matchesCurrent && !matchesPreviousFrozen) {
     return undefined;
   }
   return target;
@@ -166,8 +171,10 @@ export async function resumeClaimsState(
         backups.set(target.tabId, cloneLease(target));
       }
 
+      const prevCredential = claim.resumeCredential;
       const rotatedCredential = state.randomHex(32);
       target.ownerConnectionId = newConnectionId;
+      target.previousResumeCredential = prevCredential;
       target.resumeCredential = rotatedCredential;
       delete target.frozenAtMs;
       delete target.graceExpiresAtMs;
@@ -245,12 +252,17 @@ export async function updateAttachmentGenerationState(
   tabId: number,
   attachmentGeneration: AttachmentGeneration | undefined,
 ): Promise<void> {
-  return withLeaseTx(state, async () => {
-    const record = state.leasesByTab.get(tabId);
-    if (!record) return;
-    setRecordAttachmentGen(record, attachmentGeneration);
-    await persistMutationOrMarkDirty(state);
-  });
+  return withLeaseTx(
+    state,
+    async () => {
+      const record = state.leasesByTab.get(tabId);
+      if (!record) return;
+      setRecordAttachmentGen(record, attachmentGeneration);
+      await persistMutationOrMarkDirty(state);
+    },
+    false,
+    false,
+  );
 }
 
 export async function updateAttachmentGenerationIfMatchesState(
@@ -259,22 +271,27 @@ export async function updateAttachmentGenerationIfMatchesState(
   expectedGen: AttachmentGeneration | undefined,
   nextGen: AttachmentGeneration | undefined,
 ): Promise<boolean> {
-  return withLeaseTx(state, async () => {
-    const record = state.leasesByTab.get(tabId);
-    if (!record || record.attachmentGeneration !== expectedGen) return false;
-    const prevValue = record.attachmentGeneration;
-    setRecordAttachmentGen(record, nextGen);
-    try {
-      await persistLeases(state);
-      state.leasesDirty = false;
-    } catch (err) {
-      // Restore in-memory value so failed persistence never leaves a phantom generation.
-      setRecordAttachmentGen(record, prevValue);
-      state.leasesDirty = true;
-      throw err;
-    }
-    return true;
-  });
+  return withLeaseTx(
+    state,
+    async () => {
+      const record = state.leasesByTab.get(tabId);
+      if (!record || record.attachmentGeneration !== expectedGen) return false;
+      const prevValue = record.attachmentGeneration;
+      setRecordAttachmentGen(record, nextGen);
+      try {
+        await persistLeases(state);
+        state.leasesDirty = false;
+      } catch (err) {
+        // Restore in-memory value so failed persistence never leaves a phantom generation.
+        setRecordAttachmentGen(record, prevValue);
+        state.leasesDirty = true;
+        throw err;
+      }
+      return true;
+    },
+    false,
+    false,
+  );
 }
 
 export async function bumpDocumentGenerationState(
@@ -317,6 +334,7 @@ export async function bumpDocumentGenerationState(
       await persistMutationOrMarkDirty(state);
     },
     true,
+    false,
   );
   return next;
 }

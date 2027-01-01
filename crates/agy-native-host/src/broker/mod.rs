@@ -96,7 +96,7 @@ pub struct ResumeRelayRequest {
     pub connection_id: ConnectionId,
     pub client_session_id: String,
     pub claims: Vec<ResumeCredentialClaim>,
-    pub reply: oneshot::Sender<Vec<ResumedSessionInfo>>,
+    pub reply: oneshot::Sender<Result<Vec<ResumedSessionInfo>, agy_ipc::IpcError>>,
 }
 
 /// Notification sent when a handshake fails or drops *after* `relay_resume`
@@ -152,9 +152,14 @@ impl<S> BrokerIngress<S> {
         connection_id: ConnectionId,
         client_session_id: String,
         claims: Vec<ResumeCredentialClaim>,
-    ) -> Vec<ResumedSessionInfo> {
-        if claims.is_empty() || self.shutdown.is_cancelled() {
-            return Vec::new();
+    ) -> Result<Vec<ResumedSessionInfo>, agy_ipc::IpcError> {
+        if claims.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.shutdown.is_cancelled() {
+            return Err(agy_ipc::IpcError::Disconnected(
+                "native host shutting down before resume relay".to_owned(),
+            ));
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let req = ResumeRelayRequest {
@@ -164,14 +169,20 @@ impl<S> BrokerIngress<S> {
             reply: reply_tx,
         };
         if self.resume_tx.send(req).await.is_err() {
-            return Vec::new();
+            return Err(agy_ipc::IpcError::Disconnected(
+                "broker closed before accepting resume relay".to_owned(),
+            ));
         }
         match tokio::time::timeout(self.resume_timeout, reply_rx).await {
-            Ok(Ok(resumed)) => resumed,
-            Ok(Err(_)) => Vec::new(),
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(agy_ipc::IpcError::Disconnected(
+                "broker dropped resume relay reply channel".to_owned(),
+            )),
             Err(_elapsed) => {
-                debug!("resume_sessions_request timed out; returning empty resumedSessions");
-                Vec::new()
+                debug!("resume_sessions_request outer relay timed out");
+                Err(agy_ipc::IpcError::Timeout(
+                    "resume_sessions_request timed out waiting for broker reply".to_owned(),
+                ))
             }
         }
     }
@@ -751,7 +762,10 @@ fn handle_resume_relay(
     resume_cancel_tx: mpsc::Sender<String>,
 ) {
     if req.claims.is_empty() {
-        let _ = req.reply.send(Vec::new());
+        let _ = req.reply.send(Ok(Vec::new()));
+        return;
+    }
+    if req.reply.is_closed() {
         return;
     }
     let (res_id, rx) = correlation.register_resume(req.connection_id.clone());
@@ -765,23 +779,43 @@ fn handle_resume_relay(
     if let Err(err) = nmh_writer.send_control(envelope) {
         warn!(error = %err, "failed to send resume_sessions_request to extension");
         correlation.remove_resume(&res_id);
-        let _ = req.reply.send(Vec::new());
+        let _ = req.reply.send(Err(agy_ipc::IpcError::Disconnected(format!(
+            "failed to send resume_sessions_request: {err}"
+        ))));
         return;
     }
-    tokio::spawn(async move {
-        match tokio::time::timeout(resume_timeout, rx).await {
-            Ok(Ok(resumed)) => {
-                let _ = req.reply.send(resumed);
-            }
-            Ok(Err(_)) => {
-                let _ = req.reply.send(Vec::new());
-            }
-            Err(_elapsed) => {
-                let _ = resume_cancel_tx.try_send(res_id);
-                let _ = req.reply.send(Vec::new());
-            }
+    tokio::spawn(await_resume_reply(
+        res_id,
+        rx,
+        req.reply,
+        resume_timeout,
+        resume_cancel_tx,
+    ));
+}
+
+async fn await_resume_reply(
+    res_id: String,
+    rx: oneshot::Receiver<Vec<ResumedSessionInfo>>,
+    reply: oneshot::Sender<Result<Vec<ResumedSessionInfo>, agy_ipc::IpcError>>,
+    resume_timeout: Duration,
+    resume_cancel_tx: mpsc::Sender<String>,
+) {
+    let outcome = match tokio::time::timeout(resume_timeout, rx).await {
+        Ok(Ok(resumed)) => Ok(resumed),
+        Ok(Err(_)) => {
+            let _ = resume_cancel_tx.try_send(res_id);
+            Err(agy_ipc::IpcError::Disconnected(
+                "resume correlation channel closed before response".to_owned(),
+            ))
         }
-    });
+        Err(_elapsed) => {
+            let _ = resume_cancel_tx.try_send(res_id);
+            Err(agy_ipc::IpcError::Timeout(
+                "extension resume_sessions_request timed out".to_owned(),
+            ))
+        }
+    };
+    let _ = reply.send(outcome);
 }
 
 async fn futures_join_all<I, F>(iter: I)

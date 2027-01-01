@@ -196,6 +196,8 @@ export class NativeBridge {
   private portAbortController: AbortController | null = null;
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private connectPromise: Promise<void> | null = null;
+  private reconcilePromise: Promise<void> | null = null;
+  private resolveReconcile: (() => void) | null = null;
   private reconnectAttempt = 0;
   private eventSeq = 1n;
   private stopped = false;
@@ -222,7 +224,7 @@ export class NativeBridge {
     this.clientName = options.clientName ?? "agy-chrome-extension";
     this.runtime = options.runtime ?? globalThis.chrome?.runtime;
     this.extensionVersion =
-      options.extensionVersion ?? this.runtime?.getManifest?.()?.version ?? "0.1.7";
+      options.extensionVersion ?? this.runtime?.getManifest?.()?.version ?? "0.1.8";
     this.capabilities = options.capabilities ? [...options.capabilities] : [];
     this.localStorage = options.localStorage ?? globalThis.chrome?.storage?.local;
     this.sessionStorage = options.sessionStorage ?? globalThis.chrome?.storage?.session;
@@ -579,6 +581,10 @@ export class NativeBridge {
       return;
     }
 
+    if (!(await this.awaitReconcileBarrier(myGen, env.kind))) {
+      return;
+    }
+
     const activeController = this.portAbortController;
     const replyDetailed = (response: Envelope): SendResult => {
       if (myGen !== this.portGeneration || !this.port) {
@@ -633,6 +639,22 @@ export class NativeBridge {
     }
   }
 
+  private async awaitReconcileBarrier(myGen: number, kind: Envelope["kind"]): Promise<boolean> {
+    if (
+      kind !== "resume_sessions_request" &&
+      kind !== "client_disconnected" &&
+      kind !== "session_closed"
+    ) {
+      return true;
+    }
+    const pending = this.reconcilePromise;
+    if (!pending) {
+      return true;
+    }
+    await pending.catch(() => undefined);
+    return myGen === this.portGeneration && this.port !== null;
+  }
+
   private async handleHelloAck(myGen: number, env: HelloAckEnvelope): Promise<void> {
     if (this.state !== "HANDSHAKING") {
       this.onRejectedMessage?.(`Unexpected hello_ack in state ${this.state}.`, env);
@@ -681,8 +703,20 @@ export class NativeBridge {
       return this.sendPingAndAwaitPong(timeoutMsOrProfileEventSeq, myGen, profileEventSeq);
     };
 
+    let releaseReconcile!: () => void;
+    const barrierPromise = new Promise<void>((resolve) => {
+      releaseReconcile = resolve;
+    });
+    this.reconcilePromise = barrierPromise;
+    this.resolveReconcile = releaseReconcile;
+
     try {
       await this.onReconcile?.(env, { portGeneration: myGen, isPortCurrent, pingBarrier });
+      if (!isPortCurrent()) {
+        return;
+      }
+      this.reconnectAttempt = 0;
+      this.setState("READY");
     } catch (err) {
       if (myGen !== this.portGeneration) {
         return;
@@ -692,15 +726,13 @@ export class NativeBridge {
         env,
       );
       this.disconnectAndReconnect(myGen);
-      return;
+    } finally {
+      if (this.reconcilePromise === barrierPromise) {
+        this.reconcilePromise = null;
+        this.resolveReconcile = null;
+      }
+      releaseReconcile();
     }
-
-    if (!isPortCurrent()) {
-      return;
-    }
-
-    this.reconnectAttempt = 0;
-    this.setState("READY");
   }
 
   private clearHandshakeTimer(): void {
@@ -711,6 +743,10 @@ export class NativeBridge {
   }
 
   private abortActivePort(reason: string): void {
+    const resolveReconcile = this.resolveReconcile;
+    this.reconcilePromise = null;
+    this.resolveReconcile = null;
+    resolveReconcile?.();
     this.rejectAllPendingPongs(reason);
     const controller = this.portAbortController;
     if (controller && !controller.signal.aborted) {

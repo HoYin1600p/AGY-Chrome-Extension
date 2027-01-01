@@ -7,7 +7,11 @@
  */
 
 import { isSensitiveInputAttrs } from "./sensitive-input.js";
-import { type AxPruneNodeLike, MAX_PRUNE_SUBTREE_NODES } from "./snapshot-ax-prune.js";
+import {
+  type AxPruneNodeLike,
+  MAX_PRUNE_SUBTREE_NODES,
+  MODAL_ROLES,
+} from "./snapshot-ax-prune.js";
 
 export const MAX_SHADOW_BOX_PROBES = 64;
 export const MAX_SHADOW_PROBE_MS = 400;
@@ -228,6 +232,7 @@ export interface IndexedShadowNode {
   inHiddenSubtree: boolean;
   inOverlay?: boolean;
   inModalSubtree?: boolean;
+  inStatusSubtree?: boolean;
   hostLabel?: string;
   depth: number;
   node: ShadowDomNodeLike;
@@ -245,6 +250,7 @@ export interface SessionShadowCache {
   readonly visibilityCache: Map<number, ShadowProbeResult>;
   readonly forbiddenBackendIds: Set<number>;
   readonly axCoveredBackendIds: Set<number>;
+  readonly axInteractiveBackendIds: Set<number>;
   readonly recoverableIgnoredBackendIds: Set<number>;
 }
 
@@ -260,6 +266,7 @@ export function createSessionShadowCache(
     visibilityCache: new Map(),
     forbiddenBackendIds: new Set(),
     axCoveredBackendIds: new Set(),
+    axInteractiveBackendIds: new Set(),
     recoverableIgnoredBackendIds: new Set(),
   };
 }
@@ -373,6 +380,24 @@ export function shouldMarkSkippedAxBackendId(
   return false;
 }
 
+export function isClosedDialogElement(
+  tag: string,
+  attrs: Readonly<Record<string, string>>,
+): boolean {
+  return tag === "DIALOG" && !("open" in attrs) && !("popover" in attrs);
+}
+
+export function isActiveModalDomElement(
+  tag: string,
+  attrRole: string,
+  attrs: Readonly<Record<string, string>>,
+  inHiddenSubtree: boolean,
+): boolean {
+  if (inHiddenSubtree) return false;
+  if (tag === "DIALOG") return "open" in attrs;
+  return MODAL_ROLES.has(attrRole);
+}
+
 export interface BuildCoverageSetsInput {
   readonly axNodes: ReadonlyArray<AxPruneNodeLike>;
   readonly includeHidden: boolean;
@@ -381,6 +406,7 @@ export interface BuildCoverageSetsInput {
     { inHiddenSubtree: boolean; inOverlay?: boolean; nodeName: string; attributes: Record<string, string> }
   >;
   readonly isSensitiveAxNode: (node: AxPruneNodeLike, lowerRole: string) => boolean;
+  readonly isInteractiveAxRole?: (lowerRole: string) => boolean;
 }
 
 /**
@@ -459,6 +485,9 @@ export function buildShadowCoverageSets(
     }
 
     cache.axCoveredBackendIds.add(backendId);
+    if (input.isInteractiveAxRole?.(lowerRole)) {
+      cache.axInteractiveBackendIds.add(backendId);
+    }
   }
 }
 
@@ -511,16 +540,20 @@ export function isShadowProbeResultVisible(callRes: {
   return parseShadowProbeResult(callRes).visible;
 }
 
-export function orderShadowCandidates<T extends { inModalSubtree?: boolean }>(
+export function orderShadowCandidates<
+  T extends { inModalSubtree?: boolean; inStatusSubtree?: boolean },
+>(
   candidates: ReadonlyArray<T>,
 ): T[] {
   const modal: T[] = [];
+  const status: T[] = [];
   const rest: T[] = [];
   for (const item of candidates) {
     if (item.inModalSubtree) modal.push(item);
+    else if (item.inStatusSubtree) status.push(item);
     else rest.push(item);
   }
-  return modal.length > 0 ? [...modal, ...rest] : [...rest];
+  return [...modal, ...status, ...rest];
 }
 
 export function isCustomButtonHostWithInnerButton(node: ShadowDomNodeLike): boolean {
@@ -584,6 +617,15 @@ const KNOWN_ICON_LIGATURES = new Set<string>([
   "stop",
   "play_arrow",
   "pause",
+  "delete_sweep",
+  "power_settings_new",
+  "restart_alt",
+  "stop_circle",
+  "highlight_off",
+  "cancel_presentation",
+  "link_off",
+  "cloud_off",
+  "eject",
 ]);
 
 export function isGenericIconLigatureText(text: string): boolean {
@@ -699,7 +741,8 @@ export function findUnambiguousInnerButton(host: ShadowDomNodeLike): ShadowDomNo
     }
     if (isHiddenByAttrs(attrs)) return;
 
-    const isButton = tag === "BUTTON" || (attrs.role ?? "").trim().toLowerCase() === "button";
+    const roleAttr = (attrs.role ?? "").trim().toLowerCase();
+    const isButton = roleAttr === "button" || (tag === "BUTTON" && roleAttr === "");
     if (isButton) {
       if (match !== null) {
         ambiguous = true;

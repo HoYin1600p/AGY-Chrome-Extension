@@ -403,6 +403,9 @@ export class M1Handlers {
         handleCancelEnvelope(this.inFlight, env, ctx);
         return null;
       case "resume_sessions_request": {
+        if (ctx.signal?.aborted) {
+          return null;
+        }
         const resumed = await this.policy.resumeClaims(
           env.clientSessionId,
           env.connectionId,

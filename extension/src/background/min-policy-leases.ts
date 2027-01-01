@@ -3,6 +3,7 @@ import {
   type LeaseStoreState,
   flushClampedRollback,
   persistLeases,
+  persistMutationOrMarkDirty,
   withLeaseTx,
 } from "./min-policy-storage.js";
 import {
@@ -213,6 +214,63 @@ export function listAllLeases(state: LeaseStoreState): LeaseRecord[] {
   return Array.from(state.leasesByTab.values(), (record) => cloneClampedLease(state, record));
 }
 
+function classifyLeaseConflict(
+  tabId: number,
+  record: LeaseRecord,
+  session: SessionHandle,
+  connectionId: ConnectionId,
+): LeaseVerifyResult | null {
+  if (record.frozenAtMs !== undefined) {
+    if (record.session === session) {
+      return {
+        ok: false,
+        error: makeProtocolError(
+          "TAB_LEASE_CONFLICT",
+          `Control lease (generation ${record.leaseGeneration}) for tab ${tabId} is frozen awaiting client resume.`,
+          "not_started",
+          true,
+          { leaseGeneration: record.leaseGeneration, reason: "lease_frozen_awaiting_resume" },
+        ),
+      };
+    }
+    return {
+      ok: false,
+      error: makeProtocolError(
+        "TAB_LEASE_CONFLICT",
+        `Tab ${tabId} lease (generation ${record.leaseGeneration}) is frozen for a different session.`,
+        "not_started",
+        false,
+        { leaseGeneration: record.leaseGeneration, reason: "session_mismatch" },
+      ),
+    };
+  }
+  if (record.session !== session) {
+    return {
+      ok: false,
+      error: makeProtocolError(
+        "TAB_LEASE_CONFLICT",
+        `Session "${session}" does not own the active lease (generation ${record.leaseGeneration}) for tab ${tabId}.`,
+        "not_started",
+        false,
+        { leaseGeneration: record.leaseGeneration, reason: "session_mismatch" },
+      ),
+    };
+  }
+  if (record.ownerConnectionId !== connectionId) {
+    return {
+      ok: false,
+      error: makeProtocolError(
+        "TAB_LEASE_CONFLICT",
+        `Connection "${connectionId}" does not own the active lease (generation ${record.leaseGeneration}) for tab ${tabId}; resume the session or claim with takeover: true to replace it.`,
+        "not_started",
+        false,
+        { leaseGeneration: record.leaseGeneration, reason: "connection_mismatch" },
+      ),
+    };
+  }
+  return null;
+}
+
 export function verifyLeaseOwnerRecord(
   state: LeaseStoreState,
   tabId: number,
@@ -242,27 +300,18 @@ export function verifyLeaseOwnerRecord(
       ),
     };
   }
-  if (record.frozenAtMs !== undefined) {
-    return {
-      ok: false,
-      error: makeProtocolError(
-        "TAB_LEASE_CONFLICT",
-        `Control lease for tab ${tabId} is frozen awaiting client resume.`,
-        "not_started",
-        false,
-      ),
-    };
+  const conflict = classifyLeaseConflict(tabId, record, session, connectionId);
+  if (conflict) {
+    return conflict;
   }
-  if (record.session !== session || record.ownerConnectionId !== connectionId) {
-    return {
-      ok: false,
-      error: makeProtocolError(
-        "TAB_LEASE_CONFLICT",
-        `Caller does not own the active lease for tab ${tabId}.`,
-        "not_started",
-        false,
-      ),
-    };
+  if (record.previousResumeCredential !== undefined) {
+    delete record.previousResumeCredential;
+    state.leasesDirty = true;
+    if (state.storage) {
+      void withLeaseTx(state, () => persistMutationOrMarkDirty(state), true, false).catch(
+        () => undefined,
+      );
+    }
   }
   return { ok: true, lease: cloneLease(record) };
 }

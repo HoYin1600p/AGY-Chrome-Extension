@@ -17,6 +17,8 @@ import {
   findUnambiguousInnerButton,
   firstNonEmptyTrimmed,
   hasOwnButtonLabel,
+  isActiveModalDomElement,
+  isClosedDialogElement,
   isCustomButtonHostWithInnerButton,
   isGenericIconLigatureText,
   isShadowProbeResultVisible,
@@ -911,5 +913,109 @@ describe("snapshot-open-shadow", () => {
     );
     expect(dupMap.get(dupSlots[0]!)).toHaveLength(10);
     expect(dupMap.get(dupSlots[1]!)).toEqual([]);
+  });
+
+  it("Slice C: closed dialog vs popover, active modal helper, 3-way ordering, axInteractiveBackendIds, non-interactive inner button role, and new ligatures", () => {
+    // 1. isClosedDialogElement exempts <dialog popover> and <dialog open>.
+    expect(isClosedDialogElement("DIALOG", {})).toBe(true);
+    expect(isClosedDialogElement("DIALOG", { open: "" })).toBe(false);
+    expect(isClosedDialogElement("DIALOG", { popover: "" })).toBe(false);
+    expect(isClosedDialogElement("DIALOG", { popover: "manual" })).toBe(false);
+    expect(isClosedDialogElement("DIV", {})).toBe(false);
+
+    // 2. isActiveModalDomElement rejects hidden subtrees and non-open <dialog popover>.
+    expect(isActiveModalDomElement("DIALOG", "", { open: "" }, false)).toBe(true);
+    expect(isActiveModalDomElement("DIALOG", "", { open: "" }, true)).toBe(false);
+    expect(isActiveModalDomElement("DIALOG", "", { popover: "" }, false)).toBe(false);
+    expect(isActiveModalDomElement("DIALOG", "dialog", { popover: "" }, false)).toBe(false);
+    expect(isActiveModalDomElement("DIALOG", "", {}, false)).toBe(false);
+    expect(isActiveModalDomElement("DIV", "dialog", {}, false)).toBe(true);
+    expect(isActiveModalDomElement("DIV", "dialog", {}, true)).toBe(false);
+    expect(isActiveModalDomElement("DIV", "region", {}, false)).toBe(false);
+
+    // 3. 3-way stable partition: modal -> status (non-modal) -> ordinary.
+    const ordered3 = orderShadowCandidates([
+      { id: "o1" },
+      { id: "s1", inStatusSubtree: true },
+      { id: "m1", inModalSubtree: true, inStatusSubtree: true },
+      { id: "o2", inModalSubtree: false, inStatusSubtree: false },
+      { id: "s2", inStatusSubtree: true },
+      { id: "m2", inModalSubtree: true },
+    ]);
+    expect(ordered3.map((x) => x.id)).toEqual(["m1", "m2", "s1", "s2", "o1", "o2"]);
+
+    // 4. axInteractiveBackendIds tracks only interactive covered roles (conservative default false).
+    const defaultCache = createSessionShadowCache(null, null);
+    buildShadowCoverageSets(defaultCache, {
+      axNodes: [{ nodeId: "b", ignored: false, role: { value: "button" }, backendDOMNodeId: 10 }],
+      includeHidden: false,
+      domByBackendId: new Map(),
+      isSensitiveAxNode: () => false,
+    });
+    expect(defaultCache.axCoveredBackendIds.has(10)).toBe(true);
+    expect(defaultCache.axInteractiveBackendIds.has(10)).toBe(false);
+
+    const interactiveCache = createSessionShadowCache(null, null);
+    buildShadowCoverageSets(interactiveCache, {
+      axNodes: [
+        { nodeId: "b", ignored: false, role: { value: "button" }, backendDOMNodeId: 10 },
+        { nodeId: "h", ignored: false, role: { value: "heading" }, backendDOMNodeId: 11 },
+      ],
+      includeHidden: false,
+      domByBackendId: new Map(),
+      isSensitiveAxNode: () => false,
+      isInteractiveAxRole: (r) => r === "button",
+    });
+    expect(interactiveCache.axInteractiveBackendIds.has(10)).toBe(true);
+    expect(interactiveCache.axInteractiveBackendIds.has(11)).toBe(false);
+
+    // 5. Native <button> with explicit non-interactive role is NOT treated as an inner actionable button.
+    for (const nonIntRole of ["heading", "presentation", "none", "img", "status", "text"]) {
+      const hostWithNonInt = {
+        nodeId: 500,
+        nodeName: "MD-ICON-BUTTON",
+        attributes: ["aria-label", "Section"],
+        shadowRoots: [
+          {
+            nodeId: 501,
+            shadowRootType: "open",
+            children: [
+              {
+                nodeId: 502,
+                nodeName: "BUTTON",
+                attributes: ["role", nonIntRole],
+                children: [{ nodeId: 503, nodeType: 3, nodeValue: "delete" }],
+              },
+            ],
+          },
+        ],
+      };
+      expect(findIconButtonHostTarget(hostWithNonInt)).toBeNull();
+      expect(isCustomButtonHostWithInnerButton(hostWithNonInt)).toBe(false);
+    }
+
+    // Explicit role="button" and omitted role still match.
+    const hostWithRoleBtn = {
+      nodeId: 510,
+      nodeName: "MD-ICON-BUTTON",
+      attributes: ["aria-label", "Close"],
+      children: [{ nodeId: 511, nodeName: "BUTTON", attributes: ["role", "button"] }],
+    };
+    expect(findIconButtonHostTarget(hostWithRoleBtn)).toBe(hostWithRoleBtn.children[0]!);
+
+    // 6. Expanded icon ligatures.
+    for (const lig of [
+      "delete_sweep",
+      "power_settings_new",
+      "restart_alt",
+      "stop_circle",
+      "highlight_off",
+      "cancel_presentation",
+      "link_off",
+      "cloud_off",
+      "eject",
+    ]) {
+      expect(isGenericIconLigatureText(lig)).toBe(true);
+    }
   });
 });

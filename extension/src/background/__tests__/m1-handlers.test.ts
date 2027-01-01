@@ -3396,7 +3396,7 @@ describe("OPT-5 browser_tab_open includeSnapshot", () => {
         profileId: "prof_1",
         browserSessionId: "bs_1",
         instanceId: "inst_1",
-        extensionVersion: "0.1.7",
+        extensionVersion: "0.1.8",
       }),
       getHostGeneration: () => "3",
       isConnected: () => true,
@@ -4202,5 +4202,146 @@ describe("OPT-5 browser_tab_open includeSnapshot", () => {
     };
     expect(new TextEncoder().encode(JSON.stringify(mcpWrapped)).byteLength).toBeLessThanOrEqual(10_240);
     fix.expectAllListenersCleaned();
+  });
+
+  it("synchronously retires connection on client_disconnected before freezeForDisconnect resolves and skips aborted resume_sessions_request", async () => {
+    const { policy, handlers } = makeFixture();
+    const lease = await policy.createLease({
+      session: "sess_race",
+      ownerConnectionId: "conn_dead",
+      clientSessionId: "cs_race",
+      tabId: 50,
+    });
+
+    // Hold freezeForDisconnect so resume runs before freeze resolves.
+    let releaseFreeze!: () => void;
+    const freezeSpy = vi.spyOn(policy, "freezeForDisconnect").mockImplementation(
+      () =>
+        new Promise<number>((resolve) => {
+          releaseFreeze = () => resolve(1);
+        }),
+    );
+
+    const disconnectPromise = handlers.handleEnvelope({
+      v: 1,
+      kind: "client_disconnected",
+      clientSessionId: "cs_race",
+      connectionId: "conn_dead",
+      reason: "eof",
+    });
+
+    // Synchronously retired BEFORE awaiting freezeForDisconnect!
+    expect(policy.isConnectionRetired("cs_race", "conn_dead")).toBe(true);
+
+    const resumed = await handlers.handleEnvelope({
+      v: 1,
+      kind: "resume_sessions_request",
+      id: "res_race",
+      clientSessionId: "cs_race",
+      connectionId: "conn_dead",
+      claims: [{ session: "sess_race", resumeCredential: lease.resumeCredential }],
+    });
+    expect(resumed).toEqual({
+      v: 1,
+      kind: "resume_sessions_response",
+      id: "res_race",
+      connectionId: "conn_dead",
+      resumed: [],
+    });
+
+    releaseFreeze();
+    await disconnectPromise;
+    freezeSpy.mockRestore();
+
+    // Aborted ctx.signal skips resumeClaims entirely.
+    const resumeSpy = vi.spyOn(policy, "resumeClaims");
+    const ac = new AbortController();
+    ac.abort(new Error("port closed"));
+    const skipped = await handlers.handleEnvelope(
+      {
+        v: 1,
+        kind: "resume_sessions_request",
+        id: "res_aborted",
+        clientSessionId: "cs_race",
+        connectionId: "conn_new",
+        claims: [{ session: "sess_race", resumeCredential: lease.resumeCredential }],
+      },
+      { signal: ac.signal },
+    );
+    expect(skipped).toBeNull();
+    expect(resumeSpy).not.toHaveBeenCalled();
+    resumeSpy.mockRestore();
+  });
+
+  it("allows cancel and deadline expiry to abort requests waiting on waitForPendingLeaseMutations", async () => {
+    const { policy, handlers } = makeFixture({ navigationTimeoutMs: 5_000 });
+    let releaseBarrier!: () => void;
+    const waitSpy = vi.spyOn(policy, "waitForPendingLeaseMutations").mockImplementation(
+      (signal?: AbortSignal) =>
+        new Promise<void>((resolve, reject) => {
+          releaseBarrier = resolve;
+          signal?.addEventListener(
+            "abort",
+            () => {
+              const err =
+                signal.reason instanceof Error
+                  ? signal.reason
+                  : Object.assign(new Error("Aborted"), { name: "AbortError" });
+              reject(err);
+            },
+            { once: true },
+          );
+        }),
+    );
+
+    // 1. Cancel aborts a request parked at the barrier.
+    const reqPromise = handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "req_cancel_barrier",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 5_000,
+      command: { tool: "browser_status", params: {} },
+    });
+    await Promise.resolve();
+    expect(handlers.isRequestInFlight("req_cancel_barrier")).toBe(true);
+    await handlers.handleEnvelope({
+      v: 1,
+      kind: "cancel",
+      requestId: "req_cancel_barrier",
+      clientSessionId: "cs_1",
+      reason: "user cancelled",
+    });
+    const cancelRes = await reqPromise;
+    expect(cancelRes?.kind).toBe("response");
+    if (cancelRes?.kind === "response") {
+      expect(cancelRes.body.status).toBe("error");
+      if (cancelRes.body.status === "error") {
+        expect(cancelRes.body.error.code).toBe("CANCELLED");
+      }
+    }
+
+    // 2. Deadline expiry aborts a request parked at the barrier.
+    const timeoutRes = await handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "req_timeout_barrier",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      deadlineMs: 25,
+      command: { tool: "browser_status", params: {} },
+    });
+    expect(timeoutRes?.kind).toBe("response");
+    if (timeoutRes?.kind === "response") {
+      expect(timeoutRes.body.status).toBe("error");
+      if (timeoutRes.body.status === "error") {
+        expect(timeoutRes.body.error.code).toBe("TIMEOUT");
+        expect(timeoutRes.body.error.retryable).toBe(true);
+      }
+    }
+
+    releaseBarrier();
+    waitSpy.mockRestore();
   });
 });

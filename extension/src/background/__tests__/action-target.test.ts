@@ -15,6 +15,7 @@ import {
   GEOMETRY_SETTLE_MAX_ITERATIONS,
   TRANSIENT_VISIBILITY_MAX_RETRIES,
   TRANSIENT_VISIBILITY_POLL_MS,
+  TRANSIENT_VISIBILITY_RETRY_BUDGET_MS,
 } from "../action-target-types.js";
 import { JS_IS_NODE_CONNECTED } from "../action-target-dom-scripts.js";
 import { probeNodeConnectedness } from "../action-target-frame-cdp.js";
@@ -8553,8 +8554,8 @@ describe("action-target", () => {
           now: () => now,
           sleep: async (label) => {
             if (label === "visibility_retry") {
-              // Advance past the 280ms TRANSIENT_VISIBILITY_RETRY_BUDGET_MS deadline during sleep.
-              now += 400;
+              // Advance past the 500ms TRANSIENT_VISIBILITY_RETRY_BUDGET_MS deadline during sleep.
+              now += TRANSIENT_VISIBILITY_RETRY_BUDGET_MS + 120;
             }
           },
         });
@@ -8584,9 +8585,9 @@ describe("action-target", () => {
         const fake = makeFakeCdp((_t, method) => {
           if (method === "DOM.scrollIntoViewIfNeeded") {
             scrollCalls += 1;
-            // Advance past the 280ms TRANSIENT_VISIBILITY_RETRY_BUDGET_MS deadline during the retry scroll.
+            // Advance past the 500ms TRANSIENT_VISIBILITY_RETRY_BUDGET_MS deadline during the retry scroll.
             if (scrollCalls === 2) {
-              now += 400;
+              now += TRANSIENT_VISIBILITY_RETRY_BUDGET_MS + 120;
             }
             return {};
           }
@@ -8805,6 +8806,147 @@ describe("action-target", () => {
       ).rejects.toSatisfy(
         (err: unknown) => err instanceof PolicyError && err.protocolError.code === "STALE_ELEMENT_REF",
       );
+    });
+
+    it("recovers after a 360ms layout reflow within the 500ms visibility retry budget", async () => {
+      let now = 50_000;
+      const startMs = now;
+      let boxCalls = 0;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        const fake = makeFakeCdp((_t, method, params) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") return {};
+          if (method === "DOM.getBoxModel") {
+            boxCalls += 1;
+            if (now - startMs < 360) {
+              throw new Error("Could not compute box model.");
+            }
+            return makeBox(100, 120);
+          }
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-reflow" } };
+          if (method === "Runtime.callFunctionOn") {
+            if (params?.functionDeclaration === JS_IS_NODE_CONNECTED) {
+              return { result: { value: true } };
+            }
+            return { result: { type: "object", subtype: "null", value: null } };
+          }
+          if (method === "Runtime.releaseObject") return {};
+          if (method === "DOM.getNodeForLocation") return { backendNodeId: 100, frameId: "root" };
+          if (method === "DOM.describeNode") return { node: { backendNodeId: 100, nodeName: "BUTTON" } };
+          return {};
+        });
+        const { ctx, sleeps } = makeTrackedCtx(fake.port, {
+          now: () => now,
+          sleep: async (label) => {
+            now += label === "visibility_retry" ? TRANSIENT_VISIBILITY_POLL_MS : 16;
+          },
+        });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        const recipient = await target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx);
+        expect(recipient.backendNodeId).toBe(100);
+        expect(recipient.point).toEqual({ x: 120, y: 130 });
+        expect(now - startMs).toBeGreaterThanOrEqual(360);
+        expect(sleeps.filter((s) => s === "visibility_retry").length).toBeGreaterThanOrEqual(11);
+        expect(boxCalls).toBeGreaterThanOrEqual(12);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("treats 'Node does not have a layout object' and 'Could not compute content quads' from DOM.getBoxModel as transient visibility failures", async () => {
+      let now = 60_000;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        let boxCalls = 0;
+        const fake = makeFakeCdp((_t, method, params) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") return {};
+          if (method === "DOM.getBoxModel") {
+            boxCalls += 1;
+            if (boxCalls === 1) throw new Error("Node does not have a layout object");
+            if (boxCalls === 2) throw new Error("Could not compute content quads.");
+            return makeBox(40, 60);
+          }
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-no-layout" } };
+          if (method === "Runtime.callFunctionOn") {
+            if (params?.functionDeclaration === JS_IS_NODE_CONNECTED) {
+              return { result: { value: true } };
+            }
+            return { result: { type: "object", subtype: "null", value: null } };
+          }
+          if (method === "Runtime.releaseObject") return {};
+          if (method === "DOM.getNodeForLocation") return { backendNodeId: 100, frameId: "root" };
+          if (method === "DOM.describeNode") return { node: { backendNodeId: 100, nodeName: "BUTTON" } };
+          return {};
+        });
+        const { ctx, sleeps } = makeTrackedCtx(fake.port, {
+          now: () => now,
+          sleep: async (label) => {
+            now += label === "visibility_retry" ? TRANSIENT_VISIBILITY_POLL_MS : 16;
+          },
+        });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        const recipient = await target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx);
+        expect(recipient.backendNodeId).toBe(100);
+        expect(recipient.point).toEqual({ x: 60, y: 70 });
+        expect(sleeps.filter((s) => s === "visibility_retry")).toHaveLength(2);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("scrolls and re-measures once when settled box lands outside the viewport after layout", async () => {
+      // (a) Post-layout scroll brings target into viewport -> succeeds via hit-test.
+      {
+        let scrollCalls = 0;
+        const fake = makeFakeCdp((_t, method, _params) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") {
+            scrollCalls += 1;
+            return {};
+          }
+          if (method === "DOM.getBoxModel") {
+            // Offscreen (y=1200) until the post-layout scroll (#2).
+            return scrollCalls < 2 ? makeBox(100, 1200) : makeBox(100, 120);
+          }
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj-post-scroll" } };
+          if (method === "Runtime.callFunctionOn") {
+            return { result: { type: "object", subtype: "null", value: null } };
+          }
+          if (method === "Runtime.releaseObject") return {};
+          if (method === "DOM.getNodeForLocation") return { backendNodeId: 100, frameId: "root" };
+          if (method === "DOM.describeNode") return { node: { backendNodeId: 100, nodeName: "BUTTON" } };
+          return {};
+        });
+        const { ctx } = makeTrackedCtx(fake.port, { sleep: async () => undefined });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        const recipient = await target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx);
+        expect(scrollCalls).toBe(2); // 1 initial + 1 post-layout scroll
+        expect(recipient.backendNodeId).toBe(100);
+        expect(recipient.point).toEqual({ x: 120, y: 130 });
+      }
+
+      // (b) Still outside viewport after single post-layout scroll -> retryable ELEMENT_NOT_VISIBLE without looping.
+      {
+        let scrollCalls = 0;
+        const fake = makeFakeCdp((_t, method) => {
+          if (method === "DOM.scrollIntoViewIfNeeded") {
+            scrollCalls += 1;
+            return {};
+          }
+          if (method === "DOM.getBoxModel") return makeBox(100, 1200);
+          return {};
+        });
+        const { ctx } = makeTrackedCtx(fake.port, { sleep: async () => undefined });
+        const target = createActionTarget(makeFakeResolver({ root: ROOT_FRAME }));
+        await expect(
+          target.resolvePointerTarget(1, "1", REF_TARGET, {}, ctx),
+        ).rejects.toSatisfy(
+          (err: unknown) =>
+            err instanceof PolicyError &&
+            err.protocolError.code === "ELEMENT_NOT_VISIBLE" &&
+            err.protocolError.retryable === true,
+        );
+        expect(scrollCalls).toBe(2);
+      }
     });
   });
 });

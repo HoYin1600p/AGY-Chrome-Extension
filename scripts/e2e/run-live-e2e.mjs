@@ -1112,6 +1112,187 @@ function startColorServer() {
     );
   };
 
+  const buildV018ColabSlottedSimHtml = ({ fixture = 'populated' } = {}) => {
+    const mode = fixture === 'delayed' || fixture === 'empty' ? fixture : 'populated';
+    const fillerRows = Array.from(
+      { length: 120 },
+      (_, i) =>
+        `<div class="v018-cell">Cell ${i + 1}: Output placeholder value for inline truncation budget check (${'x'.repeat(32)}).</div>`,
+    ).join('');
+    const bgShadowHosts = Array.from(
+      { length: 80 },
+      (_, i) => `<v018-bg-btn data-idx="${i + 1}"></v018-bg-btn>`,
+    ).join('');
+    return (
+      `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+      `<title>v0.1.8 Colab Slotted Modal Fixture (${mode})</title>` +
+      `<style>` +
+      `body{margin:16px;font-family:sans-serif;}` +
+      `md-dialog{display:contents;}` +
+      `md-dialog:not([open]){display:none;}` +
+      `colab-status-bar{display:block;margin-top:16px;padding:8px;border-top:1px solid #cbd5e1;}` +
+      `#v018-bg-shadow-pad{display:flex;flex-wrap:wrap;gap:4px;margin:8px 0;}` +
+      `</style></head><body>` +
+      `<h1>v0.1.8 Colab Slotted Modal Fixture (${mode})</h1>` +
+      `<div id="v018-toolbar">` +
+      `<button id="v018-manage-sessions-btn" type="button">Manage sessions</button> ` +
+      `<button id="v018-trigger-reflow-btn" type="button">Trigger 360ms Reflow</button> ` +
+      `<button id="v018-refresh-status-btn" type="button">Refresh Status</button>` +
+      `</div>` +
+      `<div id="v018-manage-status">v018_sessions_modal_open=false</div>` +
+      `<div id="v018-terminate-status">V018_SESSION_TERMINATED=false</div>` +
+      `<div id="v018-reflow-status">reflow_count=0 reflow_start_epoch=0 reflow_end_epoch=0 reflow_duration_ms=0 manage_click_epoch=0 manage_click_after_reflow=false</div>` +
+      `<div id="v018-cells">${fillerRows}</div>` +
+      `<div id="v018-bg-shadow-pad">${bgShadowHosts}</div>` +
+      `<md-dialog id="sessions-dialog">` +
+      `<div slot="headline">Active sessions</div>` +
+      `<form slot="content"><colab-sessions-dialog id="v018-sessions-inner"></colab-sessions-dialog></form>` +
+      `<div slot="actions"><button id="v018-close-btn" type="button">Close</button></div>` +
+      `</md-dialog>` +
+      `<colab-status-bar role="region" aria-label="Runtime status bar">` +
+      `<span id="v018-runtime-state">Connected</span> ` +
+      `<button id="v018-runtime-chip-btn" type="button">L4 (Python 3)</button>` +
+      `</colab-status-bar>` +
+      `<script>` +
+      `const MODE = ${JSON.stringify(mode)};` +
+      `if (!customElements.get('v018-bg-btn')) {` +
+      `  customElements.define('v018-bg-btn', class extends HTMLElement {` +
+      `    connectedCallback() {` +
+      `      if (this.shadowRoot) return;` +
+      `      const idx = this.getAttribute('data-idx') || '0';` +
+      `      const sr = this.attachShadow({ mode: 'open' });` +
+      `      sr.innerHTML = '<button type="button">Background Shadow Control ' + idx + '</button>';` +
+      `    }` +
+      `  });` +
+      `}` +
+      `if (!customElements.get('md-icon-button')) {` +
+      `  customElements.define('md-icon-button', class extends HTMLElement {` +
+      `    connectedCallback() {` +
+      `      if (this.shadowRoot) return;` +
+      `      const sr = this.attachShadow({ mode: 'open' });` +
+      `      sr.innerHTML = '<button id="v018-trash-inner" type="button" aria-label="">delete</button>';` +
+      `    }` +
+      `  });` +
+      `}` +
+      `if (!customElements.get('md-dialog')) {` +
+      `  customElements.define('md-dialog', class extends HTMLElement {` +
+      `    static get observedAttributes() { return ['open']; }` +
+      `    connectedCallback() {` +
+      `      if (!this.shadowRoot) {` +
+      `        const sr = this.attachShadow({ mode: 'open' });` +
+      `        sr.innerHTML = '<dialog aria-label="Active sessions"><header><slot name="headline"></slot></header><section><slot name="content"></slot></section><footer><slot name="actions"></slot></footer></dialog>';` +
+      `      }` +
+      `      this._syncOpen();` +
+      `    }` +
+      `    attributeChangedCallback() { this._syncOpen(); }` +
+      `    _syncOpen() {` +
+      `      const dlg = this.shadowRoot && this.shadowRoot.querySelector('dialog');` +
+      `      if (!dlg) return;` +
+      `      if (this.hasAttribute('open')) dlg.setAttribute('open', '');` +
+      `      else dlg.removeAttribute('open');` +
+      `    }` +
+      `  });` +
+      `}` +
+      `if (!customElements.get('colab-sessions-dialog')) {` +
+      `  customElements.define('colab-sessions-dialog', class extends HTMLElement {` +
+      `    connectedCallback() {` +
+      `      if (!this.shadowRoot) {` +
+      `        const sr = this.attachShadow({ mode: 'open' });` +
+      `        sr.innerHTML = '<div id="v018-sessions-body"></div>';` +
+      `      }` +
+      `    }` +
+      `  });` +
+      `}` +
+      `const mdDialog = document.getElementById('sessions-dialog');` +
+      `const sessionsInner = document.getElementById('v018-sessions-inner');` +
+      `const manageBtn = document.getElementById('v018-manage-sessions-btn');` +
+      `const reflowBtn = document.getElementById('v018-trigger-reflow-btn');` +
+      `const closeBtn = document.getElementById('v018-close-btn');` +
+      `const manageStatus = document.getElementById('v018-manage-status');` +
+      `const terminateStatus = document.getElementById('v018-terminate-status');` +
+      `const reflowStatus = document.getElementById('v018-reflow-status');` +
+      `let populateTimer = null;` +
+      `let reflowCount = 0;` +
+      `let reflowStartEpoch = 0;` +
+      `let reflowEndEpoch = 0;` +
+      `let manageClickEpoch = 0;` +
+      `let manageClickAfterReflow = false;` +
+      `const syncReflowStatus = () => {` +
+      `  reflowStatus.textContent =` +
+      `    'reflow_count=' + reflowCount +` +
+      `    ' reflow_start_epoch=' + reflowStartEpoch +` +
+      `    ' reflow_end_epoch=' + reflowEndEpoch +` +
+      `    ' reflow_duration_ms=' + (reflowEndEpoch >= reflowStartEpoch && reflowStartEpoch > 0 ? reflowEndEpoch - reflowStartEpoch : 0) +` +
+      `    ' manage_click_epoch=' + manageClickEpoch +` +
+      `    ' manage_click_after_reflow=' + manageClickAfterReflow;` +
+      `};` +
+      `const renderPopulated = (bodyEl) => {` +
+      `  bodyEl.innerHTML =` +
+      `    '<table><thead><tr><th>Notebook</th><th>Runtime</th><th>Last execution</th><th>Action</th></tr></thead>' +` +
+      `    '<tbody><tr><td>notebook-alpha</td><td>L4</td><td>2 mins ago</td>' +` +
+      `    '<td><md-icon-button id="v018-term-host" role="button" aria-label="Terminate notebook-alpha"></md-icon-button></td></tr></tbody></table>';` +
+      `  const termHost = bodyEl.querySelector('#v018-term-host');` +
+      `  if (termHost) {` +
+      `    const innerBtn = termHost.shadowRoot && termHost.shadowRoot.querySelector('button');` +
+      `    if (innerBtn) {` +
+      `      innerBtn.addEventListener('click', () => {` +
+      `        terminateStatus.textContent = 'V018_SESSION_TERMINATED=true';` +
+      `        termHost.replaceWith(document.createTextNode('TERMINATED'));` +
+      `      });` +
+      `    }` +
+      `  }` +
+      `};` +
+      `const openSlottedModal = () => {` +
+      `  if (populateTimer !== null) clearTimeout(populateTimer);` +
+      `  mdDialog.setAttribute('open', '');` +
+      `  manageStatus.textContent = 'v018_sessions_modal_open=true';` +
+      `  const bodyEl = sessionsInner.shadowRoot && sessionsInner.shadowRoot.getElementById('v018-sessions-body');` +
+      `  if (!bodyEl) return;` +
+      `  if (MODE === 'empty') {` +
+      `    bodyEl.innerHTML = '<p>No active sessions.</p>';` +
+      `    return;` +
+      `  }` +
+      `  if (MODE === 'delayed') {` +
+      `    bodyEl.innerHTML = '<p>Loading sessions…</p>';` +
+      `    populateTimer = setTimeout(() => {` +
+      `      populateTimer = null;` +
+      `      renderPopulated(bodyEl);` +
+      `    }, 160);` +
+      `    return;` +
+      `  }` +
+      `  renderPopulated(bodyEl);` +
+      `};` +
+      `manageBtn.addEventListener('click', () => {` +
+      `  if (reflowCount > 0) {` +
+      `    manageClickEpoch = Date.now();` +
+      `    manageClickAfterReflow = reflowEndEpoch > 0 && manageClickEpoch >= reflowEndEpoch;` +
+      `    syncReflowStatus();` +
+      `  }` +
+      `  openSlottedModal();` +
+      `});` +
+      `closeBtn.addEventListener('click', () => {` +
+      `  if (populateTimer !== null) { clearTimeout(populateTimer); populateTimer = null; }` +
+      `  mdDialog.removeAttribute('open');` +
+      `  manageStatus.textContent = 'v018_sessions_modal_open=false';` +
+      `});` +
+      `reflowBtn.addEventListener('click', () => {` +
+      `  reflowCount += 1;` +
+      `  reflowStartEpoch = Date.now();` +
+      `  reflowEndEpoch = 0;` +
+      `  manageClickEpoch = 0;` +
+      `  manageClickAfterReflow = false;` +
+      `  manageBtn.style.display = 'none';` +
+      `  syncReflowStatus();` +
+      `  setTimeout(() => {` +
+      `    manageBtn.style.display = '';` +
+      `    reflowEndEpoch = Date.now();` +
+      `    syncReflowStatus();` +
+      `  }, 360);` +
+      `});` +
+      `</script></body></html>`
+    );
+  };
+
   const m4R14Html =
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>M4 R14 Fixture</title>` +
     `<style>` +
@@ -1277,6 +1458,10 @@ function startColorServer() {
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
       const exhaustBudget = reqUrl.searchParams.get('mode') === 'budget';
       body = Buffer.from(buildV017ColabSimHtml({ exhaustBudget }), 'utf8');
+    } else if (reqPath === '/v018-colab-slotted-sim') {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      const fixture = reqUrl.searchParams.get('fixture') || 'populated';
+      body = Buffer.from(buildV018ColabSlottedSimHtml({ fixture }), 'utf8');
     } else if (reqPath === '/health') {
       contentType = 'application/json; charset=utf-8';
       body = Buffer.from(JSON.stringify({ ok: true }), 'utf8');
@@ -7587,6 +7772,243 @@ async function main() {
       : `WARNING: INCONCLUSIVE for retry proof (dispatch_overlapped_hide=false; click arrived after 200 ms hide window), duration_ms=${reflowMeta.durationMs}`;
     step(
       `Check 48: v0.1.7 open-shadow dialog settle/piercing (light-DOM + shadow-nested icon button, +budget delta.snapshot), alertdialog interactiveOnly context (exclusive 3 refs), 6x 80+1 inline value cap (truncated=true, supplementary Unicode surrogate pair), and 200 ms reflow retry (${v017ReflowNote})`,
+    );
+
+    // Check 49: v0.1.8 slotted Colab modal hierarchy (MD-DIALOG#sessions-dialog[open]
+    // -> DIALOG[open] + <slot name="headline|content|actions"> -> FORM[slot="content"]
+    // -> COLAB-SESSIONS-DIALOG open shadow root behind >64 background shadow buttons),
+    // separate populated / delayed (160 ms) / empty fixtures, COLAB-STATUS-BAR survival
+    // under inline truncation, and 360 ms reflow click recovery.
+    const openV018Fixture = async (fixture, label) => {
+      const nav = (await mcp.callToolOk('browser_navigate', {
+        tabId: redTabId,
+        session: activeRedSession,
+        action: 'goto',
+        url: `${colorServer.origin}/v018-colab-slotted-sim?fixture=${fixture}`,
+        waitUntil: 'load',
+        includeSnapshot: true,
+      })).json;
+      const readyWait = (await mcp.callToolOk('browser_wait', {
+        tabId: redTabId,
+        session: activeRedSession,
+        condition: {
+          kind: 'text',
+          text: `v0.1.8 Colab Slotted Modal Fixture (${fixture})`,
+          present: true,
+        },
+        timeoutMs: 5_000,
+      })).json;
+      assert(
+        readyWait?.satisfied === true,
+        `${label}: expected fixture heading text before opening modal, got: ${JSON.stringify(readyWait)}`,
+      );
+      const manageRef = findCompactRefByName(
+        nav?.delta?.snapshot,
+        'Manage sessions',
+        { role: 'button' },
+      );
+      assert(manageRef, `${label}: missing Manage sessions button ref`);
+      await mcp.callToolOk('browser_click', {
+        tabId: redTabId,
+        session: activeRedSession,
+        target: targetFromRef(nav.delta.snapshot, manageRef),
+        includeSnapshot: false,
+      });
+    };
+
+    const verifyV018PopulatedAndTerminate = async (label) => {
+      const waitRes = (await mcp.callToolOk('browser_wait', {
+        tabId: redTabId,
+        session: activeRedSession,
+        condition: { kind: 'text', text: 'Last execution', present: true },
+        timeoutMs: 5_000,
+      })).json;
+      assert(
+        waitRes?.satisfied === true,
+        `${label}: expected browser_wait(kind: "text", text: "Last execution", present: true) satisfied=true, got: ${JSON.stringify(waitRes)}`,
+      );
+      const snap = (await mcp.callToolOk('browser_snapshot', {
+        tabId: redTabId,
+        session: activeRedSession,
+        compact: true,
+        interactiveOnly: true,
+      })).json;
+      const refs = parseCompactRefLines(snap);
+      const termRefs = refs.filter(
+        (r) => r.role.toLowerCase() === 'button' && r.name.toLowerCase() === 'terminate notebook-alpha',
+      );
+      assert(
+        termRefs.length === 1,
+        `${label}: expected exactly 1 @eN ref for Terminate notebook-alpha MD-ICON-BUTTON, got ${termRefs.length}, content=${JSON.stringify(String(snap?.content?.content || '').slice(0, 1200))}`,
+      );
+      await mcp.callToolOk('browser_click', {
+        tabId: redTabId,
+        session: activeRedSession,
+        target: targetFromRef(snap, termRefs[0]),
+        includeSnapshot: false,
+      });
+      const afterText = await readPageText(mcp, redTabId, activeRedSession);
+      assert(
+        afterText.includes('V018_SESSION_TERMINATED=true'),
+        `${label}: expected V018_SESSION_TERMINATED=true after clicking terminate ref, got: ${JSON.stringify(afterText.slice(0, 600))}`,
+      );
+    };
+
+    // (49a) Deterministic populated slotted modal fixture.
+    await openV018Fixture('populated', 'Check 49a');
+    await verifyV018PopulatedAndTerminate('Check 49a');
+
+    // (49b) Delayed populated (160 ms) slotted modal fixture.
+    await openV018Fixture('delayed', 'Check 49b');
+    await verifyV018PopulatedAndTerminate('Check 49b');
+
+    // (49c) Empty slotted modal fixture.
+    await openV018Fixture('empty', 'Check 49c');
+    const v018EmptyWait = (await mcp.callToolOk('browser_wait', {
+      tabId: redTabId,
+      session: activeRedSession,
+      condition: { kind: 'text', text: 'Last execution', present: true },
+      timeoutMs: 1_200,
+    })).json;
+    assert(
+      v018EmptyWait?.satisfied === false,
+      `Check 49c: expected browser_wait(kind: "text", text: "Last execution", present: true) satisfied=false on empty fixture, got: ${JSON.stringify(v018EmptyWait)}`,
+    );
+    const v018EmptySnap = (await mcp.callToolOk('browser_snapshot', {
+      tabId: redTabId,
+      session: activeRedSession,
+      compact: true,
+      interactiveOnly: true,
+    })).json;
+    const v018EmptyContent = String(v018EmptySnap?.content?.content || '');
+    assert(
+      v018EmptyContent.includes('No active sessions.'),
+      `Check 49c: expected empty modal message "No active sessions." in compact interactive snapshot, content=${JSON.stringify(v018EmptyContent.slice(0, 1200))}`,
+    );
+    const v018EmptyTermRefs = parseCompactRefLines(v018EmptySnap).filter(
+      (r) => r.role.toLowerCase() === 'button' && r.name.toLowerCase().includes('terminate'),
+    );
+    assert(
+      v018EmptyTermRefs.length === 0,
+      `Check 49c: expected zero terminate refs on empty modal fixture, got ${v018EmptyTermRefs.length}`,
+    );
+
+    // (49d) COLAB-STATUS-BAR (role="region", aria-label="Runtime status bar")
+    // survives inline snapshot truncation behind 120 filler rows + 80 shadow buttons.
+    const v018StatusNav = (await mcp.callToolOk('browser_navigate', {
+      tabId: redTabId,
+      session: activeRedSession,
+      action: 'goto',
+      url: `${colorServer.origin}/v018-colab-slotted-sim?fixture=populated`,
+      waitUntil: 'load',
+      includeSnapshot: true,
+    })).json;
+    const v018RefreshRef = findCompactRefByName(
+      v018StatusNav?.delta?.snapshot,
+      'Refresh Status',
+      { role: 'button' },
+    );
+    assert(v018RefreshRef, `Check 49d: missing Refresh Status button ref`);
+    const v018StatusClickRes = await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v018StatusNav.delta.snapshot, v018RefreshRef),
+      includeSnapshot: true,
+    });
+    const v018StatusSnap = v018StatusClickRes.json?.delta?.snapshot;
+    assert(
+      v018StatusSnap && v018StatusClickRes.json?.delta?.snapshotSkippedReason === undefined,
+      `Check 49d: expected inline delta.snapshot, got: ${JSON.stringify(v018StatusClickRes.json?.delta)}`,
+    );
+    assert(
+      v018StatusSnap.truncated === true,
+      `Check 49d: expected truncated === true on 120-cell + 80-shadow-button fixture, got: ${JSON.stringify(v018StatusSnap.truncated)}`,
+    );
+    const v018StatusRawBytes = Buffer.byteLength(JSON.stringify(v018StatusClickRes.raw), 'utf8');
+    assert(
+      v018StatusRawBytes <= 10_240,
+      `Check 49d: expected inline response <= 10240 B .raw, got ${v018StatusRawBytes} B`,
+    );
+    const v018StatusText = String(v018StatusSnap.content?.content || '');
+    assert(
+      v018StatusText.includes('Runtime status bar'),
+      `Check 49d: expected "Runtime status bar" landmark retained under inline truncation, content=${JSON.stringify(v018StatusText.slice(-800))}`,
+    );
+    const v018RuntimeChip = findCompactRefByName(
+      v018StatusSnap,
+      'L4 (Python 3)',
+      { role: 'button' },
+    );
+    assert(
+      v018RuntimeChip,
+      `Check 49d: expected button "L4 (Python 3)" retained inside COLAB-STATUS-BAR under inline truncation, content=${JSON.stringify(v018StatusText.slice(-800))}`,
+    );
+
+    // (49e) 360 ms transient display: none reflow click recovery (within v0.1.8
+    // 500 ms visibility retry budget, beyond v0.1.7 280 ms cap).
+    const v018ReflowSnap = (await mcp.callToolOk('browser_snapshot', {
+      tabId: redTabId,
+      session: activeRedSession,
+      compact: true,
+      interactiveOnly: true,
+    })).json;
+    const v018ReflowBtnRef = findCompactRefByName(
+      v018ReflowSnap,
+      'Trigger 360ms Reflow',
+      { role: 'button' },
+    );
+    const v018ReflowManageRef = findCompactRefByName(
+      v018ReflowSnap,
+      'Manage sessions',
+      { role: 'button' },
+    );
+    assert(
+      v018ReflowBtnRef && v018ReflowManageRef,
+      `Check 49e: missing Trigger 360ms Reflow or Manage sessions ref`,
+    );
+    await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v018ReflowSnap, v018ReflowBtnRef),
+      includeSnapshot: false,
+    });
+    const v018ReflowClickSentEpoch = Date.now();
+    const v018ReflowClick = (await mcp.callToolOk('browser_click', {
+      tabId: redTabId,
+      session: activeRedSession,
+      target: targetFromRef(v018ReflowSnap, v018ReflowManageRef),
+      includeSnapshot: false,
+    })).json;
+    assert(
+      v018ReflowClick?.delta?.error === undefined,
+      `Check 49e: expected click during 360 ms reflow to succeed without ELEMENT_NOT_VISIBLE, got: ${JSON.stringify(v018ReflowClick)}`,
+    );
+    const v018ReflowText = await readPageText(mcp, redTabId, activeRedSession);
+    assert(
+      v018ReflowText.includes('v018_sessions_modal_open=true'),
+      `Check 49e: expected v018_sessions_modal_open=true after clicking Manage sessions across 360 ms reflow, got: ${JSON.stringify(v018ReflowText.slice(0, 600))}`,
+    );
+    const v018ReflowMeta = {
+      count: Number((v018ReflowText.match(/reflow_count=(\d+)/) || [])[1] || 0),
+      startEpoch: Number((v018ReflowText.match(/reflow_start_epoch=(\d+)/) || [])[1] || 0),
+      endEpoch: Number((v018ReflowText.match(/reflow_end_epoch=(\d+)/) || [])[1] || 0),
+      durationMs: Number((v018ReflowText.match(/reflow_duration_ms=(\d+)/) || [])[1] || 0),
+      clickEpoch: Number((v018ReflowText.match(/manage_click_epoch=(\d+)/) || [])[1] || 0),
+      afterReflow: /manage_click_after_reflow=true/.test(v018ReflowText),
+    };
+    assert(
+      v018ReflowMeta.count === 1 && v018ReflowMeta.durationMs >= 330 && v018ReflowMeta.afterReflow,
+      `Check 49e: expected 360 ms reflow to complete before click fired, got: ${JSON.stringify(v018ReflowMeta)}`,
+    );
+    const v018ReflowOverlapped =
+      v018ReflowMeta.startEpoch > 0 &&
+      v018ReflowClickSentEpoch >= v018ReflowMeta.startEpoch &&
+      v018ReflowClickSentEpoch < v018ReflowMeta.endEpoch;
+    const v018ReflowNote = v018ReflowOverlapped
+      ? `dispatch_overlapped_hide=true, duration_ms=${v018ReflowMeta.durationMs}`
+      : `WARNING: INCONCLUSIVE for retry proof (dispatch_overlapped_hide=false; click arrived after 360 ms hide window), duration_ms=${v018ReflowMeta.durationMs}`;
+    step(
+      `Check 49: v0.1.8 slotted Colab modal hierarchy (populated, 160 ms delayed, empty behind 80 shadow buttons), COLAB-STATUS-BAR survival under inline truncation, and 360 ms reflow retry (${v018ReflowNote})`,
     );
 
     // Release primary tab cleanly.

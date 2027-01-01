@@ -4088,3 +4088,429 @@ async fn browser_tab_open_include_snapshot_captures_strips_and_resumes_credentia
 
     client.close(task).await;
 }
+
+type FallibleHandshakeHook = Arc<
+    dyn Fn(
+            Vec<ResumeCredentialClaim>,
+            Duration,
+        )
+            -> Pin<Box<dyn Future<Output = Result<Vec<ResumedSessionInfo>, ProtocolError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+struct FallibleMockBackend {
+    profiles: Arc<Mutex<Vec<DiscoveredProfile>>>,
+    handlers: Arc<Mutex<HashMap<String, MockHandler>>>,
+    handshake_hook: Arc<Mutex<Option<FallibleHandshakeHook>>>,
+    connect_count: Arc<AtomicUsize>,
+    seen_claims: Arc<Mutex<Vec<Vec<ResumeCredentialClaim>>>>,
+}
+
+impl FallibleMockBackend {
+    fn new(profiles: Vec<DiscoveredProfile>) -> Self {
+        Self {
+            profiles: Arc::new(Mutex::new(profiles)),
+            handlers: Arc::new(Mutex::new(HashMap::new())),
+            handshake_hook: Arc::new(Mutex::new(None)),
+            connect_count: Arc::new(AtomicUsize::new(0)),
+            seen_claims: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    async fn set_handler<F, Fut>(&self, key: &str, handler: F)
+    where
+        F: Fn(ProfileStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let wrapped: MockHandler = Arc::new(move |stream| Box::pin(handler(stream)));
+        self.handlers.lock().await.insert(key.to_owned(), wrapped);
+    }
+
+    async fn set_handshake_hook<F, Fut>(&self, hook: F)
+    where
+        F: Fn(Vec<ResumeCredentialClaim>, Duration) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<ResumedSessionInfo>, ProtocolError>> + Send + 'static,
+    {
+        *self.handshake_hook.lock().await = Some(Arc::new(move |claims, timeout| {
+            Box::pin(hook(claims, timeout))
+        }));
+    }
+}
+
+impl ProfileBackend for FallibleMockBackend {
+    fn discover_profiles<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<DiscoveredProfile>, ProtocolError>> + Send + 'a>>
+    {
+        let profiles = Arc::clone(&self.profiles);
+        Box::pin(async move { Ok(profiles.lock().await.clone()) })
+    }
+
+    fn connect_and_handshake<'a>(
+        &'a self,
+        profile: &'a DiscoveredProfile,
+        _client_session_id: &'a str,
+        resume_claims: Vec<ResumeCredentialClaim>,
+        connect_timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<HandshakeOutput, ProtocolError>> + Send + 'a>> {
+        let handlers = Arc::clone(&self.handlers);
+        let count = Arc::clone(&self.connect_count);
+        let seen_claims = Arc::clone(&self.seen_claims);
+        let hook = Arc::clone(&self.handshake_hook);
+        let inst_id = profile.instance_id.as_str().to_owned();
+        let pid = profile.summary.profile_id.as_str().to_owned();
+        Box::pin(async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            seen_claims.lock().await.push(resume_claims.clone());
+            let resumed_sessions = if let Some(h) = hook.lock().await.clone() {
+                h(resume_claims, connect_timeout).await?
+            } else {
+                Vec::new()
+            };
+            let (client_end, server_end) = tokio::io::duplex(1024 * 1024);
+            let handler = {
+                let guard = handlers.lock().await;
+                guard.get(&inst_id).or_else(|| guard.get(&pid)).cloned()
+            };
+            if let Some(h) = handler {
+                tokio::spawn(async move {
+                    h(Box::new(server_end)).await;
+                });
+            }
+            Ok(HandshakeOutput {
+                stream: Box::new(client_end) as ProfileStream,
+                resumed_sessions,
+            })
+        })
+    }
+}
+
+fn status_ok_envelope(id: String, profile_id: &str, bsess: &str, host_gen: u64) -> Envelope {
+    Envelope::Response(ResponseEnvelope {
+        v: 1,
+        id,
+        body: ResponseBody::Ok {
+            result: Box::new(CommandResponse::BrowserStatus(StatusOutput {
+                connected: true,
+                profiles: vec![],
+                active_profile_id: None,
+                profile_id: Some(ProfileId::new(profile_id).unwrap()),
+                profile_label: None,
+                browser_session_id: Some(BrowserSessionId::new(bsess).unwrap()),
+                host_generation: Some(HostGeneration::from_u64(host_gen)),
+                instance_id: None,
+                paused: false,
+                protocol_version: 1,
+                autonomy_mode: AutonomyMode::ConfirmSensitive,
+                controlled_tabs: vec![],
+                pending_approvals: vec![],
+                active_dialogs: vec![],
+            })),
+        },
+    })
+}
+
+async fn seed_resume_credential(
+    backend: &Arc<FallibleMockBackend>,
+    inst_id: &str,
+    profile_id: &str,
+    bsess: &str,
+    session_id: &str,
+    cred: &str,
+) {
+    let p = profile_id.to_owned();
+    let b = bsess.to_owned();
+    let s = session_id.to_owned();
+    let c = cred.to_owned();
+    backend
+        .set_handler(inst_id, move |mut stream| {
+            let p = p.clone();
+            let b = b.clone();
+            let s = s.clone();
+            let c = c.clone();
+            async move {
+                while let Ok(Some(Envelope::Request(req))) =
+                    read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+                {
+                    let out = CommandResponse::BrowserTabClaim(TabClaimOutput {
+                        tab: make_tab_summary(55, "https://example.com"),
+                        lease: SessionLeaseInfo {
+                            session_handle: SessionHandle::new(&s).unwrap(),
+                            profile_id: ProfileId::new(&p).unwrap(),
+                            browser_session_id: BrowserSessionId::new(&b).unwrap(),
+                            lease_generation: LeaseGeneration::from_u64(1),
+                            attachment_generation: None,
+                            document_generation: None,
+                            tab_id: 55,
+                            resume_credential: Some(c.clone()),
+                        },
+                    });
+                    write_frame_async(
+                        &mut stream,
+                        &Envelope::Response(ResponseEnvelope {
+                            v: 1,
+                            id: req.id,
+                            body: ResponseBody::Ok {
+                                result: Box::new(out),
+                            },
+                        }),
+                        MAX_IPC_FRAME_BYTES,
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn resume_timeout_preserves_credentials_and_falls_back_after_two_failures() {
+    let cred = "a".repeat(64);
+    let profile_id = ProfileId::new("prof_rfb").unwrap();
+    let prof_gen1 = make_profile_gen("prof_rfb", "bsess_rfb", "inst_rfb1", 1, 5001, None);
+    let prof_gen2 = make_profile_gen("prof_rfb", "bsess_rfb", "inst_rfb2", 2, 5002, None);
+
+    let backend = Arc::new(FallibleMockBackend::new(vec![prof_gen1]));
+    seed_resume_credential(
+        &backend,
+        "inst_rfb1",
+        "prof_rfb",
+        "bsess_rfb",
+        "sess_rfb",
+        &cred,
+    )
+    .await;
+    backend
+        .set_handler("inst_rfb2", |mut stream| async move {
+            while let Ok(Some(Envelope::Request(req))) =
+                read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+            {
+                let env = status_ok_envelope(req.id, "prof_rfb", "bsess_rfb", 2);
+                write_frame_async(&mut stream, &env, MAX_IPC_FRAME_BYTES)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+
+    let pool = Arc::new(ClientPool::new(
+        Arc::clone(&backend) as Arc<dyn ProfileBackend>
+    ));
+
+    // Seed credential on gen 1.
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserTabClaim(agy_protocol::TabClaimInput {
+            tab_id: 55,
+            takeover: None,
+            reason: None,
+        }),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pool.resume_claim_count(&profile_id).await, 1);
+
+    // Switch to gen 2 where credential-bearing handshakes fail with Timeout.
+    *backend.profiles.lock().await = vec![prof_gen2];
+    backend
+        .set_handshake_hook(|claims, timeout| async move {
+            if !claims.is_empty() {
+                assert!(
+                    timeout >= Duration::from_secs(10),
+                    "credential-bearing handshake must use >= 10s timeout, got {timeout:?}"
+                );
+                return Err(ProtocolError::new(
+                    ErrorCode::Timeout,
+                    "simulated resume timeout",
+                    false,
+                    Outcome::NotStarted,
+                ));
+            }
+            Ok(Vec::new())
+        })
+        .await;
+
+    // Failure #1: returns Timeout, preserves ResumeStore credential.
+    let err1 = pool
+        .call_command(
+            None,
+            None,
+            CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err1.code, ErrorCode::Timeout);
+    assert_eq!(pool.resume_claim_count(&profile_id).await, 1);
+
+    // Failure #2: still presents credential, returns Timeout, preserves ResumeStore credential.
+    let err2 = pool
+        .call_command(
+            None,
+            None,
+            CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err2.code, ErrorCode::Timeout);
+    assert_eq!(pool.resume_claim_count(&profile_id).await, 1);
+
+    // Attempt #3: falls back to empty claims so browser_status succeeds without wiping store.
+    let ok = pool
+        .call_command(
+            None,
+            None,
+            CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(ok.is_ok(), "fallback empty-claims connect must succeed");
+    assert_eq!(
+        pool.resume_claim_count(&profile_id).await,
+        1,
+        "fallback must keep stored resume credentials intact"
+    );
+
+    let claims_log = backend.seen_claims.lock().await;
+    assert_eq!(claims_log.len(), 4);
+    assert!(claims_log[0].is_empty());
+    assert_eq!(claims_log[1].len(), 1);
+    assert_eq!(claims_log[1][0].resume_credential, cred);
+    assert_eq!(claims_log[2].len(), 1);
+    assert_eq!(claims_log[2][0].resume_credential, cred);
+    assert!(claims_log[3].is_empty());
+}
+
+#[tokio::test]
+async fn credential_bearing_detached_handshake_survives_short_caller_deadline() {
+    let cred1 = "1".repeat(64);
+    let cred2 = "2".repeat(64);
+    let prof_gen1 = make_profile_gen("prof_det", "bsess_det", "inst_det1", 1, 6001, None);
+    let prof_gen2 = make_profile_gen("prof_det", "bsess_det", "inst_det2", 2, 6002, None);
+    let prof_gen3 = make_profile_gen("prof_det", "bsess_det", "inst_det3", 3, 6003, None);
+
+    let backend = Arc::new(FallibleMockBackend::new(vec![prof_gen1]));
+    seed_resume_credential(
+        &backend,
+        "inst_det1",
+        "prof_det",
+        "bsess_det",
+        "sess_det",
+        &cred1,
+    )
+    .await;
+    for (inst, host_gen) in [("inst_det2", 2u64), ("inst_det3", 3u64)] {
+        backend
+            .set_handler(inst, move |mut stream| async move {
+                while let Ok(Some(Envelope::Request(req))) =
+                    read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+                {
+                    let env = status_ok_envelope(req.id, "prof_det", "bsess_det", host_gen);
+                    write_frame_async(&mut stream, &env, MAX_IPC_FRAME_BYTES)
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+    }
+
+    let pool = Arc::new(ClientPool::new(
+        Arc::clone(&backend) as Arc<dyn ProfileBackend>
+    ));
+
+    // Seed cred1 on gen 1.
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserTabClaim(agy_protocol::TabClaimInput {
+            tab_id: 55,
+            takeover: None,
+            reason: None,
+        }),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    // Gen 2 handshake takes 700ms (> 500ms caller deadline) and rotates cred1 -> cred2.
+    *backend.profiles.lock().await = vec![prof_gen2];
+    let cred2_hook = cred2.clone();
+    let hs_finished = Arc::new(Notify::new());
+    let hs_finished_tx = Arc::clone(&hs_finished);
+    backend
+        .set_handshake_hook(move |claims, timeout| {
+            let cred2_hook = cred2_hook.clone();
+            let hs_finished_tx = Arc::clone(&hs_finished_tx);
+            async move {
+                if !claims.is_empty() {
+                    assert!(
+                        timeout >= Duration::from_secs(10),
+                        "expected >= 10s credential handshake timeout, got {timeout:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    hs_finished_tx.notify_waiters();
+                    return Ok(vec![ResumedSessionInfo {
+                        session: SessionHandle::new("sess_det").unwrap(),
+                        lease_generation: LeaseGeneration::from_u64(2),
+                        resume_credential: cred2_hook,
+                    }]);
+                }
+                Ok(Vec::new())
+            }
+        })
+        .await;
+
+    let caller_err = pool
+        .call_command_with_deadline(
+            None,
+            None,
+            CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+            500,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(caller_err.code, ErrorCode::Timeout);
+
+    // Wait for the detached credential-bearing handshake to finish rotating & registering conn.
+    tokio::time::timeout(Duration::from_secs(2), hs_finished.notified())
+        .await
+        .expect("detached handshake should complete despite 500ms caller deadline");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Next call reuses the pooled gen-2 connection without spawning another handshake.
+    let gen2_ok = pool
+        .call_command(
+            None,
+            None,
+            CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(gen2_ok.is_ok());
+    assert_eq!(backend.connect_count.load(Ordering::SeqCst), 2);
+
+    // Reconnect on gen 3 must present rotated cred2 (proving atomic commit succeeded).
+    backend
+        .set_handshake_hook(|_claims, _timeout| async { Ok(Vec::new()) })
+        .await;
+    *backend.profiles.lock().await = vec![prof_gen3];
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let claims_log = backend.seen_claims.lock().await;
+    assert_eq!(claims_log.len(), 3);
+    assert_eq!(claims_log[1][0].resume_credential, cred1);
+    assert_eq!(claims_log[2][0].resume_credential, cred2);
+}

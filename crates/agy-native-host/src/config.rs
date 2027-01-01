@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Default timeout for waiting on extension `resume_sessions_response`.
-pub const DEFAULT_RESUME_TIMEOUT_MS: u64 = 2_000;
+pub const DEFAULT_RESUME_TIMEOUT_MS: u64 = 5_000;
 
 /// Default timeout for the initial extension `hello` handshake on `stdin`.
 pub const DEFAULT_NMH_HANDSHAKE_TIMEOUT_MS: u64 = 5_000;

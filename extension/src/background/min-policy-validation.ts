@@ -48,6 +48,9 @@ export function cloneLease(record: LeaseRecord): LeaseRecord {
   if (record.attachmentGeneration !== undefined) {
     copy.attachmentGeneration = record.attachmentGeneration;
   }
+  if (record.previousResumeCredential !== undefined) {
+    copy.previousResumeCredential = record.previousResumeCredential;
+  }
   if (record.frozenAtMs !== undefined) {
     copy.frozenAtMs = record.frozenAtMs;
   }
@@ -89,8 +92,13 @@ function hasValidOptionalLeaseFields(r: Record<string, unknown>): boolean {
     r.attachmentGeneration === undefined ||
     (typeof r.attachmentGeneration === "string" &&
       U64_DECIMAL_PATTERN.test(r.attachmentGeneration));
+  const validPrevCredential =
+    r.previousResumeCredential === undefined ||
+    (typeof r.previousResumeCredential === "string" &&
+      RESUME_CREDENTIAL_PATTERN.test(r.previousResumeCredential));
   return (
     validAttachment &&
+    validPrevCredential &&
     isOptionalFiniteNumber(r.frozenAtMs) &&
     isOptionalFiniteNumber(r.graceExpiresAtMs)
   );

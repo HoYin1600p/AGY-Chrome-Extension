@@ -574,7 +574,7 @@ async fn resume_sessions_relay_succeeds_and_times_out_cleanly() {
     let (_stream_ok, hs_ok) = client_ok.await.unwrap();
     assert_eq!(hs_ok.resumed_sessions, vec![rotated]);
 
-    // 2. Timeout relay returns empty resumedSessions cleanly.
+    // 2. Timeout relay aborts handshake before hello_ack rather than returning empty resumedSessions.
     let claim2 = ResumeCredentialClaim {
         session: SessionHandle::new("sess_handle_2").unwrap(),
         resume_credential: hex64(0xcc),
@@ -585,7 +585,7 @@ async fn resume_sessions_relay_succeeds_and_times_out_cleanly() {
         let mut s = IpcStream::connect(&ipc_addr, Some(std::process::id()))
             .await
             .unwrap();
-        let hs = perform_client_handshake(
+        perform_client_handshake(
             &mut s,
             &secret,
             "resume-timeout-client",
@@ -594,8 +594,6 @@ async fn resume_sessions_relay_succeeds_and_times_out_cleanly() {
             vec![claim2],
         )
         .await
-        .unwrap();
-        (s, hs)
     });
 
     // Consume the request at the extension side, then intentionally do not reply.
@@ -604,14 +602,234 @@ async fn resume_sessions_relay_succeeds_and_times_out_cleanly() {
         other => panic!("expected second resume_sessions_request, got {other:?}"),
     };
 
-    let (_stream_timeout, hs_timeout) =
-        tokio::time::timeout(Duration::from_secs(2), client_timeout)
+    let timeout_res = tokio::time::timeout(Duration::from_secs(2), client_timeout)
+        .await
+        .expect("resume timeout client hung")
+        .unwrap();
+    let timeout_err = timeout_res.expect_err("resume timeout must abort handshake");
+    assert!(
+        matches!(timeout_err, agy_ipc::IpcError::Disconnected(_)),
+        "expected Disconnected after aborted handshake, got {timeout_err:?}"
+    );
+    match host.recv_at_ext().await {
+        Envelope::ClientDisconnected(disc) => {
+            assert_eq!(disc.client_session_id, "cs-resume-timeout");
+            assert!(
+                disc.reason.contains("timed out"),
+                "expected timeout reason, got {:?}",
+                disc.reason
+            );
+        }
+        other => panic!("expected client_disconnected after resume timeout, got {other:?}"),
+    }
+
+    // 3. Explicit empty rejection (`resumed: []`) still succeeds as a completed handshake.
+    let claim3 = ResumeCredentialClaim {
+        session: SessionHandle::new("sess_handle_3").unwrap(),
+        resume_credential: hex64(0xdd),
+    };
+    let ipc_addr = host.ready.ipc_address.clone();
+    let secret = host.descriptor.auth_secret.clone();
+    let client_reject = tokio::spawn(async move {
+        let mut s = IpcStream::connect(&ipc_addr, Some(std::process::id()))
             .await
-            .expect("resume timeout client hung")
             .unwrap();
-    assert!(hs_timeout.resumed_sessions.is_empty());
+        let hs = perform_client_handshake(
+            &mut s,
+            &secret,
+            "resume-reject-client",
+            "0.1.0",
+            "cs-resume-reject",
+            vec![claim3],
+        )
+        .await
+        .unwrap();
+        (s, hs)
+    });
+
+    let reject_req = match host.recv_at_ext().await {
+        Envelope::ResumeSessionsRequest(req) => req,
+        other => panic!("expected third resume_sessions_request, got {other:?}"),
+    };
+    host.send_from_ext(&Envelope::ResumeSessionsResponse(
+        ResumeSessionsResponseEnvelope {
+            v: PROTOCOL_VERSION_MAX,
+            id: reject_req.id,
+            connection_id: reject_req.connection_id,
+            resumed: Vec::new(),
+        },
+    ));
+
+    let (_stream_reject, hs_reject) = tokio::time::timeout(Duration::from_secs(2), client_reject)
+        .await
+        .expect("resume explicit reject client hung")
+        .unwrap();
+    assert!(hs_reject.resumed_sessions.is_empty());
 
     host.finish().await;
+}
+
+#[tokio::test]
+async fn resume_relay_distinguishes_all_error_and_empty_paths() {
+    use agy_ipc::IpcError;
+    use agy_native_host::broker::{create_broker_ingress, run_broker_loop};
+
+    let claim = || {
+        vec![ResumeCredentialClaim {
+            session: SessionHandle::new("sess_err_paths").unwrap(),
+            resume_credential: hex64(0xef),
+        }]
+    };
+
+    // 1. Empty claims -> Ok([]), even after shutdown is cancelled.
+    let channels_empty = create_broker_ingress::<tokio::io::DuplexStream>(80);
+    channels_empty.shutdown.cancel();
+    let empty_res = channels_empty
+        .ingress
+        .relay_resume(ConnectionId::generate(), "cs-empty".to_owned(), Vec::new())
+        .await;
+    assert_eq!(empty_res.unwrap(), Vec::new());
+
+    // 2. Shutdown before send -> Err(Disconnected).
+    let shut_err = channels_empty
+        .ingress
+        .relay_resume(ConnectionId::generate(), "cs-shut".to_owned(), claim())
+        .await
+        .unwrap_err();
+    assert!(matches!(shut_err, IpcError::Disconnected(_)));
+
+    // 3. Dropped resume_rx (resume_tx.send failure) -> Err(Disconnected).
+    let channels_drop_rx = create_broker_ingress::<tokio::io::DuplexStream>(80);
+    drop(channels_drop_rx.resume_rx);
+    let send_err = channels_drop_rx
+        .ingress
+        .relay_resume(ConnectionId::generate(), "cs-drop-rx".to_owned(), claim())
+        .await
+        .unwrap_err();
+    assert!(matches!(send_err, IpcError::Disconnected(_)));
+
+    // 4. Dropped outer reply sender -> Err(Disconnected).
+    let mut channels_drop_reply = create_broker_ingress::<tokio::io::DuplexStream>(80);
+    let ingress_drop_reply = channels_drop_reply.ingress.clone();
+    let responder = tokio::spawn(async move {
+        let req = channels_drop_reply.resume_rx.recv().await.unwrap();
+        drop(req.reply);
+    });
+    let reply_err = ingress_drop_reply
+        .relay_resume(
+            ConnectionId::generate(),
+            "cs-drop-reply".to_owned(),
+            claim(),
+        )
+        .await
+        .unwrap_err();
+    responder.await.unwrap();
+    assert!(matches!(reply_err, IpcError::Disconnected(_)));
+
+    // 5. Outer timeout (receiver keeps reply alive without answering) -> Err(Timeout).
+    let mut channels_outer_to = create_broker_ingress::<tokio::io::DuplexStream>(60);
+    let ingress_outer_to = channels_outer_to.ingress.clone();
+    let holder = tokio::spawn(async move {
+        let _req = channels_outer_to.resume_rx.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(180)).await;
+    });
+    let outer_err = ingress_outer_to
+        .relay_resume(ConnectionId::generate(), "cs-outer-to".to_owned(), claim())
+        .await
+        .unwrap_err();
+    assert!(matches!(outer_err, IpcError::Timeout(_)));
+    holder.await.unwrap();
+
+    // 6. Inner NMH send failure + inner timeout + dropped correlation via run_broker_loop.
+    let (nmh_tx, nmh_rx) = tokio::sync::mpsc::channel(8);
+    let (nmh_writer, writer_handle) = agy_native_host::nmh_io::spawn_nmh_writer(Vec::<u8>::new());
+    let channels_loop = create_broker_ingress::<tokio::io::DuplexStream>(80);
+    let ingress_loop = channels_loop.ingress.clone();
+    let shutdown_loop = channels_loop.shutdown.clone();
+    let config = NativeHostConfig {
+        resume_timeout_ms: 60,
+        shutdown_budget_ms: 500,
+        ..NativeHostConfig::default()
+    };
+    let hgen = HostGeneration::from_u64(1);
+    let prof = ProfileId::new("prof_resume_err").unwrap();
+    let writer_for_loop = nmh_writer.clone();
+    let broker_task = tokio::spawn(async move {
+        run_broker_loop(
+            &config,
+            &hgen,
+            &prof,
+            nmh_rx,
+            writer_for_loop,
+            channels_loop,
+            || {},
+        )
+        .await
+    });
+
+    // 6a. Inner timeout (no extension reply).
+    let inner_to_err = ingress_loop
+        .relay_resume(ConnectionId::generate(), "cs-inner-to".to_owned(), claim())
+        .await
+        .unwrap_err();
+    assert!(matches!(inner_to_err, IpcError::Timeout(_)));
+
+    // 6b. NMH send_control failure (closed writer).
+    nmh_writer.close();
+    let nmh_err = ingress_loop
+        .relay_resume(ConnectionId::generate(), "cs-nmh-err".to_owned(), claim())
+        .await
+        .unwrap_err();
+    assert!(matches!(nmh_err, IpcError::Disconnected(_)));
+
+    // 6c. Shutdown cleans up loop and writer.
+    let _ = nmh_tx.send(agy_native_host::nmh_io::NmhInbound::Eof).await;
+    shutdown_loop.cancel();
+    let _ = broker_task.await.unwrap();
+    writer_handle.join().unwrap();
+
+    // 7. Dropped inner correlation channel (broker drains correlations on shutdown mid-relay).
+    let (nmh_tx2, nmh_rx2) = tokio::sync::mpsc::channel(8);
+    let (nmh_writer2, writer_handle2) = agy_native_host::nmh_io::spawn_nmh_writer(Vec::<u8>::new());
+    let channels_corr = create_broker_ingress::<tokio::io::DuplexStream>(500);
+    let ingress_corr = channels_corr.ingress.clone();
+    let shutdown_corr = channels_corr.shutdown.clone();
+    let config_corr = NativeHostConfig {
+        resume_timeout_ms: 500,
+        shutdown_budget_ms: 500,
+        ..NativeHostConfig::default()
+    };
+    let hgen2 = HostGeneration::from_u64(1);
+    let prof2 = ProfileId::new("prof_resume_corr").unwrap();
+    let writer_for_corr = nmh_writer2.clone();
+    let broker_task2 = tokio::spawn(async move {
+        run_broker_loop(
+            &config_corr,
+            &hgen2,
+            &prof2,
+            nmh_rx2,
+            writer_for_corr,
+            channels_corr,
+            || {},
+        )
+        .await
+    });
+    let relay_fut = tokio::spawn({
+        let ingress_corr = ingress_corr.clone();
+        async move {
+            ingress_corr
+                .relay_resume(ConnectionId::generate(), "cs-corr-drop".to_owned(), claim())
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let _ = nmh_tx2.send(agy_native_host::nmh_io::NmhInbound::Eof).await;
+    shutdown_corr.cancel();
+    let corr_err = relay_fut.await.unwrap().unwrap_err();
+    assert!(matches!(corr_err, IpcError::Disconnected(_)));
+    let _ = broker_task2.await.unwrap();
+    nmh_writer2.close();
+    writer_handle2.join().unwrap();
 }
 
 #[tokio::test]

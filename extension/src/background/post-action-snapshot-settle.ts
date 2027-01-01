@@ -34,7 +34,7 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
   const safeMax = clampFiniteMs(maxSettleMs, 0);
   return `(function() {
   return new Promise(function(resolve) {
-    var MAX_SHADOW_ROOTS = 512;
+    var MAX_SHADOW_ROOTS = 1024;
     var MAX_SCAN_NODES = 50000;
     var MAX_DISCOVERY_MS = 20;
     var MAX_BATCH_SCAN_NODES = 256;
@@ -145,6 +145,17 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
         }
       } catch (_err2) {}
       return false;
+    }
+    function hasOpenShadowModal(el) {
+      if (!el || el.nodeType !== 1) return false;
+      var sr = null;
+      try { sr = el.shadowRoot || null; } catch (_err) { return false; }
+      if (!sr || typeof sr.querySelector !== "function") return false;
+      try {
+        return Boolean(sr.querySelector(MODAL_SELECTOR));
+      } catch (_err2) {
+        return false;
+      }
     }
     function isInModalContext(node) {
       var cur = node;
@@ -289,6 +300,55 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
             }
           }
         } catch (_err) {}
+      }
+      if (!done && !state.hitNodeCap && !state.hitTimeCap) {
+        var seenShadowModalHosts = new WeakSet();
+        var shadowModalHosts = [];
+        if (typeof document.querySelectorAll === "function") {
+          try {
+            var openEls = document.querySelectorAll("[open]");
+            if (openEls && typeof openEls.length === "number") {
+              for (var oe = 0; oe < openEls.length; oe++) {
+                var openEl = openEls[oe];
+                if (openEl && openEl.nodeType === 1 && !seenShadowModalHosts.has(openEl) && hasOpenShadowModal(openEl)) {
+                  seenShadowModalHosts.add(openEl);
+                  shadowModalHosts.push(openEl);
+                }
+              }
+            }
+          } catch (_errOpen) {}
+        }
+        var bodyForShadowModals = document.body;
+        if (bodyForShadowModals) {
+          var bmChildren = bodyForShadowModals.children;
+          if (!bmChildren || typeof bmChildren.length !== "number") {
+            bmChildren = bodyForShadowModals.childNodes;
+          }
+          if (bmChildren && typeof bmChildren.length === "number") {
+            for (var bm = bmChildren.length - 1; bm >= 0; bm--) {
+              var bmChild = bmChildren[bm];
+              if (bmChild && bmChild.nodeType === 1 && !seenShadowModalHosts.has(bmChild) && hasOpenShadowModal(bmChild)) {
+                seenShadowModalHosts.add(bmChild);
+                shadowModalHosts.push(bmChild);
+              }
+            }
+          }
+        }
+        if (shadowModalHosts.length > MAX_MODAL_CANDIDATES) {
+          modalTruncated = true;
+        }
+        var smLimit = shadowModalHosts.length < MAX_MODAL_CANDIDATES ? shadowModalHosts.length : MAX_MODAL_CANDIDATES;
+        for (var sm = 0; sm < smLimit; sm++) {
+          if (done) break;
+          if (state.hitNodeCap || state.hitTimeCap) {
+            nodeOverflow = true;
+            break;
+          }
+          scanSubtree(shadowModalHosts[sm], 0, true, state);
+        }
+        if (state.hitModalNodeCap) {
+          nodeOverflow = true;
+        }
       }
       var body = document.body;
       if (body && !done && !state.hitNodeCap && !state.hitTimeCap) {

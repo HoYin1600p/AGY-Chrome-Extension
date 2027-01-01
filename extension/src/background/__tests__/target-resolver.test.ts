@@ -16119,8 +16119,7 @@ describe("TargetResolver", () => {
     expect(redactCalls).toBeGreaterThanOrEqual(2);
     expect(fb.visibleRefs.map((r) => r.backendNodeId)).toContain(9902);
     const fbIds = fb.visibleRefs.map((r) => r.backendNodeId);
-    expect(fbIds).toContain(9904);
-    expect(fbIds).not.toContain(9903);
+    expect(fbIds.filter((id) => id === 9903 || id === 9904)).toEqual([9904]);
     resolver.dispose();
   });
 
@@ -16406,6 +16405,708 @@ describe("TargetResolver", () => {
     expect(fb.snapshot.content.content).toContain('heading "Title"');
     expect(fb.visibleRefs.map((r) => r.backendNodeId)).toContain(9903);
     expect(fb.visibleRefs.map((r) => r.backendNodeId)).not.toContain(9904);
+    resolver.dispose();
+  });
+
+  it("Slice C: recovers slotted Colab MD-DIALOG#sessions-dialog content behind >64 background shadow buttons", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const bgHosts = Array.from({ length: 70 }, (_, i) => ({
+      nodeId: 2000 + i * 10,
+      nodeType: 1,
+      nodeName: "COLAB-CELL-HOST",
+      shadowRoots: [
+        {
+          nodeId: 2001 + i * 10,
+          nodeType: 11,
+          shadowRootType: "open",
+          children: [
+            {
+              nodeId: 2002 + i * 10,
+              backendNodeId: 12000 + i,
+              nodeType: 1,
+              nodeName: "BUTTON",
+              attributes: ["aria-label", `Run cell ${i}`],
+            },
+          ],
+        },
+      ],
+    }));
+
+    const trashBtn = {
+      nodeId: 5050,
+      backendNodeId: 15050,
+      nodeType: 1,
+      nodeName: "BUTTON",
+      children: [{ nodeId: 5051, nodeType: 3, nodeValue: "delete" }],
+    };
+    const mdIconBtn = {
+      nodeId: 5040,
+      backendNodeId: 15040,
+      nodeType: 1,
+      nodeName: "MD-ICON-BUTTON",
+      attributes: ["aria-label", "Terminate session"],
+      shadowRoots: [
+        {
+          nodeId: 5041,
+          nodeType: 11,
+          shadowRootType: "open",
+          children: [trashBtn],
+        },
+      ],
+    };
+    const sessionRow = {
+      nodeId: 5030,
+      backendNodeId: 15030,
+      nodeType: 1,
+      nodeName: "TR",
+      attributes: ["role", "row"],
+      children: [
+        {
+          nodeId: 5031,
+          backendNodeId: 15031,
+          nodeType: 1,
+          nodeName: "TD",
+          attributes: ["role", "cell"],
+          children: [{ nodeId: 5032, nodeType: 3, nodeValue: "Last execution" }],
+        },
+        {
+          nodeId: 5033,
+          backendNodeId: 15033,
+          nodeType: 1,
+          nodeName: "TD",
+          children: [mdIconBtn],
+        },
+      ],
+    };
+    const sessionsDialog = {
+      nodeId: 5020,
+      backendNodeId: 15020,
+      nodeType: 1,
+      nodeName: "COLAB-SESSIONS-DIALOG",
+      shadowRoots: [
+        {
+          nodeId: 5021,
+          nodeType: 11,
+          shadowRootType: "open",
+          children: [sessionRow],
+        },
+      ],
+    };
+    const contentForm = {
+      nodeId: 5010,
+      backendNodeId: 15010,
+      nodeType: 1,
+      nodeName: "FORM",
+      attributes: ["slot", "content"],
+      children: [sessionsDialog],
+    };
+    const innerDialog = {
+      nodeId: 5005,
+      backendNodeId: 15005,
+      nodeType: 1,
+      nodeName: "DIALOG",
+      attributes: ["open", ""],
+      children: [
+        {
+          nodeId: 5006,
+          nodeType: 1,
+          nodeName: "SLOT",
+          attributes: ["name", "content"],
+        },
+      ],
+    };
+    const mdDialog = {
+      nodeId: 5000,
+      backendNodeId: 15000,
+      nodeType: 1,
+      nodeName: "MD-DIALOG",
+      attributes: ["id", "sessions-dialog", "open", ""],
+      shadowRoots: [
+        {
+          nodeId: 5001,
+          nodeType: 11,
+          shadowRootType: "open",
+          children: [innerDialog],
+        },
+      ],
+      children: [contentForm],
+    };
+
+    let nextObj = 1;
+    const objToBackend = new Map<string, number>();
+    const fake = createFakeCdpPort((_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/colab` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/colab`, title: "Colab" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [...bgHosts, mdDialog],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "root", role: { value: "RootWebArea" }, name: { value: "Colab" } },
+          ],
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { content: [10, 10, 50, 10, 50, 30, 10, 30], width: 40, height: 20 } };
+      }
+      if (method === "DOM.resolveNode") {
+        const oid = `obj-${nextObj++}`;
+        objToBackend.set(oid, Number(params?.backendNodeId ?? 0));
+        return { object: { objectId: oid } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        const bId = objToBackend.get(String(params?.objectId ?? "")) ?? 0;
+        return { result: { type: "object", value: { visible: bId >= 15000 } } };
+      }
+      if (method === "Runtime.releaseObject") {
+        return {};
+      }
+      return {};
+    });
+    const resolver = new TargetResolver({
+      debuggerTransport: fake.port,
+      policy,
+    });
+    const res = await resolver.captureSnapshot(1501, "1", {
+      compact: true,
+      interactiveOnly: true,
+    });
+    expect(res.visibleRefs.map((r) => r.backendNodeId)).toContain(15050);
+    expect(res.snapshot.content.content).toContain("Terminate session");
+    expect(res.snapshot.content.content).toContain("Last execution");
+    resolver.dispose();
+  });
+
+  it("Slice C: blocks closed <md-dialog> slotted content from stealing probe budget or modal priority, exempts <dialog popover>, forwards nested/duplicate slots, and resets across frame boundaries", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const closedSlottedBtns = Array.from({ length: 70 }, (_, i) => ({
+      nodeId: 6100 + i,
+      backendNodeId: 16100 + i,
+      nodeType: 1,
+      nodeName: "BUTTON",
+      attributes: ["slot", "content", "aria-label", `Hidden closed ${i}`],
+    }));
+    const closedMdDialog = {
+      nodeId: 6000,
+      backendNodeId: 16000,
+      nodeType: 1,
+      nodeName: "MD-DIALOG",
+      shadowRoots: [
+        {
+          nodeId: 6001,
+          nodeType: 11,
+          shadowRootType: "open",
+          children: [
+            {
+              nodeId: 6002,
+              backendNodeId: 16002,
+              nodeType: 1,
+              nodeName: "DIALOG",
+              children: [{ nodeId: 6003, nodeType: 1, nodeName: "SLOT", attributes: ["name", "content"] }],
+            },
+          ],
+        },
+      ],
+      children: closedSlottedBtns,
+    };
+    const popoverDialog = {
+      nodeId: 6200,
+      backendNodeId: 16200,
+      nodeType: 1,
+      nodeName: "DIALOG",
+      attributes: ["popover", "auto"],
+      shadowRoots: [
+        {
+          nodeId: 6201,
+          nodeType: 11,
+          shadowRootType: "open",
+          children: [
+            {
+              nodeId: 6202,
+              backendNodeId: 16202,
+              nodeType: 1,
+              nodeName: "BUTTON",
+              attributes: ["aria-label", "Popover Action"],
+            },
+          ],
+        },
+      ],
+    };
+    // Duplicate slot names: only first slot owns lightChild; second slot must not leak modal state.
+    const dupLight = {
+      nodeId: 6300,
+      backendNodeId: 16300,
+      nodeType: 1,
+      nodeName: "DIV",
+      attributes: ["slot", "dup"],
+      children: [
+        { nodeId: 6301, backendNodeId: 16301, nodeType: 1, nodeName: "BUTTON", attributes: ["aria-label", "Dup Hidden Btn"] },
+      ],
+    };
+    const dupHost = {
+      nodeId: 6310,
+      nodeType: 1,
+      nodeName: "DUP-HOST",
+      shadowRoots: [
+        {
+          nodeId: 6311,
+          nodeType: 11,
+          shadowRootType: "open",
+          children: [
+            {
+              nodeId: 6312,
+              nodeType: 1,
+              nodeName: "DIALOG",
+              children: [{ nodeId: 6313, nodeType: 1, nodeName: "SLOT", attributes: ["name", "dup"] }],
+            },
+            {
+              nodeId: 6314,
+              nodeType: 1,
+              nodeName: "DIALOG",
+              attributes: ["open", ""],
+              children: [{ nodeId: 6315, nodeType: 1, nodeName: "SLOT", attributes: ["name", "dup"] }],
+            },
+          ],
+        },
+      ],
+      children: [dupLight],
+    };
+    // Nested forwarded slot inside open dialog -> outer light button inherits modal priority.
+    const fwdLightBtn = {
+      nodeId: 6400,
+      backendNodeId: 16400,
+      nodeType: 1,
+      nodeName: "BUTTON",
+      attributes: ["aria-label", "Forwarded Modal Btn"],
+    };
+    const innerModalWrap = {
+      nodeId: 6410,
+      nodeType: 1,
+      nodeName: "INNER-MODAL",
+      shadowRoots: [
+        {
+          nodeId: 6411,
+          nodeType: 11,
+          shadowRootType: "open",
+          children: [
+            {
+              nodeId: 6412,
+              nodeType: 1,
+              nodeName: "DIALOG",
+              attributes: ["open", ""],
+              children: [{ nodeId: 6413, nodeType: 1, nodeName: "SLOT" }],
+            },
+          ],
+        },
+      ],
+      children: [{ nodeId: 6414, nodeType: 1, nodeName: "SLOT" }],
+    };
+    const outerFwdHost = {
+      nodeId: 6420,
+      nodeType: 1,
+      nodeName: "OUTER-FWD",
+      shadowRoots: [
+        {
+          nodeId: 6421,
+          nodeType: 11,
+          shadowRootType: "open",
+          children: [innerModalWrap],
+        },
+      ],
+      children: [fwdLightBtn],
+    };
+    // Child iframe boundary must reset modal/slot state cleanly.
+    const childIframe = {
+      nodeId: 6500,
+      nodeType: 1,
+      nodeName: "IFRAME",
+      frameId: "child-f",
+      contentDocument: {
+        nodeId: 6501,
+        nodeType: 9,
+        nodeName: "#document",
+        children: [
+          {
+            nodeId: 6502,
+            backendNodeId: 16502,
+            nodeType: 1,
+            nodeName: "BUTTON",
+            attributes: ["aria-label", "Child Frame Button"],
+          },
+        ],
+      },
+    };
+    const openDialogWithIframe = {
+      nodeId: 6490,
+      backendNodeId: 16490,
+      nodeType: 1,
+      nodeName: "DIALOG",
+      attributes: ["open", ""],
+      children: [childIframe],
+    };
+
+    const probedBackendIds: number[] = [];
+    const fake = createFakeCdpPort((_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return {
+          frameTree: {
+            frame: { id: "root", url: `${ORIGIN_A}/slots` },
+            childFrames: [{ frame: { id: "child-f", parentId: "root", url: `${ORIGIN_A}/child` } }],
+          },
+        };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/slots`, title: "Slots" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [closedMdDialog, popoverDialog, dupHost, outerFwdHost, openDialogWithIframe],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        if (params?.frameId === "child-f") {
+          return {
+            nodes: [
+              { nodeId: "cr", role: { value: "RootWebArea" }, frameId: "child-f", childIds: ["cb"] },
+              { nodeId: "cb", role: { value: "button" }, name: { value: "Child Frame Button" }, backendDOMNodeId: 16502, frameId: "child-f" },
+            ],
+          };
+        }
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, frameId: "root", childIds: ["cd"] },
+            { nodeId: "cd", role: { value: "dialog" }, name: { value: "Closed AX Dialog" }, backendDOMNodeId: 16002, frameId: "root" },
+          ],
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        probedBackendIds.push(Number(params?.backendNodeId ?? 0));
+        return { model: { content: [1, 1, 20, 1, 20, 20, 1, 20], width: 19, height: 19 } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-ok" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "object", value: { visible: true } } };
+      }
+      if (method === "Runtime.releaseObject") {
+        return {};
+      }
+      return {};
+    });
+    const resolver = new TargetResolver({
+      debuggerTransport: fake.port,
+      policy,
+    });
+    const res = await resolver.captureSnapshot(1502, "1", {
+      compact: true,
+      includeHidden: false,
+      interactiveOnly: true,
+    });
+    // Closed slotted buttons must NOT consume box probe budget.
+    expect(probedBackendIds.some((id) => id >= 16100 && id < 16170)).toBe(false);
+    // Duplicate slot claimed by closed dialog must not leak to later open dialog.
+    expect(res.visibleRefs.map((r) => r.backendNodeId)).not.toContain(16301);
+    // <dialog popover> is exempted from closed-dialog hiding (not auto-hidden).
+    expect(res.visibleRefs.map((r) => r.backendNodeId)).toContain(16202);
+    // Child frame button captured cleanly.
+    expect(res.visibleRefs.map((r) => r.backendNodeId)).toContain(16502);
+    // Closed AX dialog must NOT elevate modal header even when includeHidden: true.
+    const hiddenRes = await resolver.captureSnapshot(1502, "1", {
+      compact: true,
+      includeHidden: true,
+      interactiveOnly: true,
+    });
+    expect(hiddenRes.snapshot.content.content).not.toContain("Closed AX Dialog");
+    resolver.dispose();
+  });
+
+  it("Slice C: never suppresses *-BUTTON host whose inner <button> has non-interactive role='heading' (primary AX, fallback AX, DOM recovery)", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    let expandRedactor = false;
+    let redactCalls = 0;
+    const hostNode = {
+      nodeId: 7000,
+      backendNodeId: 17000,
+      nodeType: 1,
+      nodeName: "MD-ICON-BUTTON",
+      attributes: ["aria-label", "Heading Host"],
+      shadowRoots: [
+        {
+          nodeId: 7001,
+          nodeType: 11,
+          shadowRootType: "open",
+          children: [
+            {
+              nodeId: 7002,
+              backendNodeId: 17002,
+              nodeType: 1,
+              nodeName: "BUTTON",
+              attributes: ["role", "heading"],
+              children: [{ nodeId: 7003, nodeType: 3, nodeValue: "Section" }],
+            },
+          ],
+        },
+      ],
+    };
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/nonint` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/nonint`, title: "NonInt" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return { root: { nodeId: 1, nodeType: 9, nodeName: "#document", children: [hostNode] } };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        if (expandRedactor && redactCalls === -1) return { nodes: [] };
+        return {
+          nodes: [
+            { nodeId: "r", role: { value: "RootWebArea" }, childIds: ["h", "inner"] },
+            { nodeId: "h", role: { value: "button" }, name: { value: "Heading Host" }, backendDOMNodeId: 17000 },
+            { nodeId: "inner", role: { value: "heading" }, name: { value: "Section" }, backendDOMNodeId: 17002 },
+          ],
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { content: [1, 1, 20, 1, 20, 20, 1, 20], width: 19, height: 19 } };
+      }
+      if (method === "DOM.resolveNode") return { object: { objectId: "obj-1" } };
+      if (method === "Runtime.callFunctionOn") return { result: { type: "object", value: { visible: true } } };
+      if (method === "Runtime.releaseObject") return {};
+      return {};
+    });
+    const resolver = new TargetResolver({
+      debuggerTransport: fake.port,
+      policy,
+      redactor: {
+        redactUrl: (u) => u,
+        redactText: (t) => t,
+        redactUntrusted: (w) => {
+          redactCalls += 1;
+          if (expandRedactor && redactCalls === 1) {
+            return { ...w, content: `${w.content} ${"Z".repeat(500)}` };
+          }
+          return w;
+        },
+      },
+    });
+    // Primary AX retains host 17000.
+    const primary = await resolver.captureSnapshot(1503, "1", { compact: true });
+    expect(primary.visibleRefs.map((r) => r.backendNodeId)).toContain(17000);
+
+    // Fallback AX retains host 17000.
+    expandRedactor = true;
+    redactCalls = 0;
+    const fb = await resolver.captureSnapshot(1503, "1", {
+      compact: true,
+      maxSerializedContentBytes: 260,
+      inlineFallbackInteractive: true,
+    });
+    expect(fb.visibleRefs.map((r) => r.backendNodeId)).toContain(17000);
+    resolver.dispose();
+
+    // DOM recovery path (AX omits host 17000) still recovers host 17000.
+    const policyDom = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fakeDom = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/nonint-dom` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/nonint-dom`, title: "NonIntDom" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 8000,
+                nodeType: 1,
+                nodeName: "WRAPPER",
+                shadowRoots: [
+                  {
+                    nodeId: 8001,
+                    nodeType: 11,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        ...hostNode,
+                        attributes: ["role", "button", "aria-label", "Recovered Heading Host"],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return { nodes: [{ nodeId: "r", role: { value: "RootWebArea" } }] };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { content: [1, 1, 20, 1, 20, 20, 1, 20], width: 19, height: 19 } };
+      }
+      if (method === "DOM.resolveNode") return { object: { objectId: "obj-2" } };
+      if (method === "Runtime.callFunctionOn") return { result: { type: "object", value: { visible: true } } };
+      if (method === "Runtime.releaseObject") return {};
+      return {};
+    });
+    const domResolver = new TargetResolver({
+      debuggerTransport: fakeDom.port,
+      policy: policyDom,
+    });
+    const domRes = await domResolver.captureSnapshot(1504, "1", {
+      compact: true,
+      interactiveOnly: true,
+    });
+    expect(domRes.visibleRefs.map((r) => r.backendNodeId)).toContain(17000);
+    domResolver.dispose();
+  });
+
+  it("Slice C: COLAB-STATUS-BAR survives fallback truncation behind 150 cells without crowding Group 1 modals, ignores unnamed region, and keeps modal-contained status as modal", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const cellNodes = Array.from({ length: 150 }, (_, i) => ({
+      nodeId: `cell-${i}`,
+      role: { value: "button" },
+      name: { value: `Run cell ${i}` },
+      backendDOMNodeId: 18000 + i,
+    }));
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/status` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/status`, title: "Status" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 9000,
+                backendNodeId: 19000,
+                nodeType: 1,
+                nodeName: "COLAB-STATUS-BAR",
+                attributes: ["role", "region", "aria-label", "Runtime status bar"],
+              },
+              {
+                nodeId: 9010,
+                backendNodeId: 19010,
+                nodeType: 1,
+                nodeName: "DIV",
+                attributes: ["role", "region"],
+              },
+              {
+                nodeId: 9020,
+                backendNodeId: 19020,
+                nodeType: 1,
+                nodeName: "DIALOG",
+                attributes: ["open", ""],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              nodeId: "r",
+              role: { value: "RootWebArea" },
+              childIds: [...cellNodes.map((c) => c.nodeId), "unnamed-region", "status-bar", "dlg"],
+            },
+            ...cellNodes,
+            {
+              nodeId: "unnamed-region",
+              role: { value: "region" },
+              backendDOMNodeId: 19010,
+              childIds: ["unnamed-txt"],
+            },
+            { nodeId: "unnamed-txt", role: { value: "StaticText" }, name: { value: "UnnamedNoise" } },
+            {
+              nodeId: "status-bar",
+              role: { value: "region" },
+              name: { value: "Runtime status bar" },
+              backendDOMNodeId: 19000,
+              childIds: ["status-txt", "status-btn"],
+            },
+            { nodeId: "status-txt", role: { value: "StaticText" }, name: { value: "Connected to T4" } },
+            {
+              nodeId: "status-btn",
+              role: { value: "button" },
+              name: { value: "Reconnect" },
+              backendDOMNodeId: 19001,
+            },
+            {
+              nodeId: "dlg",
+              role: { value: "dialog" },
+              name: { value: "Active Modal" },
+              backendDOMNodeId: 19020,
+              childIds: ["dlg-status"],
+            },
+            {
+              nodeId: "dlg-status",
+              role: { value: "status" },
+              name: { value: "ModalStatus" },
+              childIds: ["dlg-btn"],
+            },
+            {
+              nodeId: "dlg-btn",
+              role: { value: "button" },
+              name: { value: "Confirm Modal" },
+              backendDOMNodeId: 19021,
+            },
+          ],
+        };
+      }
+      return {};
+    });
+    const resolver = new TargetResolver({
+      debuggerTransport: fake.port,
+      policy,
+    });
+    const res = await resolver.captureSnapshot(1505, "1", {
+      compact: true,
+      maxSerializedContentBytes: 500,
+      inlineFallbackInteractive: true,
+    });
+    const text = res.snapshot.content.content;
+    // Group 1 modal content must appear first and survive.
+    expect(text).toContain('dialog "Active Modal"');
+    expect(text).toContain('button "Confirm Modal"');
+    // Status bar survives truncation ahead of 150 ordinary cells.
+    expect(text).toContain("Runtime status bar");
+    expect(text).toContain("Connected to T4");
+    expect(text).toContain("Reconnect");
+    // Unnamed region noise is ignored.
+    expect(text).not.toContain("UnnamedNoise");
+    // Modal-contained status stays inside Group 1 ahead of external status bar.
+    expect(text.indexOf("Confirm Modal")).toBeLessThan(text.indexOf("Runtime status bar"));
     resolver.dispose();
   });
 });

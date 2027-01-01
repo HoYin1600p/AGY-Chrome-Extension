@@ -70,9 +70,13 @@ import {
   type AxPruneNodeLike,
   LAYOUT_TABLE_ROLES,
   MODAL_ROLES,
+  STATUS_PRIORITY_MAX_BYTES,
+  STATUS_PRIORITY_MAX_NODES,
+  STATUS_PRIORITY_MAX_TEXT_LINES,
   capTextPreservingMasks,
   createModalContextBudget,
   isDecorativeBulletSubtree,
+  isStatusLandmark,
   shouldPruneRedundantTextSubtree,
 } from "./snapshot-ax-prune.js";
 import {
@@ -99,6 +103,8 @@ import {
   findIconButtonHostTarget,
   firstNonEmptyTrimmed,
   hasOwnButtonLabel,
+  isActiveModalDomElement,
+  isClosedDialogElement,
   isCustomButtonHostWithInnerButton,
   orderShadowCandidates,
   parseShadowProbeResult,
@@ -393,6 +399,7 @@ interface IndexedDomNode {
   inHiddenSubtree: boolean;
   inOverlay?: boolean;
   inModalSubtree?: boolean;
+  inStatusSubtree?: boolean;
   hostLabel?: string;
   depth: number;
   node: CdpDomNode;
@@ -3911,6 +3918,16 @@ export class TargetResolver implements ActionTargetResolverPort {
       }
     }
 
+    interface SlotPropagationFlags {
+      hidden: WeakSet<CdpDomNode>;
+      modal: WeakSet<CdpDomNode>;
+      status: WeakSet<CdpDomNode>;
+    }
+    const createSlotFlags = (): SlotPropagationFlags => ({
+      hidden: new WeakSet<CdpDomNode>(),
+      modal: new WeakSet<CdpDomNode>(),
+      status: new WeakSet<CdpDomNode>(),
+    });
     const hostLabelByNode = collectShadowMetadata ? new Map<CdpDomNode, string>() : undefined;
     const rootScopeInfo = collectShadowMetadata ? buildShadowScopeInfo(docRes.root) : undefined;
     const walk = (
@@ -3920,7 +3937,9 @@ export class TargetResolver implements ActionTargetResolverPort {
       inHiddenSubtree: boolean,
       inSensitiveSubtree: boolean,
       inModalSubtree: boolean,
+      inStatusSubtree: boolean,
       depth: number,
+      slotFlags: SlotPropagationFlags,
       scopeNodesById?: ReadonlyMap<string, CdpDomNode>,
       excludedLabelIds?: ReadonlySet<string>,
       hostLightChildren?: ReadonlyArray<CdpDomNode>,
@@ -3950,15 +3969,38 @@ export class TargetResolver implements ActionTargetResolverPort {
         return;
       }
 
-      const nextHiddenSubtree = inHiddenSubtree || isElementHiddenByAttrs(attrs);
+      const nextHiddenSubtree =
+        inHiddenSubtree ||
+        slotFlags.hidden.has(node) ||
+        isElementHiddenByAttrs(attrs) ||
+        isClosedDialogElement(tag, attrs);
       const isOverlay = isOverlayElement(nodeName, attrs);
       const nextSensitiveSubtree = inSensitiveSubtree || isSensitiveInputAttrs(nodeName, attrs);
       const attrRole = collectShadowMetadata ? (attrs.role ?? "").trim().toLowerCase() : "";
       const nextModalSubtree =
         collectShadowMetadata &&
+        !nextHiddenSubtree &&
         (inModalSubtree ||
-          (tag === "DIALOG" && "open" in attrs) ||
-          MODAL_ROLES.has(attrRole));
+          slotFlags.modal.has(node) ||
+          isActiveModalDomElement(tag, attrRole, attrs, nextHiddenSubtree));
+      const statusLabel = collectShadowMetadata
+        ? firstNonEmptyTrimmed(attrs["aria-label"], attrs.title)
+        : "";
+      const nextStatusSubtree =
+        collectShadowMetadata &&
+        !nextHiddenSubtree &&
+        !nextModalSubtree &&
+        (inStatusSubtree || slotFlags.status.has(node) || isStatusLandmark(attrRole, statusLabel));
+      if (tag === "SLOT" && slotOwnershipMap) {
+        const assigned = slotOwnershipMap.get(node);
+        if (assigned) {
+          for (const lightChild of assigned) {
+            if (nextHiddenSubtree) slotFlags.hidden.add(lightChild);
+            else if (nextModalSubtree) slotFlags.modal.add(lightChild);
+            else if (nextStatusSubtree) slotFlags.status.add(lightChild);
+          }
+        }
+      }
       let hostLabel: string | undefined;
       if (collectShadowMetadata && hostLabelByNode && !isOverlay && !nextSensitiveSubtree) {
         const inheritedHostLabel = hostLabelByNode.get(node);
@@ -3989,6 +4031,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         inHiddenSubtree: nextHiddenSubtree,
         ...(isOverlay ? { inOverlay: true } : {}),
         ...(nextModalSubtree ? { inModalSubtree: true } : {}),
+        ...(nextStatusSubtree ? { inStatusSubtree: true } : {}),
         ...(hostLabel ? { hostLabel } : {}),
         depth,
         node,
@@ -4033,7 +4076,9 @@ export class TargetResolver implements ActionTargetResolverPort {
                 nextHiddenSubtree,
                 nextSensitiveSubtree,
                 nextModalSubtree,
+                nextStatusSubtree,
                 depth + 1,
+                slotFlags,
                 innerScopeInfo?.byId,
                 innerScopeInfo?.excludedIds,
                 innerHostLight,
@@ -4060,7 +4105,9 @@ export class TargetResolver implements ActionTargetResolverPort {
             nextHiddenSubtree,
             nextSensitiveSubtree,
             false,
+            false,
             depth + 1,
+            createSlotFlags(),
             undefined,
             childScopeInfo?.excludedIds,
           );
@@ -4076,7 +4123,9 @@ export class TargetResolver implements ActionTargetResolverPort {
             nextHiddenSubtree,
             nextSensitiveSubtree,
             nextModalSubtree,
+            nextStatusSubtree,
             depth + 1,
+            slotFlags,
             scopeNodesById,
             excludedLabelIds,
             hostLightChildren,
@@ -4093,7 +4142,9 @@ export class TargetResolver implements ActionTargetResolverPort {
       false,
       false,
       false,
+      false,
       0,
+      createSlotFlags(),
       undefined,
       rootScopeInfo?.excludedIds,
     );
@@ -4930,6 +4981,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         isNode: boolean;
         ref?: string;
         priorityTier?: 1 | 2 | 3 | 4;
+        statusPriority?: boolean;
       }> = [];
       let refsMeta: SnapshotRefMeta[] = [];
       let visibleRefs: ElementRefEntry[] = [];
@@ -5131,7 +5183,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           typeof innerButton.backendNodeId === "number" ? innerButton.backendNodeId : null;
         if (innerBackendId === null) return false;
         return (
-          shadowCache.axCoveredBackendIds.has(innerBackendId) &&
+          shadowCache.axInteractiveBackendIds.has(innerBackendId) &&
           !shadowCache.forbiddenBackendIds.has(innerBackendId)
         );
       };
@@ -5228,6 +5280,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         isNonRefReadable: boolean;
         assignShadowRef: boolean;
         shadowTier: 1 | 2 | 3 | 4;
+        statusPriority: boolean;
       }
       const prepareShadowCandidate = (
         shadowNode: IndexedDomNode,
@@ -5238,11 +5291,18 @@ export class TargetResolver implements ActionTargetResolverPort {
         }
         const role = inferRoleFromDom(shadowNode.nodeName, shadowNode.attributes);
         if (!role) return null;
-        const isNonRefReadable = shouldEmitNonRefShadowRole(
-          role,
-          shadowNode.inModalSubtree === true,
-          effectiveInteractiveOnly,
-        );
+        const statusPriority =
+          shadowNode.inModalSubtree !== true && shadowNode.inStatusSubtree === true;
+        const isStatusContextLine =
+          effectiveInteractiveOnly &&
+          statusPriority &&
+          (role === "heading" || role === "status");
+        const isNonRefReadable =
+          shouldEmitNonRefShadowRole(
+            role,
+            shadowNode.inModalSubtree === true,
+            effectiveInteractiveOnly,
+          ) || isStatusContextLine;
         const isStructuralTableRole =
           role === "row" || role === "cell" || role === "columnheader";
         const sensitive = isSensitiveInputAttrs(shadowNode.nodeName, shadowNode.attributes);
@@ -5284,7 +5344,9 @@ export class TargetResolver implements ActionTargetResolverPort {
         if (isNonRefReadable && name === "") return null;
 
         const isModalContextLine =
-          effectiveInteractiveOnly && isNonRefReadable && shadowNode.inModalSubtree === true;
+          effectiveInteractiveOnly &&
+          isNonRefReadable &&
+          (shadowNode.inModalSubtree === true || isStatusContextLine);
         let displayName = name;
         let labelTruncated = false;
         const effectiveLabelCap = isModalContextLine
@@ -5314,6 +5376,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           isNonRefReadable,
           assignShadowRef,
           shadowTier,
+          statusPriority,
         };
       };
       const formatShadowCandidateLine = (
@@ -5647,19 +5710,24 @@ export class TargetResolver implements ActionTargetResolverPort {
             return;
           }
 
+          const isDomHidden = domMatch?.inHiddenSubtree === true;
           const nextInModalSubtree =
-            inModalSubtree || (!shouldSkipSelf && MODAL_ROLES.has(lowerRole));
+            inModalSubtree ||
+            (!shouldSkipSelf &&
+              !isDomHidden &&
+              (MODAL_ROLES.has(lowerRole) || domMatch?.inModalSubtree === true));
           let nextDepth = depth;
           let childSuppress = suppressCoveredStaticText;
           if (!shouldSkipSelf && inRequestedFrame && !isSkippedCustomButtonHost) {
             const interactive = isInteractiveRole(lowerRole);
             const semantic = isSemanticRefRole(lowerRole, name);
             const assignRef = interactive || (!interactiveOnly && semantic);
-            const isModalHeader = !interactive && MODAL_ROLES.has(lowerRole) && name !== "";
+            const isModalHeader = !interactive && !isDomHidden && MODAL_ROLES.has(lowerRole) && name !== "";
             const isModalContextLine =
               interactiveOnly &&
               !interactive &&
               !isSensitiveNode &&
+              !isDomHidden &&
               (isModalHeader ||
                 (nextInModalSubtree &&
                   (lowerRole === "heading" || role === "StaticText") &&
@@ -6079,6 +6147,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           includeHidden,
           domByBackendId,
           isSensitiveAxNode: resolveSensitiveForCoverage,
+          isInteractiveAxRole: isInteractiveRole,
         });
         if (inlineFallbackInteractive) {
           cachedAxBlocks.push({
@@ -6153,6 +6222,7 @@ export class TargetResolver implements ActionTargetResolverPort {
                 includeHidden,
                 domByBackendId,
                 isSensitiveAxNode: resolveSensitiveForCoverage,
+                isInteractiveAxRole: isInteractiveRole,
               });
             }
             if (inlineFallbackInteractive && childNodes.length > 0) {
@@ -6518,6 +6588,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           isNode: boolean;
           ref?: string;
           priorityTier?: 1 | 2 | 3 | 4;
+          statusPriority?: boolean;
         }> = [];
         const fbRefMap = new Map<string, ElementRefEntry>();
         const fbVisibleRefs: ElementRefEntry[] = [];
@@ -6684,14 +6755,28 @@ export class TargetResolver implements ActionTargetResolverPort {
               return;
             }
 
-            const isModalSelf = !shouldSkipSelf && inRequestedFrame && MODAL_ROLES.has(lowerRole);
-            const isStatusSelf = !shouldSkipSelf && inRequestedFrame && lowerRole === "status";
+            const isDomHidden = domMatch?.inHiddenSubtree === true;
+            const isModalSelf =
+              !shouldSkipSelf &&
+              inRequestedFrame &&
+              !isDomHidden &&
+              (MODAL_ROLES.has(lowerRole) || domMatch?.inModalSubtree === true);
+            const statusName = firstNonEmptyTrimmed(
+              axString(axNode.name),
+              domMatch?.attributes["aria-label"],
+              domMatch?.attributes.title,
+            );
+            const isStatusSelf =
+              !shouldSkipSelf &&
+              inRequestedFrame &&
+              !isDomHidden &&
+              (isStatusLandmark(lowerRole, statusName) || domMatch?.inStatusSubtree === true);
             const nextInModal = inModalSubtree || isModalSelf;
-            const nextInStatus = inStatusSubtree || isStatusSelf;
+            const nextInStatus = !nextInModal && (inStatusSubtree || isStatusSelf);
             const priority = classifyFallbackPriority(
               axNode,
               lowerRole,
-              !shouldSkipSelf && inRequestedFrame,
+              !shouldSkipSelf && inRequestedFrame && !isDomHidden,
               inModalSubtree || inStatusSubtree,
             );
             let nextDepth = depth;
@@ -6730,12 +6815,26 @@ export class TargetResolver implements ActionTargetResolverPort {
                   ? this.redactor.redactText(redactedNameBase)
                   : redactedNameBase;
               const interactive = isInteractiveRole(lowerRole);
-              const isModalHeader = !interactive && MODAL_ROLES.has(lowerRole) && name !== "";
-              const isStatusHeader = !interactive && lowerRole === "status" && name !== "";
+              const isModalHeader = !interactive && !isDomHidden && MODAL_ROLES.has(lowerRole) && name !== "";
+              const isStatusHeader =
+                !interactive &&
+                !isDomHidden &&
+                !nextInModal &&
+                isStatusLandmark(lowerRole, name) &&
+                name !== "";
               const isModalText =
                 !interactive &&
                 !isSensitiveNode &&
+                !isDomHidden &&
                 nextInModal &&
+                (lowerRole === "heading" || role === "StaticText") &&
+                name !== "";
+              const isStatusText =
+                !interactive &&
+                !isSensitiveNode &&
+                !isDomHidden &&
+                !nextInModal &&
+                nextInStatus &&
                 (lowerRole === "heading" || role === "StaticText") &&
                 name !== "";
               const isSuppressedStatic =
@@ -6747,11 +6846,11 @@ export class TargetResolver implements ActionTargetResolverPort {
               }
 
               const isModalContext = isModalHeader || isModalText;
-              const includeCandidate = interactive || isModalContext || isStatusHeader;
+              const includeCandidate = interactive || isModalContext || isStatusHeader || isStatusText;
               if (includeCandidate) {
                 let displayName = name;
                 let labelTruncated = false;
-                if (isModalContext && displayName !== "") {
+                if ((isModalContext || isStatusHeader || isStatusText) && displayName !== "") {
                   const ctxCap =
                     maxLabelChars !== null
                       ? Math.min(maxLabelChars, modalContextBudget.maxCharsPerLine)
@@ -7006,6 +7105,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             isNode: true,
             ...(allocatedRef !== null ? { ref: allocatedRef } : {}),
             priorityTier: c.tier,
+            ...(c.isStatusPriority ? { statusPriority: true } : {}),
           });
           fbContentBytes += plan.totalExtraBytes;
           fbLastEmittedFrameId = c.frameId;
@@ -7037,6 +7137,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           subOrder: number;
         }
         const pendingModalShadow: PendingShadowFb[] = [];
+        const pendingStatusShadow: PendingShadowFb[] = [];
         const pendingRestShadow: PendingShadowFb[] = [];
         const shadowSubOrderByFrame = new Map<string, number>();
         for (const shadowSession of cachedShadowSessions) {
@@ -7090,6 +7191,8 @@ export class TargetResolver implements ActionTargetResolverPort {
             };
             if (prepared.shadowTier <= 3) {
               pendingModalShadow.push(pending);
+            } else if (prepared.statusPriority) {
+              pendingStatusShadow.push(pending);
             } else {
               pendingRestShadow.push(pending);
             }
@@ -7215,7 +7318,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             assignRef: prepared.assignShadowRef,
             interactive: prepared.interactive,
             isModalContext: prepared.shadowTier === 3,
-            isStatusPriority: false,
+            isStatusPriority: prepared.statusPriority,
             isFocusedPriority: false,
             isSensitiveNode: prepared.sensitive,
             labelTruncated: prepared.labelTruncated,
@@ -7369,21 +7472,86 @@ export class TargetResolver implements ActionTargetResolverPort {
         if (admissionNodeExhausted) fbNodeBudgetExhausted = true;
         if (admissionByteExhausted) fbByteBudgetExhausted = true;
 
-        // Group 2 (Tier 4): priority (status / focused non-modal) first, then remaining AX interactive, then non-modal shadow.
+        // Group 2 (Tier 4): bounded status (AX + shadow, shared caps) & focused non-modal first,
+        // then remaining AX interactive, then non-modal shadow.
+        const statusBudget = { nodesUsed: 0, textLinesUsed: 0, bytesUsed: 0 };
+        const statusLineBytes = (c: FallbackCandidate): number =>
+          computeLineExtraBytes(
+            fbLines.length > 0,
+            formatCandidateLine(c, state.nextRefNum),
+            useJsonEscaping,
+            doubleEscapeBudget,
+          );
+        const fitsStatusBudget = (c: FallbackCandidate, extraBytes: number): boolean => {
+          if (statusBudget.nodesUsed >= STATUS_PRIORITY_MAX_NODES) return false;
+          if (!c.interactive && statusBudget.textLinesUsed >= STATUS_PRIORITY_MAX_TEXT_LINES) {
+            return false;
+          }
+          return statusBudget.bytesUsed + extraBytes <= STATUS_PRIORITY_MAX_BYTES;
+        };
+        const emitBoundedStatus = async (
+          c: FallbackCandidate,
+          demoteList: FallbackCandidate[],
+        ): Promise<boolean> => {
+          const extra = statusLineBytes(c);
+          if (!fitsStatusBudget(c, extra)) {
+            if (c.interactive) demoteList.push({ ...c, isStatusPriority: false });
+            return false;
+          }
+          const emitted = await emitCandidate(c);
+          if (emitted) {
+            statusBudget.nodesUsed += 1;
+            if (!c.interactive) statusBudget.textLinesUsed += 1;
+            statusBudget.bytesUsed += extra;
+          }
+          return emitted;
+        };
         if (!fbNodeBudgetExhausted) {
           const g2Priority = group2Candidates.filter((c) => c.isStatusPriority || c.isFocusedPriority);
           const g2Rest = group2Candidates.filter((c) => !c.isStatusPriority && !c.isFocusedPriority);
+          const overflowStatusAx: FallbackCandidate[] = [];
+          const overflowStatusShadow: FallbackCandidate[] = [];
           for (const c of g2Priority) {
-            await emitCandidate(c);
+            if (c.isStatusPriority) {
+              await emitBoundedStatus(c, overflowStatusAx);
+            } else {
+              await emitCandidate(c);
+            }
             if (fbNodeBudgetExhausted) break;
           }
+          if (!fbNodeBudgetExhausted && !fbByteBudgetExhausted) {
+            for (const pending of pendingStatusShadow) {
+              if (fbNodeCount >= maxNodes) {
+                fbNodeBudgetExhausted = true;
+                shadowIncomplete = true;
+                break;
+              }
+              const resolved = await resolvePendingShadowCandidate(pending);
+              if (resolved === "budget_stop") break;
+              if (!resolved) continue;
+              const emitted = await emitBoundedStatus(resolved, overflowStatusShadow);
+              if (!emitted && (fbNodeBudgetExhausted || fbByteBudgetExhausted)) {
+                shadowIncomplete = true;
+                break;
+              }
+            }
+          } else if (pendingStatusShadow.length > 0) {
+            shadowIncomplete = true;
+          }
           if (!fbNodeBudgetExhausted) {
-            for (const c of g2Rest) {
+            for (const c of [...overflowStatusAx, ...g2Rest]) {
               await emitCandidate(c);
               if (fbNodeBudgetExhausted) break;
             }
           }
           if (!fbNodeBudgetExhausted && !fbByteBudgetExhausted) {
+            for (const c of overflowStatusShadow) {
+              const emitted = await emitCandidate(c);
+              if (!emitted && (fbNodeBudgetExhausted || fbByteBudgetExhausted)) {
+                shadowIncomplete = true;
+                break;
+              }
+            }
             for (const pending of pendingRestShadow) {
               if (fbNodeCount >= maxNodes) {
                 fbNodeBudgetExhausted = true;
@@ -7399,10 +7567,10 @@ export class TargetResolver implements ActionTargetResolverPort {
                 break;
               }
             }
-          } else if (pendingRestShadow.length > 0) {
+          } else if (pendingRestShadow.length > 0 || overflowStatusShadow.length > 0) {
             shadowIncomplete = true;
           }
-        } else if (pendingRestShadow.length > 0) {
+        } else if (pendingStatusShadow.length > 0 || pendingRestShadow.length > 0) {
           shadowIncomplete = true;
         }
 
@@ -7543,6 +7711,7 @@ export class TargetResolver implements ActionTargetResolverPort {
           isNode: boolean;
           ref?: string;
           priorityTier?: 1 | 2 | 3 | 4;
+          statusPriority?: boolean;
         }>,
       ): Array<{
         frameId: string;
@@ -7550,6 +7719,7 @@ export class TargetResolver implements ActionTargetResolverPort {
         isNode: boolean;
         ref?: string;
         priorityTier?: 1 | 2 | 3 | 4;
+        statusPriority?: boolean;
       }> => {
         const result: Array<(typeof items)[number]> = [];
         for (let idx = items.length - 1; idx >= 0; idx -= 1) {
@@ -7604,7 +7774,11 @@ export class TargetResolver implements ActionTargetResolverPort {
           let kept = baseLines;
           const dropOrder = [
             (item: (typeof baseLines)[number]) =>
-              item.isNode && (item.priorityTier === undefined || item.priorityTier === 4),
+              item.isNode &&
+              (item.priorityTier === undefined ||
+                (item.priorityTier === 4 && item.statusPriority !== true)),
+            (item: (typeof baseLines)[number]) =>
+              item.isNode && item.priorityTier === 4 && item.statusPriority === true,
             (item: (typeof baseLines)[number]) => item.isNode && item.priorityTier === 3,
             (item: (typeof baseLines)[number]) => item.isNode && item.priorityTier === 2,
             (item: (typeof baseLines)[number]) => item.isNode && item.priorityTier === 1,

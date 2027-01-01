@@ -2851,7 +2851,7 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     expect(expr).not.toMatch(/(?<![A-Za-z0-9_$.])import\s*\(/);
     expect(expr).not.toMatch(/(?<![A-Za-z0-9_$.])eval\s*\(/);
     expect(expr).not.toMatch(/\bnew\s+Function\s*\(/);
-    expect(expr).toContain("MAX_SHADOW_ROOTS = 512");
+    expect(expr).toContain("MAX_SHADOW_ROOTS = 1024");
     expect(expr).toContain("MAX_SCAN_NODES = 50000");
     expect(expr).toContain("MAX_DISCOVERY_MS = 20");
     expect(expr).toContain("MAX_BATCH_SCAN_NODES = 256");
@@ -2929,6 +2929,35 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     expect(h.observers[0]!.disconnectCount).toBe(1);
   });
 
+  it("filters [open] shadow modal hosts before MAX_MODAL_CANDIDATES so <details open> never sets modalTruncated", async () => {
+    const expr = await extractSettleExpression(50, 300);
+    const dom = createFakeDom();
+    const openDetails: FakeElement[] = [];
+    for (let i = 0; i < 40; i++) {
+      const det = makeFakeElement("details", { open: "" });
+      dom.body.appendChild(det);
+      openDetails.push(det);
+    }
+    const modalHost = makeFakeElement("md-dialog", { open: "" });
+    const modalSr = modalHost.attachShadow() as FakeShadowRoot & {
+      querySelector?: (sel: string) => FakeElement | null;
+    };
+    const innerDialog = makeFakeElement("dialog", { open: "" });
+    modalSr.appendChild(innerDialog);
+    modalSr.querySelector = (sel: string) => (sel.includes("dialog[open]") ? innerDialog : null);
+    dom.body.appendChild(modalHost);
+
+    const origQsa = dom.document.querySelectorAll.bind(dom.document);
+    dom.document.querySelectorAll = (selector: string) =>
+      selector === "[open]" ? [...openDetails, modalHost] : origQsa(selector);
+
+    const h = runSettleExpression(expr, dom);
+    expect(h.observers[0]!.observedTargets).toContain(modalSr);
+    await h.advanceBy(50);
+    expect(await h.promise).toEqual({ settled: true });
+    expect(h.observers[0]!.disconnectCount).toBe(1);
+  });
+
   it("attaches dynamically mounted open shadow roots from addedNodes", async () => {
     const expr = await extractSettleExpression(100, 500);
     const dom = createFakeDom();
@@ -2955,6 +2984,35 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     await h.advanceBy(20);
     expect(resolved).toEqual({ settled: true });
     expect(h.observers).toHaveLength(1);
+    expect(h.observers[0]!.disconnectCount).toBe(1);
+  });
+
+  it("filters [open] shadow modal hosts before MAX_MODAL_CANDIDATES so <details open> never sets modalTruncated", async () => {
+    const expr = await extractSettleExpression(50, 300);
+    const dom = createFakeDom();
+    const openDetails: FakeElement[] = [];
+    for (let i = 0; i < 40; i++) {
+      const det = makeFakeElement("details", { open: "" });
+      dom.body.appendChild(det);
+      openDetails.push(det);
+    }
+    const modalHost = makeFakeElement("md-dialog", { open: "" });
+    const modalSr = modalHost.attachShadow() as FakeShadowRoot & {
+      querySelector?: (sel: string) => FakeElement | null;
+    };
+    const innerDialog = makeFakeElement("dialog", { open: "" });
+    modalSr.appendChild(innerDialog);
+    modalSr.querySelector = (sel: string) => (sel.includes("dialog[open]") ? innerDialog : null);
+    dom.body.appendChild(modalHost);
+
+    const origQsa = dom.document.querySelectorAll.bind(dom.document);
+    dom.document.querySelectorAll = (selector: string) =>
+      selector === "[open]" ? [...openDetails, modalHost] : origQsa(selector);
+
+    const h = runSettleExpression(expr, dom);
+    expect(h.observers[0]!.observedTargets).toContain(modalSr);
+    await h.advanceBy(50);
+    expect(await h.promise).toEqual({ settled: true });
     expect(h.observers[0]!.disconnectCount).toBe(1);
   });
 
@@ -3044,10 +3102,10 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     expect(resolved2).toEqual({ settled: true });
   });
 
-  it("reports settled: true for >64 quiet open shadow roots (70) and exact capacity 512", async () => {
+  it("reports settled: true for >64 quiet open shadow roots (70) and exact capacity 1024", async () => {
     const expr = await extractSettleExpression(50, 300);
 
-    for (const count of [70, 512]) {
+    for (const count of [70, 1024]) {
       const dom = createFakeDom();
       for (let i = 0; i < count; i++) {
         const host = makeFakeElement("div");
@@ -3058,8 +3116,8 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
       const shadowObs = h.observers[0]!.observedTargets.filter((t) => t.nodeType === 11);
       expect(shadowObs).toHaveLength(count);
 
-      // Re-adding an already observed host at exact 512 must NOT trigger rootOverflow.
-      if (count === 512) {
+      // Re-adding an already observed host at exact 1024 must NOT trigger rootOverflow.
+      if (count === 1024) {
         h.emitOn(dom.documentElement, [
           { type: "childList", target: dom.body, addedNodes: [dom.body.children[0]!], removedNodes: [] },
         ]);
@@ -3073,22 +3131,22 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     }
   });
 
-  it("reports settled: false on 513th distinct shadow root, >32 modal candidates, modal node overflow, and depth >12", async () => {
+  it("reports settled: false on 1025th distinct shadow root, >32 modal candidates, modal node overflow, and depth >12", async () => {
     const expr = await extractSettleExpression(50, 300);
 
-    // 513 distinct shadow roots -> rootOverflow.
-    const dom513 = createFakeDom();
-    for (let i = 0; i < 513; i++) {
+    // 1025 distinct shadow roots -> rootOverflow.
+    const dom1025 = createFakeDom();
+    for (let i = 0; i < 1025; i++) {
       const host = makeFakeElement("div");
       host.attachShadow();
-      dom513.body.appendChild(host);
+      dom1025.body.appendChild(host);
     }
-    const h513 = runSettleExpression(expr, dom513);
-    const shadowObs513 = h513.observers[0]!.observedTargets.filter((t) => t.nodeType === 11);
-    expect(shadowObs513).toHaveLength(512);
-    await h513.advanceBy(50);
-    expect(await h513.promise).toEqual({ settled: false });
-    expect(h513.observers[0]!.disconnectCount).toBe(1);
+    const h1025 = runSettleExpression(expr, dom1025);
+    const shadowObs1025 = h1025.observers[0]!.observedTargets.filter((t) => t.nodeType === 11);
+    expect(shadowObs1025).toHaveLength(1024);
+    await h1025.advanceBy(50);
+    expect(await h1025.promise).toEqual({ settled: false });
+    expect(h1025.observers[0]!.disconnectCount).toBe(1);
 
     // 33 modal candidates -> modalTruncated.
     const domModals = createFakeDom();
@@ -3264,6 +3322,35 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     expect(resolved).toBeUndefined();
     await h.advanceBy(30);
     expect(resolved).toEqual({ settled: true });
+    expect(h.observers[0]!.disconnectCount).toBe(1);
+  });
+
+  it("filters [open] shadow modal hosts before MAX_MODAL_CANDIDATES so <details open> never sets modalTruncated", async () => {
+    const expr = await extractSettleExpression(50, 300);
+    const dom = createFakeDom();
+    const openDetails: FakeElement[] = [];
+    for (let i = 0; i < 40; i++) {
+      const det = makeFakeElement("details", { open: "" });
+      dom.body.appendChild(det);
+      openDetails.push(det);
+    }
+    const modalHost = makeFakeElement("md-dialog", { open: "" });
+    const modalSr = modalHost.attachShadow() as FakeShadowRoot & {
+      querySelector?: (sel: string) => FakeElement | null;
+    };
+    const innerDialog = makeFakeElement("dialog", { open: "" });
+    modalSr.appendChild(innerDialog);
+    modalSr.querySelector = (sel: string) => (sel.includes("dialog[open]") ? innerDialog : null);
+    dom.body.appendChild(modalHost);
+
+    const origQsa = dom.document.querySelectorAll.bind(dom.document);
+    dom.document.querySelectorAll = (selector: string) =>
+      selector === "[open]" ? [...openDetails, modalHost] : origQsa(selector);
+
+    const h = runSettleExpression(expr, dom);
+    expect(h.observers[0]!.observedTargets).toContain(modalSr);
+    await h.advanceBy(50);
+    expect(await h.promise).toEqual({ settled: true });
     expect(h.observers[0]!.disconnectCount).toBe(1);
   });
 

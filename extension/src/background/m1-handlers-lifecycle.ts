@@ -239,6 +239,8 @@ export async function handleClientDisconnectedEnvelope(
   deps: M1SharedDeps,
   env: Extract<Envelope, { kind: "client_disconnected" }>,
 ): Promise<void> {
+  // Retire synchronously before awaiting freezeForDisconnect so queued resume claims fail closed.
+  deps.policy.retireConnection(env.clientSessionId, env.connectionId);
   for (const entry of deps.inFlight.values()) {
     if (
       entry.clientSessionId === env.clientSessionId &&

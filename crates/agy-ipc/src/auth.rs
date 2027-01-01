@@ -355,6 +355,34 @@ where
     F: FnOnce(ConnectionId, String, Vec<ResumeCredentialClaim>) -> Fut,
     Fut: Future<Output = Vec<ResumedSessionInfo>>,
 {
+    perform_server_handshake_fallible(
+        stream,
+        auth_secret,
+        identity,
+        |conn_id, client_session_id, claims| async move {
+            Ok(on_resume(conn_id, client_session_id, claims).await)
+        },
+    )
+    .await
+}
+
+/// Execute the server side of the mutually authenticated IPC handshake with a fallible
+/// resume callback.
+///
+/// When `on_resume` returns `Err(err)`, the handshake is aborted before writing `hello_ack`
+/// and `Err(err)` is returned so transport or timeout failures are never disguised as an
+/// empty `resumedSessions` list.
+pub async fn perform_server_handshake_fallible<S, F, Fut>(
+    stream: &mut S,
+    auth_secret: &str,
+    identity: &ServerIdentity,
+    on_resume: F,
+) -> Result<ServerHandshakeResult, IpcError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(ConnectionId, String, Vec<ResumeCredentialClaim>) -> Fut,
+    Fut: Future<Output = Result<Vec<ResumedSessionInfo>, IpcError>>,
+{
     let _ = decode_secret_bytes(auth_secret)?;
 
     let hello_env: Envelope = read_frame_async(stream, MAX_IPC_FRAME_BYTES)
@@ -462,7 +490,7 @@ where
                 resp.client_session_id.clone(),
                 claims,
             )
-            .await
+            .await?
         }
         _ => Vec::new(),
     };
