@@ -323,7 +323,7 @@ export async function ensurePreviousCredentialPurgedRecord(
     } catch (err) {
       if (
         state.leasesByTab.get(tabId) === record &&
-        record.previousResumeCredential === undefined
+        !("previousResumeCredential" in record)
       ) {
         record.previousResumeCredential = prev;
       }

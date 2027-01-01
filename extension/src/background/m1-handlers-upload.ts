@@ -1,9 +1,11 @@
 import type { CommandName, CommandResponse, Envelope } from "../shared/generated/protocol.js";
+import { sanitizeOutgoingString } from "../shared/metadata.js";
 import { PolicyError, makeProtocolError } from "./min-policy.js";
 import { dispatchBrowserCommand } from "./m1-handlers-dispatch.js";
 import {
   type InFlightRequest,
   type M1SharedDeps,
+  NON_MUTATING_TOOLS,
   type RequestDispatchContext,
   assertOperationAllowedForHandoff,
   assertRequestNotPaused,
@@ -12,8 +14,34 @@ import {
   createAbortError,
   getM4GateForEnvelope,
   inFlightKey,
+  isAbortError,
   normalizeCommandError,
 } from "./m1-handlers-shared.js";
+
+function isSignalAborted(signal: AbortSignal): boolean {
+  return signal.aborted;
+}
+
+async function raceWithAbort(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (isSignalAborted(signal)) {
+    void promise.catch(() => undefined);
+    throw signal.reason ?? createAbortError();
+  }
+  let rejectAbort!: (reason: unknown) => void;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    rejectAbort = reject;
+  });
+  const onAbort = (): void => {
+    void promise.catch(() => undefined);
+    rejectAbort(signal.reason ?? createAbortError());
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    await Promise.race([promise, abortPromise]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
 
 async function awaitPreDispatchLeaseSync(
   deps: M1SharedDeps,
@@ -21,17 +49,20 @@ async function awaitPreDispatchLeaseSync(
   signal: AbortSignal,
 ): Promise<void> {
   await deps.policy.waitForPendingLeaseMutations(signal);
-  if (signal.aborted) {
+  if (isSignalAborted(signal)) {
     throw signal.reason ?? createAbortError();
   }
   if (entry.tabId !== undefined && entry.session && entry.connectionId) {
-    await deps.policy.ensurePreviousCredentialPurged(
-      entry.tabId,
-      entry.session,
-      entry.connectionId,
+    await raceWithAbort(
+      deps.policy.ensurePreviousCredentialPurged(
+        entry.tabId,
+        entry.session,
+        entry.connectionId,
+      ),
+      signal,
     );
   }
-  if (signal.aborted) {
+  if (isSignalAborted(signal)) {
     throw signal.reason ?? createAbortError();
   }
 }
@@ -71,12 +102,60 @@ async function runWithInFlightRequest(
       ? params.deadlineMs
       : deps.navigationTimeoutMs;
   const deadlineAt = deps.now() + deadlineMs;
+  const deadlineAbortReason = createAbortError("Request deadline exceeded.");
   const timer = setTimeout(() => {
-    controller.abort(createAbortError("Request deadline exceeded."));
+    controller.abort(deadlineAbortReason);
   }, deadlineMs);
 
   try {
-    await awaitPreDispatchLeaseSync(deps, params.entry, controller.signal);
+    try {
+      await awaitPreDispatchLeaseSync(deps, params.entry, controller.signal);
+      if (isSignalAborted(controller.signal)) {
+        throw controller.signal.reason ?? createAbortError();
+      }
+      if (deps.now() >= deadlineAt) {
+        throw new PolicyError(
+          makeProtocolError(
+            "TIMEOUT",
+            "Request deadline exceeded.",
+            "not_started",
+            NON_MUTATING_TOOLS.has(params.commandTool),
+          ),
+        );
+      }
+    } catch (err) {
+      if (
+        err instanceof PolicyError ||
+        (typeof err === "object" && err !== null && "protocolError" in err)
+      ) {
+        throw err;
+      }
+      if (isSignalAborted(controller.signal) || isAbortError(err)) {
+        const reason =
+          controller.signal.reason instanceof Error
+            ? controller.signal.reason.message
+            : err instanceof Error && err.message
+              ? err.message
+              : "Request cancelled.";
+        const isTimeout = controller.signal.reason === deadlineAbortReason;
+        throw new PolicyError(
+          makeProtocolError(
+            isTimeout ? "TIMEOUT" : "CANCELLED",
+            sanitizeOutgoingString(reason),
+            "not_started",
+            isTimeout && NON_MUTATING_TOOLS.has(params.commandTool),
+          ),
+        );
+      }
+      throw new PolicyError(
+        makeProtocolError(
+          "INTERNAL_ERROR",
+          sanitizeOutgoingString(err instanceof Error ? err.message : String(err)),
+          "not_started",
+          true,
+        ),
+      );
+    }
     const result = await execute(controller.signal, deadlineAt);
     return {
       v: 1,

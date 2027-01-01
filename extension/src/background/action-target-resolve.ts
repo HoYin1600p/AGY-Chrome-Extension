@@ -178,7 +178,10 @@ async function settleRefBoundingBox(
   let settleIterations = 0;
   const pinnedScope = makeScope(ctx, tabId, attachmentGeneration, pinned);
 
-  while (true) {
+  while (
+    visibilityRetries <= TRANSIENT_VISIBILITY_MAX_RETRIES &&
+    settleIterations < GEOMETRY_SETTLE_MAX_ITERATIONS
+  ) {
     assertPinnedFrameStable(
       resolver,
       tabId,
@@ -197,7 +200,7 @@ async function settleRefBoundingBox(
         attachmentGeneration,
         ctx.signal,
       );
-      const localQuad = boxRes?.model?.border ?? boxRes?.model?.content;
+      const localQuad = boxRes.model?.border ?? boxRes.model?.content;
       localBox = localQuad ? quadToBoundingBox(localQuad) : null;
       if (!localBox || localBox.width <= 0 || localBox.height <= 0) {
         boxUnavailable = true;
@@ -371,6 +374,14 @@ async function settleRefBoundingBox(
       sleepWithAbort(16, ctx.signal),
     );
   }
+  throw new PolicyError(
+    makeProtocolError(
+      "ELEMENT_NOT_VISIBLE",
+      `Element ref "${pinned.ref}" has no visible layout box.`,
+      "not_started",
+      true,
+    ),
+  );
 }
 
 function isPointInsideViewport(

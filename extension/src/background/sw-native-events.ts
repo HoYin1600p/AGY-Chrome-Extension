@@ -349,12 +349,17 @@ export function createM1HandlerCallbacks(deps: {
     },
     getIdentity: () => {
       const id = deps.bridge.getIdentity();
+      const chromeGlobal = (
+        globalThis as {
+          chrome?: { runtime?: { getManifest?: () => { version?: string } } };
+        }
+      ).chrome;
       return {
         profileId: id?.profileId ?? "prof_pending",
         browserSessionId: id?.browserSessionId ?? "bs_pending",
         instanceId: id?.instanceId ?? "inst_pending",
         profileLabel: deps.settingsStore.get().profileLabel ?? null,
-        extensionVersion: chrome.runtime.getManifest?.().version ?? "0.1.8",
+        extensionVersion: chromeGlobal?.runtime?.getManifest?.().version ?? "0.1.8",
       };
     },
     getHostGeneration: () => deps.bridge.getHostGeneration(),

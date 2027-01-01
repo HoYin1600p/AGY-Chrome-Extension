@@ -4518,4 +4518,550 @@ describe("OPT-5 browser_tab_open includeSnapshot", () => {
       ]),
     ).toHaveLength(1);
   });
+
+  it("aborts held pre-dispatch purge at deadline with TIMEOUT/not_started and maps rejected purge to INTERNAL_ERROR/not_started/retryable", async () => {
+    const store = new Map<string, unknown>();
+    let holdNextSet = false;
+    let rejectNextSet = false;
+    let releaseHeldSet: (() => void) | undefined;
+    let heldSetStartedResolve!: () => void;
+    const heldSetStarted = new Promise<void>((resolve) => {
+      heldSetStartedResolve = resolve;
+    });
+    const storage = {
+      async get(keys: string | string[] | null | undefined) {
+        const out: Record<string, unknown> = {};
+        if (typeof keys === "string") {
+          if (store.has(keys)) out[keys] = store.get(keys);
+        } else if (Array.isArray(keys)) {
+          for (const k of keys) {
+            if (store.has(k)) out[k] = store.get(k);
+          }
+        } else {
+          for (const [k, v] of store.entries()) out[k] = v;
+        }
+        return out;
+      },
+      async set(items: Record<string, unknown>) {
+        if (rejectNextSet) {
+          rejectNextSet = false;
+          throw new Error("disk full");
+        }
+        if (holdNextSet) {
+          holdNextSet = false;
+          heldSetStartedResolve();
+          await new Promise<void>((resolve) => {
+            releaseHeldSet = resolve;
+          });
+        }
+        for (const [k, v] of Object.entries(items)) {
+          store.set(k, JSON.parse(JSON.stringify(v)));
+        }
+      },
+    };
+
+    let seq = 1;
+    const randomHex = () => (seq++).toString(16).padStart(64, "0");
+    const policy = new MinPolicy({ storage, ownExtensionId: OWN_EXT_ID, randomHex });
+    const cdp = createFakeCdpPort();
+    const { api: tabsApi, tabs } = createFakeTabsApi();
+    tabs.set(301, {
+      id: 301,
+      index: 0,
+      windowId: 1,
+      highlighted: false,
+      active: false,
+      pinned: false,
+      incognito: false,
+      selected: false,
+      discarded: false,
+      autoDiscardable: true,
+      groupId: -1,
+      frozen: false,
+      lastAccessed: 0,
+      url: "https://example.com/",
+      title: "Example",
+    });
+    const handlers = new M1Handlers({
+      policy,
+      debuggerTransport: cdp,
+      tabsApi,
+      targetResolver: {
+        captureSnapshot: vi.fn(),
+        readText: vi.fn(),
+        getVisibleRefs: vi.fn(() => []),
+        verifyScreenshotFramePolicy: vi.fn(async (tabId: number) => ({
+          attachmentGeneration: cdp.getAttachmentGeneration(tabId) ?? "1",
+        })),
+        hasProtectedFrames: vi.fn(() => false),
+        getProtectedObservationRevision: vi.fn(() => 0),
+        getTabNavRevision: vi.fn(() => 0),
+        getLayoutMetrics: vi.fn(async () => ({
+          devicePixelRatio: 1,
+          viewportWidth: 800,
+          viewportHeight: 600,
+        })),
+        onTabDetached: vi.fn(),
+        onDocumentNavigated: vi.fn(),
+      },
+      getIdentity: () => ({
+        profileId: "prof_1",
+        browserSessionId: "bs_1",
+        instanceId: "inst_1",
+      }),
+    });
+
+    const initial = await policy.createLease({
+      session: "sess_r3_purge",
+      ownerConnectionId: "conn_1",
+      clientSessionId: "cs_1",
+      tabId: 301,
+    });
+    const credA = initial.resumeCredential;
+    await policy.freezeForDisconnect("cs_1", "conn_1", "eof");
+    await policy.resumeClaims("cs_1", "conn_2", [
+      { session: "sess_r3_purge", resumeCredential: credA },
+    ]);
+
+    // (a) Held purge storage.set() past deadline returns TIMEOUT/not_started promptly and never dispatches late.
+    holdNextSet = true;
+    const timeoutStart = Date.now();
+    const timeoutReq = handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "req_r3_timeout",
+      clientSessionId: "cs_1",
+      connectionId: "conn_2",
+      session: "sess_r3_purge",
+      deadlineMs: 50,
+      command: { tool: "browser_screenshot", params: { tabId: 301, format: "png" } },
+    });
+    await heldSetStarted;
+    expect(cdp.attach).not.toHaveBeenCalled();
+
+    const timeoutRes = await timeoutReq;
+    const elapsedMs = Date.now() - timeoutStart;
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(timeoutRes?.kind).toBe("response");
+    if (timeoutRes?.kind === "response") {
+      expect(timeoutRes.body.status).toBe("error");
+      if (timeoutRes.body.status === "error") {
+        expect(timeoutRes.body.error.code).toBe("TIMEOUT");
+        expect(timeoutRes.body.error.outcome).toBe("not_started");
+        expect(timeoutRes.body.error.retryable).toBe(true);
+      }
+    }
+    expect(cdp.attach).not.toHaveBeenCalled();
+
+    // Release storage write later and confirm no late dispatch fires.
+    releaseHeldSet?.();
+    await policy.waitForPendingLeaseMutations();
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(cdp.attach).not.toHaveBeenCalled();
+
+    // (b) Rejected purge write returns INTERNAL_ERROR/not_started/retryable and restores previousResumeCredential.
+    await policy.freezeForDisconnect("cs_1", "conn_2", "eof_2");
+    const credB = policy.getLeaseForTab(301)!.resumeCredential;
+    await policy.resumeClaims("cs_1", "conn_3", [
+      { session: "sess_r3_purge", resumeCredential: credB },
+    ]);
+    expect(policy.getLeaseForTab(301)?.previousResumeCredential).toBe(credB);
+
+    rejectNextSet = true;
+    const rejectRes = await handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "req_r3_reject",
+      clientSessionId: "cs_1",
+      connectionId: "conn_3",
+      session: "sess_r3_purge",
+      deadlineMs: 5_000,
+      command: { tool: "browser_screenshot", params: { tabId: 301, format: "png" } },
+    });
+    expect(rejectRes?.kind).toBe("response");
+    if (rejectRes?.kind === "response") {
+      expect(rejectRes.body.status).toBe("error");
+      if (rejectRes.body.status === "error") {
+        expect(rejectRes.body.error.code).toBe("INTERNAL_ERROR");
+        expect(rejectRes.body.error.outcome).toBe("not_started");
+        expect(rejectRes.body.error.retryable).toBe(true);
+        expect(rejectRes.body.error.message).toContain("disk full");
+      }
+    }
+    expect(cdp.attach).not.toHaveBeenCalled();
+    expect(policy.getLeaseForTab(301)?.previousResumeCredential).toBe(credB);
+
+    const afterRejectReload = new MinPolicy({ storage, ownExtensionId: OWN_EXT_ID, randomHex });
+    await afterRejectReload.load();
+    expect(afterRejectReload.getLeaseForTab(301)?.previousResumeCredential).toBe(credB);
+  });
+
+  it("fails closed with TIMEOUT/not_started when clock passes deadline as pre-dispatch purge resolves before timeout timer fires", async () => {
+    const store = new Map<string, unknown>();
+    let holdNextSet = false;
+    let releaseHeldSet: (() => void) | undefined;
+    let heldSetStartedResolve!: () => void;
+    let heldSetStarted = new Promise<void>((resolve) => {
+      heldSetStartedResolve = resolve;
+    });
+    const storage = {
+      async get(keys: string | string[] | null | undefined) {
+        const out: Record<string, unknown> = {};
+        if (typeof keys === "string") {
+          if (store.has(keys)) out[keys] = store.get(keys);
+        } else if (Array.isArray(keys)) {
+          for (const k of keys) {
+            if (store.has(k)) out[k] = store.get(k);
+          }
+        } else {
+          for (const [k, v] of store.entries()) out[k] = v;
+        }
+        return out;
+      },
+      async set(items: Record<string, unknown>) {
+        if (holdNextSet) {
+          holdNextSet = false;
+          heldSetStartedResolve();
+          await new Promise<void>((resolve) => {
+            releaseHeldSet = resolve;
+          });
+        }
+        for (const [k, v] of Object.entries(items)) {
+          store.set(k, JSON.parse(JSON.stringify(v)));
+        }
+      },
+    };
+
+    let nowMs = 0;
+    let seq = 1;
+    const randomHex = () => (seq++).toString(16).padStart(64, "0");
+    const policy = new MinPolicy({
+      storage,
+      ownExtensionId: OWN_EXT_ID,
+      randomHex,
+      now: () => nowMs,
+    });
+    const cdp = createFakeCdpPort();
+    const { api: tabsApi, tabs } = createFakeTabsApi();
+    tabs.set(302, {
+      id: 302,
+      index: 0,
+      windowId: 1,
+      highlighted: false,
+      active: false,
+      pinned: false,
+      incognito: false,
+      selected: false,
+      discarded: false,
+      autoDiscardable: true,
+      groupId: -1,
+      frozen: false,
+      lastAccessed: 0,
+      url: "https://example.com/",
+      title: "Example",
+    });
+    const captureSnapshot = vi.fn();
+    const handlers = new M1Handlers({
+      policy,
+      debuggerTransport: cdp,
+      tabsApi,
+      targetResolver: {
+        captureSnapshot,
+        readText: vi.fn(),
+        getVisibleRefs: vi.fn(() => []),
+        verifyScreenshotFramePolicy: vi.fn(async (tabId: number) => ({
+          attachmentGeneration: cdp.getAttachmentGeneration(tabId) ?? "1",
+        })),
+        hasProtectedFrames: vi.fn(() => false),
+        getProtectedObservationRevision: vi.fn(() => 0),
+        getTabNavRevision: vi.fn(() => 0),
+        getLayoutMetrics: vi.fn(async () => ({
+          devicePixelRatio: 1,
+          viewportWidth: 800,
+          viewportHeight: 600,
+        })),
+        onTabDetached: vi.fn(),
+        onDocumentNavigated: vi.fn(),
+      },
+      getIdentity: () => ({
+        profileId: "prof_1",
+        browserSessionId: "bs_1",
+        instanceId: "inst_1",
+      }),
+      now: () => nowMs,
+    });
+    const releaseLeaseSpy = vi.spyOn(policy, "releaseTabLease");
+
+    vi.useFakeTimers();
+    try {
+      const initial = await policy.createLease({
+        session: "sess_deadline_purge",
+        ownerConnectionId: "conn_1",
+        clientSessionId: "cs_1",
+        tabId: 302,
+      });
+      await policy.freezeForDisconnect("cs_1", "conn_1", "eof");
+      await policy.resumeClaims("cs_1", "conn_2", [
+        { session: "sess_deadline_purge", resumeCredential: initial.resumeCredential },
+      ]);
+
+      // Mutating command: browser_tab_release -> TIMEOUT, not_started, retryable: false.
+      holdNextSet = true;
+      const releaseReq = handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "req_deadline_release",
+        clientSessionId: "cs_1",
+        connectionId: "conn_2",
+        session: "sess_deadline_purge",
+        deadlineMs: 50,
+        command: { tool: "browser_tab_release", params: { tabId: 302, closeTab: false } },
+      });
+      await heldSetStarted;
+      expect(releaseLeaseSpy).not.toHaveBeenCalled();
+      expect(cdp.attach).not.toHaveBeenCalled();
+
+      // Advance clock past deadlineAt (50) while timer callback has not fired.
+      nowMs = 51;
+      releaseHeldSet?.();
+      const releaseRes = await releaseReq;
+      expect(releaseRes?.kind).toBe("response");
+      if (releaseRes?.kind === "response") {
+        expect(releaseRes.body.status).toBe("error");
+        if (releaseRes.body.status === "error") {
+          expect(releaseRes.body.error.code).toBe("TIMEOUT");
+          expect(releaseRes.body.error.outcome).toBe("not_started");
+          expect(releaseRes.body.error.retryable).toBe(false);
+        }
+      }
+      expect(releaseLeaseSpy).not.toHaveBeenCalled();
+      expect(policy.getLeaseForTab(302)).toBeDefined();
+      expect(cdp.attach).not.toHaveBeenCalled();
+
+      // Non-mutating command: browser_snapshot -> TIMEOUT, not_started, retryable: true.
+      await policy.freezeForDisconnect("cs_1", "conn_2", "eof_2");
+      const credB = policy.getLeaseForTab(302)!.resumeCredential;
+      await policy.resumeClaims("cs_1", "conn_3", [
+        { session: "sess_deadline_purge", resumeCredential: credB },
+      ]);
+
+      heldSetStarted = new Promise<void>((resolve) => {
+        heldSetStartedResolve = resolve;
+      });
+      releaseHeldSet = undefined;
+      holdNextSet = true;
+      const snapshotReq = handlers.handleEnvelope({
+        v: 1,
+        kind: "request",
+        id: "req_deadline_snapshot",
+        clientSessionId: "cs_1",
+        connectionId: "conn_3",
+        session: "sess_deadline_purge",
+        deadlineMs: 50,
+        command: { tool: "browser_snapshot", params: { tabId: 302 } },
+      });
+      await heldSetStarted;
+      expect(cdp.attach).not.toHaveBeenCalled();
+      expect(captureSnapshot).not.toHaveBeenCalled();
+
+      // Advance clock past deadlineAt (51 + 50 = 101) while timer callback has not fired.
+      nowMs = 102;
+      (releaseHeldSet as (() => void) | undefined)?.();
+      const snapshotRes = await snapshotReq;
+      expect(snapshotRes?.kind).toBe("response");
+      if (snapshotRes?.kind === "response") {
+        expect(snapshotRes.body.status).toBe("error");
+        if (snapshotRes.body.status === "error") {
+          expect(snapshotRes.body.error.code).toBe("TIMEOUT");
+          expect(snapshotRes.body.error.outcome).toBe("not_started");
+          expect(snapshotRes.body.error.retryable).toBe(true);
+        }
+      }
+      expect(cdp.attach).not.toHaveBeenCalled();
+      expect(captureSnapshot).not.toHaveBeenCalled();
+    } finally {
+      releaseHeldSet?.();
+      vi.useRealTimers();
+      releaseLeaseSpy.mockRestore();
+    }
+  });
+
+  it("aborts held pre-dispatch purge promptly on external abort signal with CANCELLED/not_started and zero late dispatch", async () => {
+    const store = new Map<string, unknown>();
+    let holdNextSet = false;
+    let releaseHeldSet: (() => void) | undefined;
+    let heldSetStartedResolve!: () => void;
+    let heldSetStarted = new Promise<void>((resolve) => {
+      heldSetStartedResolve = resolve;
+    });
+    const storage = {
+      async get(keys: string | string[] | null | undefined) {
+        const out: Record<string, unknown> = {};
+        if (typeof keys === "string") {
+          if (store.has(keys)) out[keys] = store.get(keys);
+        } else if (Array.isArray(keys)) {
+          for (const k of keys) {
+            if (store.has(k)) out[k] = store.get(k);
+          }
+        } else {
+          for (const [k, v] of store.entries()) out[k] = v;
+        }
+        return out;
+      },
+      async set(items: Record<string, unknown>) {
+        if (holdNextSet) {
+          holdNextSet = false;
+          heldSetStartedResolve();
+          await new Promise<void>((resolve) => {
+            releaseHeldSet = resolve;
+          });
+        }
+        for (const [k, v] of Object.entries(items)) {
+          store.set(k, JSON.parse(JSON.stringify(v)));
+        }
+      },
+    };
+
+    let seq = 1;
+    const randomHex = () => (seq++).toString(16).padStart(64, "0");
+    const policy = new MinPolicy({ storage, ownExtensionId: OWN_EXT_ID, randomHex });
+    const cdp = createFakeCdpPort();
+    const { api: tabsApi, tabs } = createFakeTabsApi();
+    tabs.set(303, {
+      id: 303,
+      index: 0,
+      windowId: 1,
+      highlighted: false,
+      active: false,
+      pinned: false,
+      incognito: false,
+      selected: false,
+      discarded: false,
+      autoDiscardable: true,
+      groupId: -1,
+      frozen: false,
+      lastAccessed: 0,
+      url: "https://example.com/",
+      title: "Example",
+    });
+    const handlers = new M1Handlers({
+      policy,
+      debuggerTransport: cdp,
+      tabsApi,
+      targetResolver: {
+        captureSnapshot: vi.fn(),
+        readText: vi.fn(),
+        getVisibleRefs: vi.fn(() => []),
+        verifyScreenshotFramePolicy: vi.fn(async (tabId: number) => ({
+          attachmentGeneration: cdp.getAttachmentGeneration(tabId) ?? "1",
+        })),
+        hasProtectedFrames: vi.fn(() => false),
+        getProtectedObservationRevision: vi.fn(() => 0),
+        getTabNavRevision: vi.fn(() => 0),
+        getLayoutMetrics: vi.fn(async () => ({
+          devicePixelRatio: 1,
+          viewportWidth: 800,
+          viewportHeight: 600,
+        })),
+        onTabDetached: vi.fn(),
+        onDocumentNavigated: vi.fn(),
+      },
+      getIdentity: () => ({
+        profileId: "prof_1",
+        browserSessionId: "bs_1",
+        instanceId: "inst_1",
+      }),
+    });
+
+    const initial = await policy.createLease({
+      session: "sess_abort_purge",
+      ownerConnectionId: "conn_1",
+      clientSessionId: "cs_1",
+      tabId: 303,
+    });
+    await policy.freezeForDisconnect("cs_1", "conn_1", "eof");
+    await policy.resumeClaims("cs_1", "conn_2", [
+      { session: "sess_abort_purge", resumeCredential: initial.resumeCredential },
+    ]);
+
+    const ac = new AbortController();
+    holdNextSet = true;
+    const abortStart = Date.now();
+    const abortReq = handlers.handleEnvelope(
+      {
+        v: 1,
+        kind: "request",
+        id: "req_abort_purge",
+        clientSessionId: "cs_1",
+        connectionId: "conn_2",
+        session: "sess_abort_purge",
+        deadlineMs: 5_000,
+        command: { tool: "browser_screenshot", params: { tabId: 303, format: "png" } },
+      },
+      { signal: ac.signal },
+    );
+    await heldSetStarted;
+    expect(cdp.attach).not.toHaveBeenCalled();
+
+    ac.abort(new Error("connection dropped"));
+    const abortRes = await abortReq;
+    expect(Date.now() - abortStart).toBeLessThan(1_000);
+    expect(abortRes?.kind).toBe("response");
+    if (abortRes?.kind === "response") {
+      expect(abortRes.body.status).toBe("error");
+      if (abortRes.body.status === "error") {
+        expect(abortRes.body.error.code).toBe("CANCELLED");
+        expect(abortRes.body.error.outcome).toBe("not_started");
+        expect(abortRes.body.error.retryable).toBe(false);
+      }
+    }
+    expect(cdp.attach).not.toHaveBeenCalled();
+
+    // Resolving the held storage write later must not trigger late dispatch.
+    releaseHeldSet?.();
+    await policy.waitForPendingLeaseMutations();
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(cdp.attach).not.toHaveBeenCalled();
+
+    // External abort whose message contains "deadline" must still classify as CANCELLED.
+    heldSetStarted = new Promise<void>((resolve) => {
+      heldSetStartedResolve = resolve;
+    });
+    releaseHeldSet = undefined;
+    await policy.freezeForDisconnect("cs_1", "conn_2", "eof2");
+    const latestCred = policy.getLeaseForTab(303)!.resumeCredential;
+    await policy.resumeClaims("cs_1", "conn_3", [
+      { session: "sess_abort_purge", resumeCredential: latestCred },
+    ]);
+    const acDeadlineMsg = new AbortController();
+    holdNextSet = true;
+    const abortDeadlineMsgReq = handlers.handleEnvelope(
+      {
+        v: 1,
+        kind: "request",
+        id: "req_abort_deadline_msg",
+        clientSessionId: "cs_1",
+        connectionId: "conn_3",
+        session: "sess_abort_purge",
+        deadlineMs: 5_000,
+        command: { tool: "browser_screenshot", params: { tabId: 303, format: "png" } },
+      },
+      { signal: acDeadlineMsg.signal },
+    );
+    await heldSetStarted;
+    acDeadlineMsg.abort(new Error("user cancelled before deadline"));
+    const abortDeadlineMsgRes = await abortDeadlineMsgReq;
+    expect(abortDeadlineMsgRes?.kind).toBe("response");
+    if (abortDeadlineMsgRes?.kind === "response") {
+      expect(abortDeadlineMsgRes.body.status).toBe("error");
+      if (abortDeadlineMsgRes.body.status === "error") {
+        expect(abortDeadlineMsgRes.body.error.code).toBe("CANCELLED");
+        expect(abortDeadlineMsgRes.body.error.outcome).toBe("not_started");
+        expect(abortDeadlineMsgRes.body.error.retryable).toBe(false);
+      }
+    }
+    (releaseHeldSet as (() => void) | undefined)?.();
+    await policy.waitForPendingLeaseMutations();
+    expect(cdp.attach).not.toHaveBeenCalled();
+  });
 });

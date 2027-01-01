@@ -10,6 +10,8 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
@@ -158,6 +160,25 @@ pub trait ProfileBackend: Send + Sync + 'static {
         resume_claims: Vec<ResumeCredentialClaim>,
         connect_timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = Result<HandshakeOutput, ProtocolError>> + Send + 'a>>;
+
+    /// Connect to `profile`, complete the mutual HMAC handshake within `connect_timeout`,
+    /// and record via `credentials_sent` whether non-empty `resume_claims` were attempted
+    /// against an authenticated peer (set immediately before writing `auth_response` so an
+    /// uncertain partial write counts conservatively as presented).
+    ///
+    /// The default implementation leaves `credentials_sent` as `false` and delegates to
+    /// [`Self::connect_and_handshake`], so backends that fail after attempting credential
+    /// presentation must override this method to set `credentials_sent`.
+    fn connect_and_handshake_with_progress<'a>(
+        &'a self,
+        profile: &'a DiscoveredProfile,
+        client_session_id: &'a str,
+        resume_claims: Vec<ResumeCredentialClaim>,
+        connect_timeout: Duration,
+        _credentials_sent: Arc<AtomicBool>,
+    ) -> Pin<Box<dyn Future<Output = Result<HandshakeOutput, ProtocolError>> + Send + 'a>> {
+        self.connect_and_handshake(profile, client_session_id, resume_claims, connect_timeout)
+    }
 }
 
 /// Result of routing a request through [`super::ClientPool`].

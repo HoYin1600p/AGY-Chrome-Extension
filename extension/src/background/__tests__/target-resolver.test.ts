@@ -17631,4 +17631,481 @@ describe("TargetResolver", () => {
     expect(text.indexOf("Ordinary Visible")).toBeLessThan(text.indexOf("Hidden Modal Child Btn"));
     resolver.dispose();
   });
+
+  it("preflights serialized shadow status-line bytes before box probing so oversized status buttons do not starve ordinary shadow buttons", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const longLabel = "S".repeat(170);
+    const fillerTexts = Array.from({ length: 50 }, (_, i) => ({
+      nodeId: `r3h2-filler-${i}`,
+      role: { value: "StaticText" },
+      name: { value: `Filler ${i} ${"f".repeat(80)}` },
+    }));
+    const oversizedStatusButtons = Array.from({ length: 70 }, (_, i) => ({
+      nodeId: 26010 + i,
+      backendNodeId: 26010 + i,
+      nodeType: 1,
+      nodeName: "BUTTON",
+      attributes: ["aria-label", `BigShadowStatus${i} ${longLabel}`],
+    }));
+    const probedBackendIds: number[] = [];
+    const fake = createFakeCdpPort((_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r3-h2-status-preflight` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r3-h2-status-preflight`, title: "R3H2" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 26000,
+                nodeType: 1,
+                nodeName: "HOST",
+                shadowRoots: [
+                  {
+                    nodeId: 26001,
+                    nodeType: 11,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 26002,
+                        backendNodeId: 26002,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-label", "Ord Shadow Before"],
+                      },
+                      {
+                        nodeId: 26005,
+                        nodeType: 1,
+                        nodeName: "DIV",
+                        attributes: ["role", "status", "aria-label", "Shadow status"],
+                        children: oversizedStatusButtons,
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              nodeId: "r",
+              role: { value: "RootWebArea" },
+              childIds: ["st", ...fillerTexts.map((f) => f.nodeId)],
+            },
+            {
+              nodeId: "st",
+              role: { value: "status" },
+              name: { value: "Mixed status bar" },
+              childIds: ["big-ax-1", "big-ax-2"],
+            },
+            {
+              nodeId: "big-ax-1",
+              role: { value: "button" },
+              name: { value: `BigAxStatus1 ${longLabel}` },
+              backendDOMNodeId: 26101,
+            },
+            {
+              nodeId: "big-ax-2",
+              role: { value: "button" },
+              name: { value: `BigAxStatus2 ${longLabel}` },
+              backendDOMNodeId: 26102,
+            },
+            ...fillerTexts,
+          ],
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        if (typeof params?.backendNodeId === "number") {
+          probedBackendIds.push(params.backendNodeId);
+        }
+        return { model: { content: [1, 1, 20, 1, 20, 20, 1, 20], width: 19, height: 19 } };
+      }
+      if (method === "DOM.resolveNode") return { object: { objectId: `obj-${String(params?.backendNodeId)}` } };
+      if (method === "Runtime.callFunctionOn") return { result: { type: "object", value: { visible: true } } };
+      if (method === "Runtime.releaseObject") return {};
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1510, "1", {
+      compact: true,
+      maxSerializedContentBytes: 2500,
+      inlineFallbackInteractive: true,
+    });
+    const text = res.snapshot.content.content;
+    expect(probedBackendIds).toContain(26002);
+    expect(text).toContain('button "Ord Shadow Before" [shadow]');
+    expect(text).toContain("BigShadowStatus0");
+    expect(text.indexOf("Ord Shadow Before")).toBeLessThan(text.indexOf("BigShadowStatus0"));
+    resolver.dispose();
+  });
+
+  it("preserves shadow-only region status landmark named via same-root aria-labelledby and its child button with status priority", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fillerTexts = Array.from({ length: 50 }, (_, i) => ({
+      nodeId: `r3m4-filler-${i}`,
+      role: { value: "StaticText" },
+      name: { value: `Filler ${i} ${"f".repeat(80)}` },
+    }));
+    const fake = createFakeCdpPort((_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/r3-m4-labelledby-status` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/r3-m4-labelledby-status`, title: "R3M4" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 27000,
+                nodeType: 1,
+                nodeName: "COLAB-HOST",
+                shadowRoots: [
+                  {
+                    nodeId: 27001,
+                    nodeType: 11,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 27002,
+                        backendNodeId: 27002,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-label", "Ord Shadow Before"],
+                      },
+                      {
+                        nodeId: 27005,
+                        nodeType: 1,
+                        nodeName: "DIV",
+                        attributes: ["id", "status-title"],
+                        children: [{ nodeId: 27006, nodeType: 3, nodeValue: "Runtime status bar" }],
+                      },
+                      {
+                        nodeId: 27010,
+                        backendNodeId: 27010,
+                        nodeType: 1,
+                        nodeName: "DIV",
+                        attributes: ["role", "region", "aria-labelledby", "status-title"],
+                        children: [
+                          {
+                            nodeId: 27012,
+                            backendNodeId: 27012,
+                            nodeType: 1,
+                            nodeName: "BUTTON",
+                            attributes: ["aria-label", "Reconnect"],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              nodeId: "r",
+              role: { value: "RootWebArea" },
+              childIds: fillerTexts.map((f) => f.nodeId),
+            },
+            ...fillerTexts,
+          ],
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { content: [1, 1, 20, 1, 20, 20, 1, 20], width: 19, height: 19 } };
+      }
+      if (method === "DOM.resolveNode") return { object: { objectId: `obj-${String(params?.backendNodeId)}` } };
+      if (method === "Runtime.callFunctionOn") return { result: { type: "object", value: { visible: true } } };
+      if (method === "Runtime.releaseObject") return {};
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1511, "1", {
+      compact: true,
+      maxSerializedContentBytes: 1500,
+      inlineFallbackInteractive: true,
+    });
+    const text = res.snapshot.content.content;
+    expect(text).toContain('region "Runtime status bar" [shadow]');
+    expect(text).not.toMatch(/\[@e\d+\]\s+region "Runtime status bar"/);
+    expect(text).toContain('button "Reconnect" [shadow]');
+    expect(text).toContain('button "Ord Shadow Before" [shadow]');
+    expect(text.indexOf('region "Runtime status bar" [shadow]')).toBeLessThan(
+      text.indexOf('button "Ord Shadow Before" [shadow]'),
+    );
+    expect(text.indexOf('button "Reconnect" [shadow]')).toBeLessThan(
+      text.indexOf('button "Ord Shadow Before" [shadow]'),
+    );
+    resolver.dispose();
+  });
+
+  it("preserves shadow-only region status landmark and child button when aria-labelledby overrides a conflicting title", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fillerTexts = Array.from({ length: 50 }, (_, i) => ({
+      nodeId: `status-region-filler-${i}`,
+      role: { value: "StaticText" },
+      name: { value: `Filler ${i} ${"f".repeat(80)}` },
+    }));
+    const fake = createFakeCdpPort((_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return {
+          frameTree: { frame: { id: "root", url: `${ORIGIN_A}/status-labelledby-title` } },
+        };
+      }
+      if (method === "Runtime.evaluate") {
+        return {
+          result: { value: { url: `${ORIGIN_A}/status-labelledby-title`, title: "Runtime Status" } },
+        };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 28000,
+                nodeType: 1,
+                nodeName: "COLAB-HOST",
+                shadowRoots: [
+                  {
+                    nodeId: 28001,
+                    nodeType: 11,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 28002,
+                        backendNodeId: 28002,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-label", "Ord Shadow Before"],
+                      },
+                      {
+                        nodeId: 28005,
+                        nodeType: 1,
+                        nodeName: "DIV",
+                        attributes: ["id", "runtime-status"],
+                        children: [{ nodeId: 28006, nodeType: 3, nodeValue: "Runtime status bar" }],
+                      },
+                      {
+                        nodeId: 28010,
+                        backendNodeId: 28010,
+                        nodeType: 1,
+                        nodeName: "DIV",
+                        attributes: [
+                          "role",
+                          "region",
+                          "title",
+                          "Runtime controls",
+                          "aria-labelledby",
+                          "runtime-status",
+                        ],
+                        children: [
+                          {
+                            nodeId: 28012,
+                            backendNodeId: 28012,
+                            nodeType: 1,
+                            nodeName: "BUTTON",
+                            attributes: ["aria-label", "Reconnect"],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              nodeId: "r",
+              role: { value: "RootWebArea" },
+              childIds: fillerTexts.map((f) => f.nodeId),
+            },
+            ...fillerTexts,
+          ],
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { content: [1, 1, 20, 1, 20, 20, 1, 20], width: 19, height: 19 } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: `obj-${String(params?.backendNodeId)}` } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { type: "object", value: { visible: true } } };
+      }
+      if (method === "Runtime.releaseObject") return {};
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1512, "1", {
+      compact: true,
+      maxSerializedContentBytes: 1500,
+      inlineFallbackInteractive: true,
+    });
+    const text = res.snapshot.content.content;
+    expect(text).toContain('region "Runtime status bar" [shadow]');
+    expect(text).not.toMatch(/\[@e\d+\]\s+region "Runtime status bar"/);
+    expect(text).not.toContain("Runtime controls");
+    expect(text).toContain('button "Reconnect" [shadow]');
+    expect(text).toContain('button "Ord Shadow Before" [shadow]');
+    expect(text.indexOf('region "Runtime status bar" [shadow]')).toBeLessThan(
+      text.indexOf('button "Ord Shadow Before" [shadow]'),
+    );
+    expect(text.indexOf('button "Reconnect" [shadow]')).toBeLessThan(
+      text.indexOf('button "Ord Shadow Before" [shadow]'),
+    );
+    resolver.dispose();
+  });
+
+  it("applies aria-labelledby precedence over conflicting title for document-level status landmarks", async () => {
+    for (const [labelText, titleText, expectPriority] of [
+      ["Runtime status bar", "Runtime controls", true],
+      ["Runtime controls", "Runtime status bar", false],
+    ] as const) {
+      const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+      const fillerTexts = Array.from({ length: 50 }, (_, i) => ({
+        nodeId: `doc-lbl-filler-${i}`,
+        role: { value: "StaticText" },
+        name: { value: `Filler ${i} ${"f".repeat(80)}` },
+      }));
+      const fake = createFakeCdpPort((_target, method, params) => {
+        if (method === "Page.getFrameTree") {
+          return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/doc-labelledby-status` } } };
+        }
+        if (method === "Runtime.evaluate") {
+          return { result: { value: { url: `${ORIGIN_A}/doc-labelledby-status`, title: "DocStatus" } } };
+        }
+        if (method === "DOM.getDocument") {
+          return {
+            root: {
+              nodeId: 1,
+              nodeType: 9,
+              nodeName: "#document",
+              children: [
+                {
+                  nodeId: 28000,
+                  nodeType: 1,
+                  nodeName: "HOST-ORD",
+                  shadowRoots: [
+                    {
+                      nodeId: 28001,
+                      nodeType: 11,
+                      shadowRootType: "open",
+                      children: [
+                        {
+                          nodeId: 28002,
+                          backendNodeId: 28002,
+                          nodeType: 1,
+                          nodeName: "BUTTON",
+                          attributes: ["aria-label", "Ord Shadow Before"],
+                        },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  nodeId: 28010,
+                  nodeType: 1,
+                  nodeName: "DIV",
+                  attributes: ["id", "doc-status-lbl"],
+                  children: [{ nodeId: 28011, nodeType: 3, nodeName: "#text", nodeValue: labelText }],
+                },
+                {
+                  nodeId: 28020,
+                  nodeType: 1,
+                  nodeName: "DIV",
+                  attributes: ["role", "region", "title", titleText, "aria-labelledby", "doc-status-lbl"],
+                  children: [
+                    {
+                      nodeId: 28021,
+                      nodeType: 1,
+                      nodeName: "HOST-BTN",
+                      shadowRoots: [
+                        {
+                          nodeId: 28022,
+                          nodeType: 11,
+                          shadowRootType: "open",
+                          children: [
+                            {
+                              nodeId: 28023,
+                              backendNodeId: 28023,
+                              nodeType: 1,
+                              nodeName: "BUTTON",
+                              attributes: ["aria-label", "Reconnect"],
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          };
+        }
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes: [
+              { nodeId: "r", role: { value: "RootWebArea" }, childIds: fillerTexts.map((f) => f.nodeId) },
+              ...fillerTexts,
+            ],
+          };
+        }
+        if (method === "DOM.getBoxModel") {
+          return { model: { content: [1, 1, 20, 1, 20, 20, 1, 20], width: 19, height: 19 } };
+        }
+        if (method === "DOM.resolveNode") return { object: { objectId: `obj-${String(params?.backendNodeId)}` } };
+        if (method === "Runtime.callFunctionOn") return { result: { type: "object", value: { visible: true } } };
+        if (method === "Runtime.releaseObject") return {};
+        return {};
+      });
+
+      const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+      const res = await resolver.captureSnapshot(expectPriority ? 1513 : 1514, "1", {
+        compact: true,
+        maxSerializedContentBytes: 1500,
+        inlineFallbackInteractive: true,
+      });
+      const text = res.snapshot.content.content;
+      const ordIdx = text.indexOf('button "Ord Shadow Before" [shadow]');
+      const recIdx = text.indexOf('button "Reconnect" [shadow]');
+      expect(ordIdx).toBeGreaterThanOrEqual(0);
+      expect(recIdx).toBeGreaterThanOrEqual(0);
+      if (expectPriority) {
+        expect(recIdx).toBeLessThan(ordIdx);
+      } else {
+        expect(ordIdx).toBeLessThan(recIdx);
+      }
+      resolver.dispose();
+    }
+  });
 });

@@ -100,18 +100,30 @@ export class MinPolicy {
   private readonly state: LeaseStoreState;
 
   constructor(options: MinPolicyOptions = {}) {
+    const getGlobalChrome = (): {
+      runtime?: { id?: string };
+      storage?: { session?: SessionStorageLike };
+    } | undefined =>
+      (
+        globalThis as {
+          chrome?: {
+            runtime?: { id?: string };
+            storage?: { session?: SessionStorageLike };
+          };
+        }
+      ).chrome;
     const extId = options.ownExtensionId;
     if (typeof extId === "function") {
       this.ownExtensionIdGetter = extId;
     } else if (typeof extId === "string") {
       this.ownExtensionIdGetter = () => extId;
     } else {
-      this.ownExtensionIdGetter = () => globalThis.chrome?.runtime?.id ?? "";
+      this.ownExtensionIdGetter = () => getGlobalChrome()?.runtime?.id ?? "";
     }
     this.domainRuleChecker = options.domainRuleChecker;
     this.explicitBlockChecker = options.explicitBlockChecker;
     this.state = {
-      storage: options.storage ?? globalThis.chrome?.storage?.session,
+      storage: options.storage ?? getGlobalChrome()?.storage?.session,
       storageKey: options.storageKey ?? LEASE_STORAGE_KEY,
       now: options.now ?? (() => Date.now()),
       graceMs: options.graceMs ?? DEFAULT_LEASE_GRACE_MS,

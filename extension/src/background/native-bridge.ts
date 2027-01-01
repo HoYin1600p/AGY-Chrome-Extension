@@ -61,7 +61,7 @@ export interface RuntimeApiLike {
 
 export interface AlarmsApiLike {
   create(name: string, alarmInfo: { when?: number; delayInMinutes?: number }): void | Promise<void>;
-  clear?(name: string): Promise<boolean> | void;
+  clear?(name: string): Promise<boolean> | undefined;
 }
 
 export interface BridgeIdentity {
@@ -113,7 +113,7 @@ export interface NativeBridgeOptions {
   onEnvelope?: (
     env: Envelope,
     ctx: InboundEnvelopeContext,
-  ) => Promise<Envelope | null | void> | Envelope | null | void;
+  ) => Promise<Envelope | null | undefined> | Promise<void> | Envelope | null | undefined;
   onDraining?: (event: HostDrainingEvent) => void;
   onStateChange?: (next: BridgeState, prev: BridgeState) => void;
   onRejectedMessage?: (reason: string, raw: unknown) => void;
@@ -124,11 +124,7 @@ const VALID_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 function defaultRandomHex(byteLength = 32): string {
   const bytes = new Uint8Array(byteLength);
   globalThis.crypto.getRandomValues(bytes);
-  let out = "";
-  for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i]!.toString(16).padStart(2, "0");
-  }
-  return out;
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function sanitizeJsonTree<T>(value: T): T {
@@ -142,7 +138,12 @@ function sanitizeJsonTree<T>(value: T): T {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
       if (v === undefined) continue;
-      out[k] = sanitizeJsonTree(v);
+      Object.defineProperty(out, k, {
+        value: sanitizeJsonTree(v),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out as T;
   }
@@ -154,7 +155,7 @@ function sanitizeJsonTree<T>(value: T): T {
  */
 export function computeBackoffDelayMs(attempt: number, random: () => number = Math.random): number {
   const idx = Math.min(Math.max(0, attempt), BACKOFF_DELAYS_MS.length - 1);
-  const base = BACKOFF_DELAYS_MS[idx]!;
+  const base = BACKOFF_DELAYS_MS.at(idx) ?? 1000;
   const jitterFactor = 0.8 + random() * 0.4;
   return Math.max(100, Math.round(base * jitterFactor));
 }
@@ -185,7 +186,7 @@ export class NativeBridge {
   private readonly onEnvelope?: (
     env: Envelope,
     ctx: InboundEnvelopeContext,
-  ) => Promise<Envelope | null | void> | Envelope | null | void;
+  ) => Promise<Envelope | null | undefined> | Promise<void> | Envelope | null | undefined;
   private readonly onDraining?: (event: HostDrainingEvent) => void;
   private readonly onStateChange?: (next: BridgeState, prev: BridgeState) => void;
   private readonly onRejectedMessage?: (reason: string, raw: unknown) => void;
@@ -220,15 +221,24 @@ export class NativeBridge {
   >();
 
   constructor(options: NativeBridgeOptions = {}) {
+    const chromeGlobal = (
+      globalThis as {
+        chrome?: {
+          runtime?: RuntimeApiLike;
+          storage?: { local?: StorageAreaLike; session?: StorageAreaLike };
+          alarms?: AlarmsApiLike;
+        };
+      }
+    ).chrome;
     this.hostName = options.hostName ?? NATIVE_HOST_NAME;
     this.clientName = options.clientName ?? "agy-chrome-extension";
-    this.runtime = options.runtime ?? globalThis.chrome?.runtime;
+    this.runtime = options.runtime ?? chromeGlobal?.runtime;
     this.extensionVersion =
-      options.extensionVersion ?? this.runtime?.getManifest?.()?.version ?? "0.1.8";
+      options.extensionVersion ?? this.runtime?.getManifest?.().version ?? "0.1.8";
     this.capabilities = options.capabilities ? [...options.capabilities] : [];
-    this.localStorage = options.localStorage ?? globalThis.chrome?.storage?.local;
-    this.sessionStorage = options.sessionStorage ?? globalThis.chrome?.storage?.session;
-    this.alarms = options.alarms ?? globalThis.chrome?.alarms;
+    this.localStorage = options.localStorage ?? chromeGlobal?.storage?.local;
+    this.sessionStorage = options.sessionStorage ?? chromeGlobal?.storage?.session;
+    this.alarms = options.alarms ?? chromeGlobal?.alarms;
     this.now = options.now ?? (() => Date.now());
     this.random = options.random ?? Math.random;
     this.randomHex = options.randomHex ?? defaultRandomHex;
@@ -354,7 +364,7 @@ export class NativeBridge {
     let profileId: string | undefined;
     if (this.localStorage) {
       const localData = await this.localStorage.get(PROFILE_ID_STORAGE_KEY);
-      const stored = localData[PROFILE_ID_STORAGE_KEY];
+      const stored = Object.getOwnPropertyDescriptor(localData, PROFILE_ID_STORAGE_KEY)?.value;
       if (typeof stored === "string" && VALID_ID_PATTERN.test(stored)) {
         profileId = stored;
       }
@@ -369,7 +379,10 @@ export class NativeBridge {
     let browserSessionId: string | undefined;
     if (this.sessionStorage) {
       const sessionData = await this.sessionStorage.get(SESSION_IDENTITY_STORAGE_KEY);
-      const stored = sessionData[SESSION_IDENTITY_STORAGE_KEY];
+      const stored = Object.getOwnPropertyDescriptor(
+        sessionData,
+        SESSION_IDENTITY_STORAGE_KEY,
+      )?.value;
       if (typeof stored === "object" && stored !== null && !Array.isArray(stored)) {
         const rec = stored as Record<string, unknown>;
         if (typeof rec.browserSessionId === "string" && VALID_ID_PATTERN.test(rec.browserSessionId)) {

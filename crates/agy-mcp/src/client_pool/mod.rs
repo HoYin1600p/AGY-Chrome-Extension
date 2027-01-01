@@ -19,7 +19,7 @@ use connection::{ExpectedReplyKind, PendingReply, PooledConnection, SendTrackedP
 use resume::{ResumeState, ResumeStore, apply_resumed_credentials};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -631,6 +631,12 @@ impl ClientPool {
         await_handshake_task(hs_task, deadline, total_deadline_ms, cancel_token).await
     }
 
+    /// Select resume claims for the next connect attempt.
+    ///
+    /// Once a profile reaches `MAX_CONSECUTIVE_RESUME_FAILURES`, empty-claims fallback
+    /// persists across consecutive failed fallback attempts until a handshake succeeds
+    /// (which resets the failure counter in `record_resume_failure_outcome`) or stored
+    /// claims become empty.
     async fn select_claims_for_connect(
         &self,
         profile_id: &ProfileId,
@@ -689,7 +695,7 @@ impl ClientPool {
         let hs_timeout = Duration::from_millis(hs_timeout_ms);
         tokio::spawn(async move {
             let _owned_guard = connect_guard;
-            let res = run_handshake_attempt(
+            let (res, credentials_sent) = run_handshake_attempt(
                 &backend,
                 &profile_owned,
                 &client_session_id,
@@ -701,7 +707,7 @@ impl ClientPool {
             record_resume_failure_outcome(
                 &failures_for_task,
                 &profile_id_for_task,
-                has_claims,
+                credentials_sent,
                 res.as_ref().err(),
             )
             .await;
@@ -857,34 +863,35 @@ async fn run_handshake_attempt(
     claims: Vec<ResumeCredentialClaim>,
     hs_timeout: Duration,
     reported_deadline_ms: u64,
-) -> Result<HandshakeOutput, ProtocolError> {
-    tokio::time::timeout(
+) -> (Result<HandshakeOutput, ProtocolError>, bool) {
+    let credentials_sent = Arc::new(AtomicBool::new(false));
+    let res = match tokio::time::timeout(
         hs_timeout,
-        backend.connect_and_handshake(profile, client_session_id, claims, hs_timeout),
+        backend.connect_and_handshake_with_progress(
+            profile,
+            client_session_id,
+            claims,
+            hs_timeout,
+            Arc::clone(&credentials_sent),
+        ),
     )
     .await
-    .map_err(|_| {
-        ProtocolError::new(
+    {
+        Ok(inner) => inner,
+        Err(_) => Err(ProtocolError::new(
             ErrorCode::Timeout,
             format!("IPC connect/handshake exceeded deadline of {reported_deadline_ms} ms"),
             false,
             Outcome::NotStarted,
-        )
-    })?
-}
-
-fn is_pre_auth_connect_error(err: &ProtocolError) -> bool {
-    let msg = err.message.as_str();
-    msg.contains("named pipe remained busy past")
-        || msg.contains("Unix socket connect timed out after")
-        || msg.starts_with("IPC I/O error:")
-        || msg.contains("peer closed stream before auth_challenge")
+        )),
+    };
+    (res, credentials_sent.load(Ordering::Acquire))
 }
 
 async fn record_resume_failure_outcome(
     failures_map: &Arc<Mutex<HashMap<ProfileId, u32>>>,
     profile_id: &ProfileId,
-    has_claims: bool,
+    credentials_sent: bool,
     err: Option<&ProtocolError>,
 ) {
     let mut guard = failures_map.lock().await;
@@ -893,9 +900,8 @@ async fn record_resume_failure_outcome(
             guard.remove(profile_id);
         }
         Some(e)
-            if has_claims
-                && matches!(e.code, ErrorCode::Timeout | ErrorCode::IpcDisconnected)
-                && !is_pre_auth_connect_error(e) =>
+            if credentials_sent
+                && matches!(e.code, ErrorCode::Timeout | ErrorCode::IpcDisconnected) =>
         {
             let entry = guard.entry(profile_id.clone()).or_insert(0);
             *entry = entry.saturating_add(1);

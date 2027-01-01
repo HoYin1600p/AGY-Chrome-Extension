@@ -3634,7 +3634,7 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
       Date: {
         now() {
           dateCalls += 1;
-          if (dateCalls >= 4) fakeNow += 25;
+          if (dateCalls >= 5) fakeNow += 25;
           return fakeNow;
         },
       },
@@ -3693,5 +3693,316 @@ describe("waitForDomQuiet v0.1.7 shadow-root observer expression", () => {
     await hDedup.advanceBy(50);
     expect(await hDedup.promise).toEqual({ settled: true });
     expect(hDedup.observers[0]!.disconnectCount).toBe(1);
+  });
+
+  it("deduplicates negative shadowRoot probes and charges unified budget once across 26k overlapping [open] body children", async () => {
+    const expr = await extractSettleExpression(50, 300);
+    const dom = createFakeDom();
+    const count = 26_000;
+    let totalShadowRootReads = 0;
+    let maxReadsPerElement = 0;
+    const openChildren: FakeElement[] = new Array(count);
+
+    for (let i = 0; i < count; i++) {
+      const det = makeFakeElement("details", { open: "" });
+      let reads = 0;
+      Object.defineProperty(det, "shadowRoot", {
+        get() {
+          reads += 1;
+          totalShadowRootReads += 1;
+          if (reads > maxReadsPerElement) maxReadsPerElement = reads;
+          return null;
+        },
+        configurable: true,
+      });
+      dom.body.appendChild(det);
+      openChildren[i] = det;
+    }
+
+    const origQsa = dom.document.querySelectorAll.bind(dom.document);
+    dom.document.querySelectorAll = (selector: string) =>
+      selector === "[open]" ? openChildren : origQsa(selector);
+
+    let nowMs = 1000;
+    let nextTimerId = 1;
+    const timers = new Map<number, { fireAt: number; fn: () => void }>();
+    const observers: Array<{ disconnectCount: number }> = [];
+    class CountingMutationObserver {
+      rec = { disconnectCount: 0 };
+      constructor(_cb: unknown) {
+        observers.push(this.rec);
+      }
+      observe() {}
+      disconnect() {
+        this.rec.disconnectCount += 1;
+      }
+    }
+
+    const context = vm.createContext({
+      document: dom.document,
+      MutationObserver: CountingMutationObserver,
+      WeakSet,
+      Set,
+      Date: { now: () => nowMs },
+      setTimeout(fn: () => void, delay: number) {
+        const id = nextTimerId++;
+        timers.set(id, { fireAt: nowMs + delay, fn });
+        return id;
+      },
+      clearTimeout(id: number) {
+        timers.delete(id);
+      },
+    });
+
+    const promise = vm.runInContext(expr, context) as Promise<{ settled: boolean }>;
+    expect(totalShadowRootReads).toBe(count);
+    expect(maxReadsPerElement).toBe(1);
+
+    while (timers.size > 0) {
+      const sorted = Array.from(timers.entries()).sort((a, b) => a[1].fireAt - b[1].fireAt);
+      const [id, entry] = sorted[0]!;
+      timers.delete(id);
+      if (entry.fireAt > nowMs) nowMs = entry.fireAt;
+      entry.fn();
+      await Promise.resolve();
+    }
+
+    expect(await promise).toEqual({ settled: true });
+    // One quiet rescan runs once after the initial pass, each pass probing each element once.
+    expect(totalShadowRootReads).toBe(count * 2);
+    expect(maxReadsPerElement).toBe(2);
+    expect(observers[0]!.disconnectCount).toBe(1);
+  });
+
+  it("samples discovery deadline clock on already-probed [open] body children for 129 and 26,001 elements", async () => {
+    const expr = await extractSettleExpression(50, 300);
+
+    for (const count of [129, 26_001]) {
+      const dom = createFakeDom();
+      let nowMs = 1000;
+      let dateCalls = 0;
+      let dateCallsAfterOpen = -1;
+      let shadowReads = 0;
+      const openChildren: FakeElement[] = new Array(count);
+
+      for (let i = 0; i < count; i++) {
+        const det = makeFakeElement("details", { open: "" });
+        Object.defineProperty(det, "shadowRoot", {
+          get() {
+            shadowReads += 1;
+            if (shadowReads === count) {
+              // Advance past the 20ms discovery deadline right as pre-probing finishes
+              // so the already-probed body.children scan must still sample the clock via visitCount.
+              nowMs = 1025;
+              dateCallsAfterOpen = dateCalls;
+            }
+            return null;
+          },
+          configurable: true,
+        });
+        dom.body.appendChild(det);
+        openChildren[i] = det;
+      }
+
+      const origQsa = dom.document.querySelectorAll.bind(dom.document);
+      dom.document.querySelectorAll = (selector: string) =>
+        selector === "[open]" ? openChildren : origQsa(selector);
+
+      let nextTimerId = 1;
+      const timers = new Map<number, { fireAt: number; fn: () => void }>();
+      const observers: Array<{ disconnectCount: number }> = [];
+      class CountingMutationObserver {
+        rec = { disconnectCount: 0 };
+        constructor(_cb: unknown) {
+          observers.push(this.rec);
+        }
+        observe() {}
+        disconnect() {
+          this.rec.disconnectCount += 1;
+        }
+      }
+
+      const context = vm.createContext({
+        document: dom.document,
+        MutationObserver: CountingMutationObserver,
+        WeakSet,
+        Set,
+        Date: {
+          now() {
+            dateCalls += 1;
+            return nowMs;
+          },
+        },
+        setTimeout(fn: () => void, delay: number) {
+          const id = nextTimerId++;
+          timers.set(id, { fireAt: nowMs + delay, fn });
+          return id;
+        },
+        clearTimeout(id: number) {
+          timers.delete(id);
+        },
+      });
+
+      const promise = vm.runInContext(expr, context) as Promise<{ settled: boolean }>;
+      expect(shadowReads).toBe(count);
+      expect(dateCallsAfterOpen).toBeGreaterThan(0);
+      expect(dateCalls).toBe(dateCallsAfterOpen + 1);
+
+      while (timers.size > 0) {
+        const sorted = Array.from(timers.entries()).sort((a, b) => a[1].fireAt - b[1].fireAt);
+        const [id, entry] = sorted[0]!;
+        timers.delete(id);
+        if (entry.fireAt > nowMs) nowMs = entry.fireAt;
+        entry.fn();
+        await Promise.resolve();
+      }
+
+      expect(await promise).toEqual({ settled: false });
+      expect(observers[0]!.disconnectCount).toBe(1);
+      expect(timers.size).toBe(0);
+    }
+  });
+
+  it("returns settled: false when quiet rescan finishes after settleDeadlineMs before maxTimer fires", async () => {
+    const expr = await extractSettleExpression(190, 200);
+    const dom = createFakeDom();
+    const child = makeFakeElement("div");
+    let nowMs = 1000;
+    let dateCalls = 0;
+    let childReadCount = 0;
+    let nextTimerId = 1;
+    let maxTimerFired = false;
+    const timers = new Map<number, { fireAt: number; delay: number; fn: () => void }>();
+    const observers: Array<{ disconnectCount: number }> = [];
+    Object.defineProperty(child, "shadowRoot", {
+      get() {
+        childReadCount += 1;
+        // On the quiet rescan pass, advance past settleDeadlineMs (1200) before maxTimer fires.
+        if (childReadCount >= 2) nowMs = 1205;
+        return null;
+      },
+      configurable: true,
+    });
+    dom.body.appendChild(child);
+
+    class CountingMutationObserver {
+      rec = { disconnectCount: 0 };
+      constructor(_cb: unknown) {
+        observers.push(this.rec);
+      }
+      observe() {}
+      disconnect() {
+        this.rec.disconnectCount += 1;
+      }
+    }
+
+    const context = vm.createContext({
+      document: dom.document,
+      MutationObserver: CountingMutationObserver,
+      WeakSet,
+      Set,
+      Date: {
+        now() {
+          dateCalls += 1;
+          return nowMs;
+        },
+      },
+      setTimeout(fn: () => void, delay: number) {
+        const id = nextTimerId++;
+        timers.set(id, {
+          fireAt: nowMs + delay,
+          delay,
+          fn: () => {
+            if (delay === 200) maxTimerFired = true;
+            fn();
+          },
+        });
+        return id;
+      },
+      clearTimeout(id: number) {
+        timers.delete(id);
+      },
+    });
+
+    const promise = vm.runInContext(expr, context) as Promise<{ settled: boolean }>;
+    while (timers.size > 0) {
+      const sorted = Array.from(timers.entries()).sort((a, b) => a[1].fireAt - b[1].fireAt);
+      const [id, entry] = sorted[0]!;
+      timers.delete(id);
+      if (entry.fireAt > nowMs) nowMs = entry.fireAt;
+      entry.fn();
+      await Promise.resolve();
+    }
+
+    expect(maxTimerFired).toBe(false);
+    expect(dateCalls).toBeGreaterThanOrEqual(4);
+    expect(await promise).toEqual({ settled: false });
+    expect(observers[0]!.disconnectCount).toBe(1);
+    expect(timers.size).toBe(0);
+  });
+
+  it("enforces final discovery deadline check on short 1- and 31-element [open] scans", async () => {
+    const expr = await extractSettleExpression(50, 300);
+
+    for (const count of [1, 31]) {
+      const dom = createFakeDom();
+      let nowMs = 1000;
+      let shadowReads = 0;
+      const openChildren: FakeElement[] = new Array(count);
+
+      for (let i = 0; i < count; i++) {
+        const det = makeFakeElement("details", { open: "" });
+        Object.defineProperty(det, "shadowRoot", {
+          get() {
+            shadowReads += 1;
+            if (shadowReads === count) {
+              nowMs = 1025;
+            }
+            return null;
+          },
+          configurable: true,
+        });
+        dom.body.appendChild(det);
+        openChildren[i] = det;
+      }
+
+      const origQsa = dom.document.querySelectorAll.bind(dom.document);
+      dom.document.querySelectorAll = (selector: string) =>
+        selector === "[open]" ? openChildren : origQsa(selector);
+
+      let nextTimerId = 1;
+      const timers = new Map<number, { fireAt: number; fn: () => void }>();
+      class CountingMutationObserver {
+        observe() {}
+        disconnect() {}
+      }
+
+      const context = vm.createContext({
+        document: dom.document,
+        MutationObserver: CountingMutationObserver,
+        WeakSet,
+        Set,
+        Date: { now: () => nowMs },
+        setTimeout(fn: () => void, delay: number) {
+          const id = nextTimerId++;
+          timers.set(id, { fireAt: nowMs + delay, fn });
+          return id;
+        },
+        clearTimeout(id: number) {
+          timers.delete(id);
+        },
+      });
+
+      const promise = vm.runInContext(expr, context) as Promise<{ settled: boolean }>;
+      while (timers.size > 0) {
+        const sorted = Array.from(timers.entries()).sort((a, b) => a[1].fireAt - b[1].fireAt);
+        const [id, entry] = sorted[0]!;
+        timers.delete(id);
+        if (entry.fireAt > nowMs) nowMs = entry.fireAt;
+        entry.fn();
+        await Promise.resolve();
+      }
+      expect(await promise).toEqual({ settled: false });
+    }
   });
 });

@@ -275,10 +275,17 @@ function parseRawAttrs(rawAttrs: readonly string[] | undefined): Record<string, 
   const out: Record<string, string> = {};
   if (!rawAttrs) return out;
   for (let i = 0; i + 1 < rawAttrs.length; i += 2) {
-    const key = rawAttrs[i];
-    const value = rawAttrs[i + 1];
+    const key = rawAttrs.at(i);
+    const value = rawAttrs.at(i + 1);
     if (typeof key === "string" && typeof value === "string") {
-      out[key.toLowerCase()] = value;
+      const lowerKey = key.toLowerCase();
+      if (lowerKey === "__proto__") continue;
+      Object.defineProperty(out, lowerKey, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
   }
   return out;
@@ -308,7 +315,14 @@ function isAxPropTruthy(node: AxPruneNodeLike, propName: string): boolean {
 }
 
 function readAxRole(node: AxPruneNodeLike): string {
-  return String(node.role?.value ?? "").toLowerCase();
+  const raw = node.role?.value;
+  const text =
+    typeof raw === "string"
+      ? raw
+      : typeof raw === "number" || typeof raw === "boolean"
+        ? String(raw)
+        : "";
+  return text.toLowerCase();
 }
 
 export interface SkippedAxCheckContext {
@@ -353,7 +367,7 @@ export function shouldMarkSkippedAxBackendId(
   if (
     !Array.isArray(reasons) ||
     reasons.length === 0 ||
-    !reasons.every((r) => r && r.name === "uninteresting")
+    !reasons.every((r) => r.name === "uninteresting")
   ) {
     return true;
   }
@@ -727,70 +741,69 @@ export function findUnambiguousInnerButton(host: ShadowDomNodeLike): ShadowDomNo
   const hostTag = (host.nodeName ?? "").toUpperCase();
   if (!hostTag.includes("-")) return null;
 
-  let match: ShadowDomNodeLike | null = null;
-  let ambiguous = false;
+  const state: { match: ShadowDomNodeLike | null; ambiguous: boolean } = {
+    match: null,
+    ambiguous: false,
+  };
   const visited = new Set<ShadowDomNodeLike>([host]);
 
-  const visit = (node: ShadowDomNodeLike): void => {
-    if (ambiguous || visited.has(node)) return;
+  const visit = (node: ShadowDomNodeLike): boolean => {
+    if (state.ambiguous || visited.has(node)) return state.ambiguous;
     visited.add(node);
     const attrs = parseRawAttrs(node.attributes);
     const tag = (node.nodeName ?? "").toUpperCase();
     if (tag !== "" && (NON_RENDERED_TEXT_TAGS.has(tag) || isOverlayAttrs(tag, attrs) || isSensitiveInputAttrs(tag, attrs))) {
-      return;
+      return false;
     }
-    if (isHiddenByAttrs(attrs)) return;
+    if (isHiddenByAttrs(attrs)) return false;
 
     const roleAttr = (attrs.role ?? "").trim().toLowerCase();
     const isButton = roleAttr === "button" || (tag === "BUTTON" && roleAttr === "");
     if (isButton) {
-      if (match !== null) {
-        ambiguous = true;
-      } else {
-        match = node;
+      if (state.match !== null) {
+        state.ambiguous = true;
+        return true;
       }
-      return;
+      state.match = node;
+      return false;
     }
 
     // Do not cross into a nested custom element that has its own label.
     if (tag.includes("-") && firstNonEmptyTrimmed(attrs["aria-label"], attrs.title) !== "") {
-      return;
+      return false;
     }
 
     if (node.shadowRoots) {
       for (const sr of node.shadowRoots) {
         if (sr.shadowRootType !== "open" || !sr.children) continue;
         for (const child of sr.children) {
-          visit(child);
-          if (ambiguous) return;
+          if (visit(child)) return true;
         }
       }
     }
     if (node.children) {
       for (const child of node.children) {
-        visit(child);
-        if (ambiguous) return;
+        if (visit(child)) return true;
       }
     }
+    return state.ambiguous;
   };
 
   if (host.shadowRoots) {
     for (const sr of host.shadowRoots) {
       if (sr.shadowRootType !== "open" || !sr.children) continue;
       for (const child of sr.children) {
-        visit(child);
-        if (ambiguous) return null;
+        if (visit(child)) return null;
       }
     }
   }
   if (host.children) {
     for (const child of host.children) {
-      visit(child);
-      if (ambiguous) return null;
+      if (visit(child)) return null;
     }
   }
 
-  return ambiguous ? null : match;
+  return state.ambiguous ? null : state.match;
 }
 
 export function hasOwnButtonLabel(
@@ -974,8 +987,8 @@ export function extractAriaLabelledByText(
   const labelledBy = attrs["aria-labelledby"]?.trim();
   if (!labelledBy) return "";
 
-  const visitedNodes = options?.visitedNodes ?? new Set<ShadowDomNodeLike>();
-  const visitedLabelIds = options?.visitedLabelIds ?? new Set<string>();
+  const visitedNodes = options.visitedNodes ?? new Set<ShadowDomNodeLike>();
+  const visitedLabelIds = options.visitedLabelIds ?? new Set<string>();
   visitedNodes.add(node);
 
   const parts: string[] = [];
@@ -986,8 +999,8 @@ export function extractAriaLabelledByText(
     if (target) {
       const label = extractCdpNodeText(target, {
         scopeNodesById: scopeMap,
-        hostLightChildren: options?.hostLightChildren,
-        slotOwnershipMap: options?.slotOwnershipMap,
+        hostLightChildren: options.hostLightChildren,
+        slotOwnershipMap: options.slotOwnershipMap,
         visitedLabelIds,
         visitedNodes,
       });
@@ -1051,7 +1064,7 @@ export function extractCdpNodeText(
       if (target) {
         const label = extractCdpNodeText(target, {
           scopeNodesById: scopeMap,
-          hostLightChildren: options?.hostLightChildren,
+          hostLightChildren: options.hostLightChildren,
           slotOwnershipMap,
           visitedLabelIds,
           visitedNodes,

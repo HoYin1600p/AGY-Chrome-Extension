@@ -21,7 +21,7 @@ export const STATUS_PRIORITY_MAX_NODES = 8;
 export const STATUS_PRIORITY_MAX_TEXT_LINES = 4;
 export const STATUS_PRIORITY_MAX_BYTES = 600;
 
-const NAMED_STATUS_LANDMARK_ROLES = new Set<string>([
+export const NAMED_STATUS_LANDMARK_ROLES = new Set<string>([
   "region",
   "toolbar",
   "contentinfo",
@@ -95,7 +95,12 @@ function normalizeWs(text: string): string {
 }
 
 function readAxStr(value: { value?: unknown } | undefined): string {
-  return String(value?.value ?? "");
+  const raw = value?.value;
+  return typeof raw === "string"
+    ? raw
+    : typeof raw === "number" || typeof raw === "boolean"
+      ? String(raw)
+      : "";
 }
 
 function isAxPropTruthy(node: AxPruneNodeLike, propName: string): boolean {

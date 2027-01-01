@@ -5,13 +5,15 @@ use crate::client_pool::{
     ProfileStream,
 };
 use agy_ipc::{
-    IpcStream, LiveProfile, candidate_runtime_dirs, discover_profiles, perform_client_handshake,
-    select_profile,
+    IpcStream, LiveProfile, candidate_runtime_dirs, discover_profiles,
+    perform_client_handshake_with_progress, select_profile,
 };
 use agy_protocol::{ErrorCode, Outcome, ProfileId, ProtocolError, ResumeCredentialClaim};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// Production profile backend discovering live hosts across OS-private runtime directories.
@@ -85,6 +87,23 @@ impl ProfileBackend for AgyIpcBackend {
         resume_claims: Vec<ResumeCredentialClaim>,
         connect_timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = Result<HandshakeOutput, ProtocolError>> + Send + 'a>> {
+        self.connect_and_handshake_with_progress(
+            profile,
+            client_session_id,
+            resume_claims,
+            connect_timeout,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    fn connect_and_handshake_with_progress<'a>(
+        &'a self,
+        profile: &'a DiscoveredProfile,
+        client_session_id: &'a str,
+        resume_claims: Vec<ResumeCredentialClaim>,
+        connect_timeout: Duration,
+        credentials_sent: Arc<AtomicBool>,
+    ) -> Pin<Box<dyn Future<Output = Result<HandshakeOutput, ProtocolError>> + Send + 'a>> {
         Box::pin(async move {
             let mut stream = IpcStream::connect_with_timeout(
                 &profile.ipc_address,
@@ -94,13 +113,14 @@ impl ProfileBackend for AgyIpcBackend {
             .await
             .map_err(|err| err.to_protocol_error(Outcome::NotStarted))?;
 
-            let handshake = perform_client_handshake(
+            let handshake = perform_client_handshake_with_progress(
                 &mut stream,
                 &profile.auth_secret,
                 MCP_CLIENT_NAME,
                 MCP_CLIENT_VERSION,
                 client_session_id,
                 resume_claims,
+                Some(&credentials_sent),
             )
             .await
             .map_err(|err| err.to_protocol_error(Outcome::NotStarted))?;

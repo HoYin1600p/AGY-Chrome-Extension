@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { wrapUntrustedContent } from "../provenance.js";
 import {
   FLAT_DOM_TEXT_MAX_CHARS,
   FLAT_DOM_TEXT_MAX_DEPTH,
@@ -927,7 +928,9 @@ describe("dom-text-scripts", () => {
       performance.now = origNow;
     }
 
-    // 5. Large page with a shadow child: neither read_text nor buildTextWaitExpression uses the shadow-blind native overflow fallback.
+    // 5. Large page with a shadow child beyond MAX_NODES: read_text preserves light-DOM innerText
+    // when zero shadow text was reached (marked overflow: true), while buildTextWaitExpression never
+    // falls back to native innerText.
     const manyKids: MockNode[] = [
       el("DIV", { innerText: "Head", childNodes: [text("Head")] }),
     ];
@@ -951,7 +954,7 @@ describe("dom-text-scripts", () => {
     };
     expect(readRes.overflow).toBe(true);
     expect(readRes.text).toContain("Head");
-    expect(readRes.text).not.toBe(nativeBodyText);
+    expect(readRes.text).toBe(nativeBodyText);
 
     const waitRes = runScript(buildTextWaitExpression("Shadow Footer"), largeShadowBody) as {
       matched: boolean;
@@ -961,7 +964,7 @@ describe("dom-text-scripts", () => {
     expect(waitRes.matched).toBe(false);
   });
 
-  it("Round 2: handles open vs closed <dialog popover> across read, wait, and fallback overlay/select scans", () => {
+  it("handles open vs closed <dialog popover> across read, wait, and fallback overlay/select scans", () => {
     const openPopover = el("DIALOG", {
       attributes: { popover: "auto" },
       style: { display: "block" },
@@ -1031,7 +1034,7 @@ describe("dom-text-scripts", () => {
     });
   });
 
-  it("Round 2: does not let modal scan overflow or >32 modal candidates poison present:false full-page waits", () => {
+  it("does not let modal scan overflow or >32 modal candidates poison present:false full-page waits", () => {
     const modals: MockNode[] = [];
     for (let i = 0; i < 40; i += 1) {
       modals.push(
@@ -1065,7 +1068,7 @@ describe("dom-text-scripts", () => {
     });
   });
 
-  it("Round 2: pops tail-appended modal host ahead of >1,024 earlier shadow hosts", () => {
+  it("pops tail-appended modal host ahead of >1,024 earlier shadow hosts", () => {
     const earlierHosts: MockNode[] = [];
     for (let i = 0; i < 1050; i += 1) {
       earlierHosts.push(
@@ -1117,7 +1120,7 @@ describe("dom-text-scripts", () => {
     });
   });
 
-  it("Round 2: reserves fresh full-page walk budget after modal scan/markOverflow for non-modal shadow text", () => {
+  it("reserves fresh full-page walk budget after modal scan/markOverflow for non-modal shadow text", () => {
     const origNow = performance.now.bind(performance);
     let calls = 0;
     performance.now = () => {
@@ -1158,7 +1161,7 @@ describe("dom-text-scripts", () => {
     }
   });
 
-  it("Round 2: caps native overflow fallback safely at MAX_CHARS without splitting surrogate pairs or dropping open-shadow text", () => {
+  it("caps native overflow fallback safely at MAX_CHARS without splitting surrogate pairs or dropping open-shadow text", () => {
     // 1. Light-only overflow with a surrogate pair straddling MAX_CHARS boundary.
     const prefix = "a".repeat(FLAT_DOM_TEXT_MAX_CHARS - 1);
     const hugeNative = `${prefix}\uD83D\uDE00TAIL_AFTER_CAP`;
@@ -1203,5 +1206,395 @@ describe("dom-text-scripts", () => {
     expect(shadowRes.overflow).toBe(true);
     expect(shadowRes.text).toContain("OPEN_SHADOW_TEXT");
     expect(shadowRes.text).not.toBe(longerLightNative);
+  });
+
+  it("enforces MAX_CHARS on native read fast paths while preserving full-text wait matching", () => {
+    const prefix = "a".repeat(FLAT_DOM_TEXT_MAX_CHARS - 1);
+    const oversizedWithSurrogate = `${prefix}\uD83D\uDE00NEEDLE_PAST_CAP`;
+
+    const fnDecl = buildReadNodeTextFunction("[REDACTED]");
+
+    // 1. Targeted control fast path (INPUT).
+    const inputRes = runNodeFn(
+      fnDecl,
+      el("INPUT", { attributes: { type: "text" }, value: oversizedWithSurrogate }),
+    ) as { text: string; overflow: boolean };
+    expect(inputRes.overflow).toBe(true);
+    expect(inputRes.text.length).toBe(FLAT_DOM_TEXT_MAX_CHARS - 1);
+    const inputLast = inputRes.text.charCodeAt(inputRes.text.length - 1);
+    expect(inputLast >= 0xd800 && inputLast <= 0xdbff).toBe(false);
+
+    // 2. No-children fallback fast path.
+    const leafRes = runNodeFn(
+      fnDecl,
+      el("DIV", { innerText: oversizedWithSurrogate }),
+    ) as { text: string; overflow: boolean };
+    expect(leafRes.overflow).toBe(true);
+    expect(leafRes.text.length).toBe(FLAT_DOM_TEXT_MAX_CHARS - 1);
+    const leafLast = leafRes.text.charCodeAt(leafRes.text.length - 1);
+    expect(leafLast >= 0xd800 && leafLast <= 0xdbff).toBe(false);
+
+    // 3. !markOverflow && !rootNeedsWalk native innerText fast path.
+    const plainBody = el("BODY", {
+      innerText: oversizedWithSurrogate,
+      childNodes: [el("DIV", {})],
+    });
+    const pageRes = runScript(buildPageReadTextExpression(), plainBody) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(pageRes.overflow).toBe(true);
+    expect(pageRes.text.length).toBe(FLAT_DOM_TEXT_MAX_CHARS - 1);
+    const pageLast = pageRes.text.charCodeAt(pageRes.text.length - 1);
+    expect(pageLast >= 0xd800 && pageLast <= 0xdbff).toBe(false);
+
+    // 4. buildTextWaitExpression still matches past MAX_CHARS (both nativeFull and extractFlatDomText fast path).
+    expect(runScript(buildTextWaitExpression("NEEDLE_PAST_CAP"), plainBody)).toMatchObject({
+      matched: true,
+      overflow: false,
+    });
+
+    const modalPastCap = el("DIALOG", {
+      attributes: { open: "" },
+      innerText: oversizedWithSurrogate,
+    });
+    const modalBody = el("BODY", {
+      innerText: "Light without needle",
+      childNodes: [modalPastCap],
+      querySelectorAll: (sel: string) => (sel.includes("dialog[open]") ? [modalPastCap] : []),
+      querySelector: () => null,
+    });
+    modalPastCap.parentNode = modalBody;
+    expect(runScript(buildTextWaitExpression("NEEDLE_PAST_CAP"), modalBody)).toMatchObject({
+      matched: true,
+      overflow: false,
+    });
+  });
+
+  it("combines open-shadow text with light-DOM innerText on markOverflow without duplicating light content", () => {
+    const headShadow = el("MY-MODAL", {
+      shadowRoot: { mode: "open", childNodes: [text("OPEN_SHADOW_TEXT")] },
+    });
+    const kids: MockNode[] = [headShadow];
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_NODES + 5; i += 1) {
+      kids.push(el("SPAN", {}));
+    }
+    const lightText = "LIGHT_DOM_CONTENT_VISIBLE";
+    const body = el("BODY", {
+      innerText: lightText,
+      childNodes: kids,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+    const res = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(true);
+    expect(res.text).toContain("OPEN_SHADOW_TEXT");
+    expect(res.text).toContain(lightText);
+
+    // Combined overflow past MAX_CHARS with surrogate pair straddling the boundary.
+    const walkedPrefix = "OPEN_SHADOW_TEXT";
+    const padLen = FLAT_DOM_TEXT_MAX_CHARS - walkedPrefix.length - 2; // accounts for "\n" separator
+    const hugeLight = `${"L".repeat(padLen)}\uD83D\uDE00TRUNCATED_TAIL`;
+    const hugeBody = el("BODY", {
+      innerText: hugeLight,
+      childNodes: kids,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+    const hugeRes = runScript(buildPageReadTextExpression(), hugeBody) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(hugeRes.overflow).toBe(true);
+    expect(hugeRes.text).toContain("OPEN_SHADOW_TEXT");
+    expect(hugeRes.text.length).toBe(FLAT_DOM_TEXT_MAX_CHARS - 1);
+    const lastCode = hugeRes.text.charCodeAt(hugeRes.text.length - 1);
+    expect(lastCode >= 0xd800 && lastCode <= 0xdbff).toBe(false);
+  });
+
+  it("refreshes walk budget after modal timeout and fallback markOverflow", () => {
+    const origNow = performance.now.bind(performance);
+    let calls = 0;
+    performance.now = () => {
+      calls += 1;
+      // Call 1: modalDeadlineMs = 0 + 50
+      // Call 2: collectActiveModalTargets -> 60 (>= 50, exits modal phase)
+      // Call 3: fallback startMs = 60 -> markDeadlineMs = 210
+      // Call 4: mark loop iter 1 (body) -> 70 (< 210)
+      // Call 5: mark loop iter 2 (shadowHost) -> 250 (>= 210, forces actual markOverflow)
+      // Call 6: refreshed walkDeadlineMs = 250 + 150 = 400
+      // Calls 7+: walkNode checks -> 260 (< 400, completes cleanly)
+      if (calls === 1) return 0;
+      if (calls === 2) return 60;
+      if (calls === 3) return 60;
+      if (calls === 4) return 70;
+      if (calls === 5) return 250;
+      if (calls === 6) return 250;
+      return 260;
+    };
+    try {
+      const shadowHost = el("MY-TOAST", {
+        shadowRoot: {
+          mode: "open",
+          nodeType: 11,
+          childNodes: [text("Refreshed Shadow Toast"), el("BR"), text("after")],
+        },
+      });
+      const body = el("BODY", {
+        innerText: "Light only",
+        childNodes: [shadowHost],
+        querySelectorAll: () => [],
+        querySelector: () => null,
+      });
+      expect(runScript(buildTextWaitExpression("Refreshed Shadow Toast"), body)).toEqual({
+        matched: true,
+        snippet: "Refreshed Shadow Toast",
+        matchOffset: 0,
+        matchLength: 22,
+        contextComplete: true,
+        overflow: true,
+      });
+    } finally {
+      performance.now = origNow;
+    }
+  });
+
+  it("does not duplicate light-DOM prefix or tail when combining shadow text under markOverflow", () => {
+    const shadowHost = el("MY-CHIP", {
+      shadowRoot: { mode: "open", childNodes: [el("SPAN", { childNodes: [text("CHIP")] })] },
+    });
+    const slottedLight = el("SPAN", { childNodes: [text("SLOTTED")] });
+    const slottedHost = el("MY-CARD", {
+      childNodes: [slottedLight],
+      shadowRoot: {
+        mode: "open",
+        childNodes: [
+          el("SLOT", { assignedNodes: () => [slottedLight], childNodes: [text("FALLBACK")] }),
+        ],
+      },
+    });
+    const kids: MockNode[] = [
+      el("DIV", { childNodes: [text("PREFIX")] }),
+      shadowHost,
+      slottedHost,
+      el("DIV", { childNodes: [text("TAIL")] }),
+    ];
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_NODES + 5; i += 1) {
+      kids.push(el("SPAN", {}));
+    }
+    const body = el("BODY", {
+      innerText: "PREFIX SLOTTED TAIL",
+      childNodes: kids,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+    const res = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    const countOf = (needle: string) => res.text.split(needle).length - 1;
+    expect(res.overflow).toBe(true);
+    expect(countOf("PREFIX")).toBe(1);
+    expect(countOf("SLOTTED")).toBe(1);
+    expect(countOf("CHIP")).toBe(1);
+    expect(countOf("TAIL")).toBe(1);
+  });
+
+  it("preserves 1.1M-char light-DOM prefix, shadow chip, and tail under walk overflow without duplicating prefix", () => {
+    const largePrefix = `PREFIX_${"P".repeat(1_100_000 - 7)}`;
+    const shadowHost = el("MY-CHIP", {
+      shadowRoot: { mode: "open", childNodes: [el("SPAN", { childNodes: [text("CHIP")] })] },
+    });
+    const kids: MockNode[] = [
+      el("DIV", { childNodes: [text(largePrefix)] }),
+      shadowHost,
+      el("DIV", { childNodes: [text("TAIL")] }),
+    ];
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_NODES + 5; i += 1) {
+      kids.push(el("SPAN", {}));
+    }
+    const body = el("BODY", {
+      innerText: `${largePrefix}\nTAIL`,
+      childNodes: kids,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+    const res = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(true);
+    expect(res.text.length).toBeLessThanOrEqual(FLAT_DOM_TEXT_MAX_CHARS);
+    expect(res.text.split("PREFIX_").length - 1).toBe(1);
+    expect(res.text.split("CHIP").length - 1).toBe(1);
+    expect(res.text.split("TAIL").length - 1).toBe(1);
+  });
+
+  it("keeps early shadow text inside default and max UTF-8 output caps under overflow", () => {
+    for (const trailingLen of [70_000, 1_100_000]) {
+      const chipHost = el("MY-CHIP", {
+        shadowRoot: { mode: "open", childNodes: [text("CHIP")] },
+      });
+      let deep: MockNode = el("DIV", { childNodes: [text("DEEP")] });
+      for (let i = 0; i < FLAT_DOM_TEXT_MAX_DEPTH + 5; i += 1) {
+        deep = el("DIV", { childNodes: [deep] });
+      }
+      const trailing = `TAIL_${"T".repeat(trailingLen - 5)}`;
+      const body = el("BODY", {
+        innerText: `HEAD ${trailing}`,
+        childNodes: [el("DIV", { childNodes: [text("HEAD")] }), chipHost, deep],
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      });
+      const res = runScript(buildPageReadTextExpression(), body) as {
+        text: string;
+        overflow: boolean;
+      };
+      expect(res.overflow).toBe(true);
+      expect(res.text.split("HEAD").length - 1).toBe(1);
+      expect(res.text.split("CHIP").length - 1).toBe(1);
+      expect(res.text.indexOf("HEAD")).toBeLessThan(res.text.indexOf("CHIP"));
+      expect(res.text.indexOf("CHIP")).toBeLessThan(res.text.indexOf("TAIL_"));
+
+      const defaultWrapped = wrapUntrustedContent("https://example.com", res.text, { maxBytes: 65_536 });
+      const maxWrapped = wrapUntrustedContent("https://example.com", res.text, { maxBytes: 1_048_576 });
+      expect(defaultWrapped.content.content).toContain("CHIP");
+      expect(maxWrapped.content.content).toContain("CHIP");
+    }
+  });
+
+  it("preserves text slotted inside nested shadow components on overflow without duplicating light DOM", () => {
+    const innerSpan = el("SPAN", { childNodes: [text("NESTED")] });
+    const innerShadowSlot = el("SLOT", { assignedNodes: () => [innerSpan] });
+    const innerHost = el("INNER-HOST", {
+      childNodes: [innerSpan],
+      shadowRoot: { mode: "open", childNodes: [innerShadowSlot] },
+    });
+    const outerShadowRoot = {
+      nodeType: 11,
+      childNodes: [el("SPAN", { childNodes: [text("CHIP")] }), innerHost],
+    };
+    (innerSpan as unknown as { getRootNode?: () => unknown }).getRootNode = () => outerShadowRoot;
+    innerHost.parentNode = outerShadowRoot as unknown as MockNode;
+    innerSpan.parentNode = innerHost;
+    const outerHost = el("OUTER-HOST", {
+      shadowRoot: { mode: "open", childNodes: outerShadowRoot.childNodes },
+    });
+    let deep: MockNode = el("DIV", { childNodes: [text("DEEP")] });
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_DEPTH + 5; i += 1) {
+      deep = el("DIV", { childNodes: [deep] });
+    }
+    const body = el("BODY", {
+      innerText: "LIGHT",
+      childNodes: [el("DIV", { childNodes: [text("LIGHT")] }), outerHost, deep],
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+    const res = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(true);
+    expect(res.text.split("LIGHT").length - 1).toBe(1);
+    expect(res.text.split("CHIP").length - 1).toBe(1);
+    expect(res.text.split("NESTED").length - 1).toBe(1);
+  });
+
+  it("preserves tab separators between adjacent assigned slotted table-cell elements", () => {
+    const cellA = el("DIV", { style: { display: "table-cell" }, childNodes: [text("A")] });
+    const cellB = el("DIV", { style: { display: "table-cell" }, childNodes: [text("B")] });
+    const slot = el("SLOT", { assignedNodes: () => [cellA, cellB] });
+    const host = el("TABLE-HOST", {
+      childNodes: [cellA, cellB],
+      shadowRoot: { mode: "open", childNodes: [slot] },
+    });
+    const body = el("BODY", { childNodes: [host] });
+
+    expect(runScript(buildPageReadTextExpression(), body)).toEqual({
+      text: "A\tB",
+      overflow: false,
+    });
+    expect(runNodeFn(buildReadNodeTextFunction(), host)).toEqual({
+      text: "A\tB",
+      overflow: false,
+    });
+    expect(runScript(buildTextWaitExpression("AB"), body)).toMatchObject({
+      matched: false,
+      overflow: false,
+    });
+    expect(runScript(buildTextWaitExpression("A\tB"), body)).toMatchObject({
+      matched: true,
+      overflow: false,
+    });
+  });
+
+  it("preserves leading indentation on recovered preformatted tail lines after overflow", () => {
+    const chipHost = el("MY-CHIP", {
+      shadowRoot: { mode: "open", childNodes: [text("CHIP")] },
+    });
+    let deep: MockNode = el("DIV", { childNodes: [text("DEEP")] });
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_DEPTH + 5; i += 1) {
+      deep = el("DIV", { childNodes: [deep] });
+    }
+    const body = el("BODY", {
+      innerText: "HEAD\n    TAIL",
+      childNodes: [el("DIV", { childNodes: [text("HEAD")] }), chipHost, deep],
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+    const res = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(res.overflow).toBe(true);
+    expect(res.text).toBe("HEAD\nCHIP\n    TAIL");
+  });
+
+  it("reads root.innerText only once on eligible overflow recovery and skips it on normal shadow walks", () => {
+    const chipHost = el("MY-CHIP", {
+      shadowRoot: { mode: "open", childNodes: [text("CHIP")] },
+    });
+    let reads = 0;
+    const okBody = el("BODY", { childNodes: [chipHost] });
+    Object.defineProperty(okBody, "innerText", {
+      get() {
+        reads += 1;
+        return "CHIP";
+      },
+      configurable: true,
+    });
+    expect(runScript(buildPageReadTextExpression(), okBody)).toEqual({
+      text: "CHIP",
+      overflow: false,
+    });
+    expect(reads).toBe(0);
+
+    let overflowReads = 0;
+    let deep: MockNode = el("DIV", { childNodes: [text("DEEP")] });
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_DEPTH + 5; i += 1) {
+      deep = el("DIV", { childNodes: [deep] });
+    }
+    const ovBody = el("BODY", {
+      childNodes: [el("DIV", { childNodes: [text("HEAD\u00a0")] }), chipHost, deep],
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+    Object.defineProperty(ovBody, "innerText", {
+      get() {
+        overflowReads += 1;
+        return "HEAD\u00a0\n    TAIL";
+      },
+      configurable: true,
+    });
+    const ovRes = runScript(buildPageReadTextExpression(), ovBody) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(ovRes.overflow).toBe(true);
+    expect(ovRes.text).toBe("HEAD\u00a0\nCHIP\n    TAIL");
+    expect(overflowReads).toBe(1);
   });
 });

@@ -3,7 +3,9 @@
 use super::canonicalize::{
     AGGREGATE_CANONICALIZE_TIMEOUT, PER_ROOT_CANONICALIZE_TIMEOUT, canonicalize_roots_with_timeouts,
 };
-use super::client::{map_nmh_send_error, send_error_response, send_mandatory_to_client};
+use super::client::{
+    PendingDisconnectQueue, map_nmh_send_error, send_error_response, send_mandatory_to_client,
+};
 use super::{current_time_ms, now_safe_u64};
 use crate::client_conn::ClientHandle;
 use crate::correlation::{CorrelationTable, PendingRequest, timeout_response};
@@ -259,6 +261,7 @@ pub(super) fn sweep_expired_requests(
     nmh_writer: &NmhWriter,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let now = Instant::now();
     let now_ms = current_time_ms();
@@ -280,6 +283,7 @@ pub(super) fn sweep_expired_requests(
                 correlation,
                 clients,
                 staging,
+                pending_disconnects,
             );
             continue;
         }
@@ -303,10 +307,18 @@ pub(super) fn sweep_expired_requests(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
     }
 
-    sweep_expired_staging_queues(now, nmh_writer, correlation, clients, staging);
+    sweep_expired_staging_queues(
+        now,
+        nmh_writer,
+        correlation,
+        clients,
+        staging,
+        pending_disconnects,
+    );
 
     // Reclaim expired Staged / Delivered / PendingUnknown entries and closed-tab tombstones.
     if let Some(ref store) = staging.store {
@@ -321,6 +333,7 @@ fn sweep_expired_staging_queues(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     // Expire pending stage_files_request waiters blocked on a ProfileUpdated barrier.
     let timed_out_waiters =
@@ -341,6 +354,7 @@ fn sweep_expired_staging_queues(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
     }
 
@@ -358,6 +372,7 @@ fn sweep_expired_staging_queues(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
     }
 
@@ -390,6 +405,7 @@ fn sweep_expired_staging_queues(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
     }
 }
@@ -415,6 +431,7 @@ pub(super) fn handle_stage_completion(
     nmh_writer: &NmhWriter,
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let Some(task) = staging.active_tasks.remove(&done.task_id) else {
         return;
@@ -456,6 +473,7 @@ pub(super) fn handle_stage_completion(
         correlation,
         clients,
         staging,
+        pending_disconnects,
     );
 }
 
@@ -513,6 +531,7 @@ pub(super) fn dispatch_stage_request(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let (store, copy_id, started_policy_gen, allowed_roots, staging_root) =
         match prepare_stage_reservation(
@@ -533,6 +552,7 @@ pub(super) fn dispatch_stage_request(
                     correlation,
                     clients,
                     staging,
+                    pending_disconnects,
                 );
                 return;
             }
@@ -604,6 +624,7 @@ pub(super) fn send_stage_error(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let resp = Envelope::StageFilesResponse(StageFilesResponseEnvelope {
         v: PROTOCOL_VERSION_MAX,
@@ -618,6 +639,7 @@ pub(super) fn send_stage_error(
         correlation,
         clients,
         staging,
+        pending_disconnects,
     );
 }
 
@@ -627,6 +649,7 @@ pub(super) fn handle_profile_canonicalization_done(
     nmh_writer: &NmhWriter,
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     // Monotonic fence: ignore stale completions older than the latest received or applied seq.
     let is_stale_received = staging
@@ -662,7 +685,14 @@ pub(super) fn handle_profile_canonicalization_done(
             let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
             let _ = guard.apply_canonical_allowed_roots(roots_to_apply);
         }
-        cancel_revoked_unsent_uploads(&store, nmh_writer, correlation, clients, staging);
+        cancel_revoked_unsent_uploads(
+            &store,
+            nmh_writer,
+            correlation,
+            clients,
+            staging,
+            pending_disconnects,
+        );
     }
 
     staging.last_applied_profile_seq = Some(
@@ -688,6 +718,7 @@ pub(super) fn handle_profile_canonicalization_done(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
     }
 
@@ -698,7 +729,14 @@ pub(super) fn handle_profile_canonicalization_done(
             correlation.remove_by_forwarding_id(&upload.forwarding_id);
             continue;
         }
-        dispatch_upload_request(upload, nmh_writer, correlation, clients, staging);
+        dispatch_upload_request(
+            upload,
+            nmh_writer,
+            correlation,
+            clients,
+            staging,
+            pending_disconnects,
+        );
     }
 
     flush_ready_profile_sync_pongs(staging, nmh_writer);
@@ -740,6 +778,7 @@ pub(super) fn dispatch_upload_request(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let PendingUploadDispatch {
         connection_id,
@@ -774,6 +813,7 @@ pub(super) fn dispatch_upload_request(
                 correlation,
                 clients,
                 staging,
+                pending_disconnects,
             );
             return;
         }
@@ -816,6 +856,7 @@ pub(super) fn dispatch_upload_request(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
     }
 }
@@ -846,6 +887,7 @@ fn cancel_revoked_unsent_uploads(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging_for_send: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let violated_fwds = {
         let guard = store.lock().unwrap_or_else(|e| e.into_inner());
@@ -872,6 +914,7 @@ fn cancel_revoked_unsent_uploads(
                     correlation,
                     clients,
                     staging_for_send,
+                    pending_disconnects,
                 );
             }
         }
@@ -924,6 +967,7 @@ mod tests {
         let (nmh_writer, writer_handle) = crate::nmh_io::spawn_nmh_writer(std::io::sink());
         let mut correlation = CorrelationTable::new();
         let mut clients: HashMap<ConnectionId, ClientHandle> = HashMap::new();
+        let mut pending_disconnects = PendingDisconnectQueue::default();
 
         let conn_id = ConnectionId::new("conn_m4_r6").unwrap();
         let sess_id = "sess-m4-r6".to_owned();
@@ -972,6 +1016,7 @@ mod tests {
             &nmh_writer,
             &mut correlation,
             &mut clients,
+            &mut pending_disconnects,
         );
         assert!(!staging.active_tasks.contains_key(&1));
         assert_dup_invalid_params(
@@ -1002,6 +1047,7 @@ mod tests {
             &nmh_writer,
             &mut correlation,
             &mut clients,
+            &mut pending_disconnects,
         );
         assert!(staging.active_tasks.is_empty());
         assert_dup_invalid_params(

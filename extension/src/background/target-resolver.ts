@@ -70,6 +70,7 @@ import {
   type AxPruneNodeLike,
   LAYOUT_TABLE_ROLES,
   MODAL_ROLES,
+  NAMED_STATUS_LANDMARK_ROLES,
   STATUS_PRIORITY_MAX_BYTES,
   STATUS_PRIORITY_MAX_NODES,
   STATUS_PRIORITY_MAX_TEXT_LINES,
@@ -176,13 +177,6 @@ const INPUT_LIKE_ROLES = new Set<string>([
   "combobox",
   "spinbutton",
   "listbox",
-]);
-
-const NAMED_STATUS_LANDMARK_ROLES = new Set<string>([
-  "region",
-  "toolbar",
-  "contentinfo",
-  "group",
 ]);
 
 export interface BoundingBox {
@@ -3990,9 +3984,32 @@ export class TargetResolver implements ActionTargetResolverPort {
         (inModalSubtree ||
           slotFlags.modal.has(node) ||
           isActiveModalDomElement(tag, attrRole, attrs, nextHiddenSubtree));
-      const statusLabel = collectShadowMetadata
-        ? firstNonEmptyTrimmed(attrs["aria-label"], attrs.title)
-        : "";
+      let statusLabel = "";
+      if (
+        collectShadowMetadata &&
+        !nextHiddenSubtree &&
+        !nextModalSubtree &&
+        !inStatusSubtree &&
+        !slotFlags.status.has(node)
+      ) {
+        if (NAMED_STATUS_LANDMARK_ROLES.has(attrRole)) {
+          const ariaLabel = attrs["aria-label"]?.trim() ?? "";
+          if (ariaLabel !== "") {
+            statusLabel = ariaLabel;
+          } else {
+            const labelledByText = attrs["aria-labelledby"]?.trim()
+              ? extractAriaLabelledByText(node, {
+                  scopeNodesById,
+                  hostLightChildren,
+                  slotOwnershipMap,
+                })
+              : "";
+            statusLabel = firstNonEmptyTrimmed(labelledByText, attrs.title);
+          }
+        } else {
+          statusLabel = firstNonEmptyTrimmed(attrs["aria-label"], attrs.title);
+        }
+      }
       const nextStatusSubtree =
         collectShadowMetadata &&
         !nextHiddenSubtree &&
@@ -4115,7 +4132,7 @@ export class TargetResolver implements ActionTargetResolverPort {
             false,
             depth + 1,
             createSlotFlags(),
-            undefined,
+            childScopeInfo?.byId,
             childScopeInfo?.excludedIds,
           );
         }
@@ -4152,7 +4169,7 @@ export class TargetResolver implements ActionTargetResolverPort {
       false,
       0,
       createSlotFlags(),
-      undefined,
+      rootScopeInfo?.byId,
       rootScopeInfo?.excludedIds,
     );
   }
@@ -7563,9 +7580,21 @@ export class TargetResolver implements ActionTargetResolverPort {
                 shadowIncomplete = true;
                 break;
               }
+              const predictedShadowDepth = pending.shadowSession.baseDepth + 1;
+              const predictedLine = formatShadowCandidateLine(
+                predictedShadowDepth,
+                pending.prepared,
+                state.nextRefNum,
+              );
+              const predictedExtra = computeLineExtraBytes(
+                fbLines.length > 0,
+                predictedLine,
+                useJsonEscaping,
+                doubleEscapeBudget,
+              );
               const statusNodesOrBytesFull =
                 statusBudget.nodesUsed >= STATUS_PRIORITY_MAX_NODES ||
-                statusBudget.bytesUsed >= STATUS_PRIORITY_MAX_BYTES;
+                statusBudget.bytesUsed + predictedExtra > STATUS_PRIORITY_MAX_BYTES;
               if (statusNodesOrBytesFull) {
                 if (pending.prepared.interactive) {
                   overflowStatusShadow.push({

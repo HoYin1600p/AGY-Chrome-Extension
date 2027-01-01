@@ -1,6 +1,6 @@
 //! Inbound Native Messaging extension frame validation and routing.
 
-use super::client::{handle_client_disconnect, send_mandatory_to_client};
+use super::client::{PendingDisconnectQueue, handle_client_disconnect, send_mandatory_to_client};
 use super::staging_coord::{
     MAX_PENDING_SYNC_PONGS, ProfileCanonicalizationDone, StagingBrokerState,
 };
@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, warn};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_extension_frame<L>(
     envelope: Envelope,
     expected_profile_id: &ProfileId,
@@ -26,17 +27,33 @@ pub(super) fn handle_extension_frame<L>(
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
     on_profile_label: &mut L,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) where
     L: FnMut(Option<String>),
 {
     if let Err(err) = envelope.validate_for_transport(TransportDirection::NmhExtToHost) {
-        handle_invalid_extension_frame(envelope, err, nmh_writer, correlation, clients, staging);
+        handle_invalid_extension_frame(
+            envelope,
+            err,
+            nmh_writer,
+            correlation,
+            clients,
+            staging,
+            pending_disconnects,
+        );
         return;
     }
 
     match envelope {
         Envelope::Response(resp) => {
-            handle_extension_response(resp, nmh_writer, correlation, clients, staging);
+            handle_extension_response(
+                resp,
+                nmh_writer,
+                correlation,
+                clients,
+                staging,
+                pending_disconnects,
+            );
         }
         Envelope::ResumeSessionsResponse(res) => {
             let delivered = correlation.resolve_resume(&res.id, &res.connection_id, res.resumed);
@@ -57,10 +74,18 @@ pub(super) fn handle_extension_frame<L>(
                 clients,
                 staging,
                 on_profile_label,
+                pending_disconnects,
             );
         }
         Envelope::SessionClosed(closed) => {
-            handle_extension_session_closed(closed, nmh_writer, correlation, clients, staging);
+            handle_extension_session_closed(
+                closed,
+                nmh_writer,
+                correlation,
+                clients,
+                staging,
+                pending_disconnects,
+            );
         }
         Envelope::Ping(ping) => {
             handle_extension_ping(ping, nmh_writer, staging);
@@ -87,6 +112,7 @@ fn handle_invalid_extension_frame(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     warn!(
         kind = envelope.kind(),
@@ -126,6 +152,7 @@ fn handle_invalid_extension_frame(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
     }
 }
@@ -136,6 +163,7 @@ fn handle_extension_response(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let Some(resolved) = correlation.resolve_response(resp) else {
         debug!("discarding late or unknown extension response");
@@ -159,6 +187,7 @@ fn handle_extension_response(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
     }
 }
@@ -191,6 +220,7 @@ fn settle_response_staging(store: &SharedStagingStore, resolved: &ResolvedRespon
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_extension_event<L>(
     ev: EventEnvelope,
     expected_profile_id: &ProfileId,
@@ -199,6 +229,7 @@ fn handle_extension_event<L>(
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
     on_profile_label: &mut L,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) where
     L: FnMut(Option<String>),
 {
@@ -245,6 +276,7 @@ fn handle_extension_event<L>(
                     correlation,
                     clients,
                     staging,
+                    pending_disconnects,
                 );
             }
         }
@@ -332,6 +364,7 @@ fn handle_extension_session_closed(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     if closed.reason == "tab_closed"
         && let Some(ref store) = staging.store
@@ -363,6 +396,7 @@ fn handle_extension_session_closed(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
     }
 }

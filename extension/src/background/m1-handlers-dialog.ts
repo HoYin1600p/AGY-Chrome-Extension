@@ -152,7 +152,7 @@ async function fetchDialogTabMetadata(
     if (readRes.aborted) {
       return { ...fallback, blocked: false };
     }
-    if (!readRes.tab || !validateTabUrls(policy, readRes.tab, true).ok) {
+    if (!validateTabUrls(policy, readRes.tab, true).ok) {
       return { ...fallback, blocked: true };
     }
     return {
@@ -252,7 +252,7 @@ export async function handleDialogCommand(
   if (wantSnapshot) {
     if (followUpDialog) {
       snapshotSkippedReason = "dialog_active";
-    } else if (deps.attachmentCoordinator && deps.dialogCoordinator) {
+    } else if (deps.attachmentCoordinator) {
       const outcome = await capturePostActionSnapshot({
         deps: {
           policy: deps.policy,

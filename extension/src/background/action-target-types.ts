@@ -156,9 +156,11 @@ export function quadToBoundingBox(quad: ReadonlyArray<number>): BoundingBox | nu
   let maxX = -Infinity;
   let maxY = -Infinity;
   for (let i = 0; i < 8; i += 2) {
-    const x = quad[i]!;
-    const y = quad[i + 1]!;
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const x = quad.at(i);
+    const y = quad.at(i + 1);
+    if (x === undefined || y === undefined || !Number.isFinite(x) || !Number.isFinite(y)) {
+      return null;
+    }
     if (x < minX) minX = x;
     if (y < minY) minY = y;
     if (x > maxX) maxX = x;
@@ -284,10 +286,15 @@ export function attrsArrayToMap(
   const out: Record<string, string> = {};
   if (!attributes) return out;
   for (let i = 0; i + 1 < attributes.length; i += 2) {
-    const key = attributes[i];
-    const value = attributes[i + 1];
+    const key = attributes.at(i);
+    const value = attributes.at(i + 1);
     if (typeof key === "string" && typeof value === "string") {
-      out[key.toLowerCase()] = value;
+      Object.defineProperty(out, key.toLowerCase(), {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
   }
   return out;

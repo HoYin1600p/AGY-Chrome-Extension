@@ -240,6 +240,6 @@ function applyLoadedLeaseState(state: LeaseStoreState, data: unknown): void {
 export async function loadPolicyState(state: LeaseStoreState): Promise<void> {
   if (!state.storage) return;
   const raw = await state.storage.get([state.storageKey, PAUSE_STORAGE_KEY]);
-  applyLoadedPauseState(state, raw[PAUSE_STORAGE_KEY]);
-  applyLoadedLeaseState(state, raw[state.storageKey]);
+  applyLoadedPauseState(state, Object.getOwnPropertyDescriptor(raw, PAUSE_STORAGE_KEY)?.value);
+  applyLoadedLeaseState(state, Object.getOwnPropertyDescriptor(raw, state.storageKey)?.value);
 }
