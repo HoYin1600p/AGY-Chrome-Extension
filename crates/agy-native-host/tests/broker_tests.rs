@@ -5723,3 +5723,106 @@ async fn upload_dispatch_forwards_include_snapshot_flag() {
     let _ = broker_task.await.unwrap();
     staging_guard.cleanup_now();
 }
+
+#[tokio::test]
+async fn handshake_abort_emits_client_disconnected_before_same_session_resume() {
+    use agy_native_host::broker::{create_broker_ingress, run_broker_loop};
+
+    for iter in 0..20 {
+        let (_ext_rx, _ext_tx, ext_inner) = pipe_pair();
+        let (host_rx, host_tx, _host_inner) = pipe_pair();
+        let (nmh_tx, nmh_rx) = tokio::sync::mpsc::channel(8);
+        let (nmh_writer, writer_handle) = agy_native_host::nmh_io::spawn_nmh_writer(host_tx);
+        let channels = create_broker_ingress::<tokio::io::DuplexStream>(500);
+        let ingress = channels.ingress.clone();
+        let shutdown = channels.shutdown.clone();
+
+        let aborted_conn_id = ConnectionId::generate();
+        let retry_conn_id = ConnectionId::generate();
+        let session_id = format!("cs-abort-order-{iter}");
+        let claim = ResumeCredentialClaim {
+            session: SessionHandle::new("sess_abort_order").unwrap(),
+            resume_credential: hex64(0xab),
+        };
+
+        // Queue abort notice and immediate same-session resume request BEFORE the broker
+        // starts polling so both channels are guaranteed ready simultaneously.
+        ingress.notify_handshake_aborted(
+            aborted_conn_id.clone(),
+            session_id.clone(),
+            "handshake dropped after resume".to_owned(),
+        );
+        let ingress_for_resume = ingress.clone();
+        let retry_conn_clone = retry_conn_id.clone();
+        let session_for_resume = session_id.clone();
+        let resume_task = tokio::spawn(async move {
+            let _ = ingress_for_resume
+                .relay_resume(retry_conn_clone, session_for_resume, vec![claim])
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let config = NativeHostConfig {
+            resume_timeout_ms: 500,
+            shutdown_budget_ms: 500,
+            ..NativeHostConfig::default()
+        };
+        let hgen = HostGeneration::from_u64(1);
+        let prof = ProfileId::new("prof_abort_order").unwrap();
+        let broker_task = tokio::spawn(async move {
+            run_broker_loop(&config, &hgen, &prof, nmh_rx, nmh_writer, channels, || {}).await
+        });
+
+        let mut rx_first = PipeReader(host_rx.0.clone());
+        let first = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                read_frame::<_, Envelope>(&mut rx_first, MAX_NATIVE_TO_EXT_BYTES)
+                    .expect("read first frame")
+                    .expect("expected first frame")
+            }),
+        )
+        .await
+        .expect("timeout waiting for first frame")
+        .unwrap();
+
+        let mut rx_second = PipeReader(host_rx.0.clone());
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                read_frame::<_, Envelope>(&mut rx_second, MAX_NATIVE_TO_EXT_BYTES)
+                    .expect("read second frame")
+                    .expect("expected second frame")
+            }),
+        )
+        .await
+        .expect("timeout waiting for second frame")
+        .unwrap();
+
+        match first {
+            Envelope::ClientDisconnected(disc) => {
+                assert_eq!(disc.connection_id, aborted_conn_id, "iter {iter}");
+                assert_eq!(disc.client_session_id, session_id, "iter {iter}");
+            }
+            other => {
+                panic!("iter {iter}: expected ClientDisconnected before resume, got {other:?}")
+            }
+        }
+        match second {
+            Envelope::ResumeSessionsRequest(req) => {
+                assert_eq!(req.connection_id, retry_conn_id, "iter {iter}");
+                assert_eq!(req.client_session_id, session_id, "iter {iter}");
+            }
+            other => {
+                panic!("iter {iter}: expected ResumeSessionsRequest after abort, got {other:?}")
+            }
+        }
+
+        let _ = nmh_tx.send(agy_native_host::nmh_io::NmhInbound::Eof).await;
+        shutdown.cancel();
+        let _ = broker_task.await.unwrap();
+        let _ = resume_task.await;
+        ext_inner.close();
+        writer_handle.join().unwrap();
+    }
+}

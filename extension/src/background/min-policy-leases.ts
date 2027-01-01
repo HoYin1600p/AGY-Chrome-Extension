@@ -214,6 +214,51 @@ export function listAllLeases(state: LeaseStoreState): LeaseRecord[] {
   return Array.from(state.leasesByTab.values(), (record) => cloneClampedLease(state, record));
 }
 
+function leaseConflictResult(
+  message: string,
+  retryable: boolean,
+  leaseGeneration: string,
+  reason: string,
+): LeaseVerifyResult {
+  return {
+    ok: false,
+    error: makeProtocolError("TAB_LEASE_CONFLICT", message, "not_started", retryable, {
+      leaseGeneration,
+      reason,
+    }),
+  };
+}
+
+function classifyFrozenLeaseConflict(
+  tabId: number,
+  record: LeaseRecord,
+  session: SessionHandle,
+  connectionId: ConnectionId,
+): LeaseVerifyResult {
+  if (record.session !== session) {
+    return leaseConflictResult(
+      `Tab ${tabId} lease (generation ${record.leaseGeneration}) is frozen for a different session.`,
+      false,
+      record.leaseGeneration,
+      "session_mismatch",
+    );
+  }
+  if (record.ownerConnectionId !== connectionId) {
+    return leaseConflictResult(
+      `Control lease (generation ${record.leaseGeneration}) for tab ${tabId} is frozen for a different connection; resume the session or call browser_tab_claim with takeover: true to reclaim it if authorized.`,
+      false,
+      record.leaseGeneration,
+      "lease_frozen_different_connection",
+    );
+  }
+  return leaseConflictResult(
+    `Control lease (generation ${record.leaseGeneration}) for tab ${tabId} is frozen awaiting client resume.`,
+    true,
+    record.leaseGeneration,
+    "lease_frozen_awaiting_resume",
+  );
+}
+
 function classifyLeaseConflict(
   tabId: number,
   record: LeaseRecord,
@@ -221,54 +266,71 @@ function classifyLeaseConflict(
   connectionId: ConnectionId,
 ): LeaseVerifyResult | null {
   if (record.frozenAtMs !== undefined) {
-    if (record.session === session) {
-      return {
-        ok: false,
-        error: makeProtocolError(
-          "TAB_LEASE_CONFLICT",
-          `Control lease (generation ${record.leaseGeneration}) for tab ${tabId} is frozen awaiting client resume.`,
-          "not_started",
-          true,
-          { leaseGeneration: record.leaseGeneration, reason: "lease_frozen_awaiting_resume" },
-        ),
-      };
-    }
-    return {
-      ok: false,
-      error: makeProtocolError(
-        "TAB_LEASE_CONFLICT",
-        `Tab ${tabId} lease (generation ${record.leaseGeneration}) is frozen for a different session.`,
-        "not_started",
-        false,
-        { leaseGeneration: record.leaseGeneration, reason: "session_mismatch" },
-      ),
-    };
+    return classifyFrozenLeaseConflict(tabId, record, session, connectionId);
   }
   if (record.session !== session) {
-    return {
-      ok: false,
-      error: makeProtocolError(
-        "TAB_LEASE_CONFLICT",
-        `Session "${session}" does not own the active lease (generation ${record.leaseGeneration}) for tab ${tabId}.`,
-        "not_started",
-        false,
-        { leaseGeneration: record.leaseGeneration, reason: "session_mismatch" },
-      ),
-    };
+    return leaseConflictResult(
+      `Session "${session}" does not own the active lease (generation ${record.leaseGeneration}) for tab ${tabId}.`,
+      false,
+      record.leaseGeneration,
+      "session_mismatch",
+    );
   }
   if (record.ownerConnectionId !== connectionId) {
-    return {
-      ok: false,
-      error: makeProtocolError(
-        "TAB_LEASE_CONFLICT",
-        `Connection "${connectionId}" does not own the active lease (generation ${record.leaseGeneration}) for tab ${tabId}; resume the session or claim with takeover: true to replace it.`,
-        "not_started",
-        false,
-        { leaseGeneration: record.leaseGeneration, reason: "connection_mismatch" },
-      ),
-    };
+    return leaseConflictResult(
+      `Connection "${connectionId}" does not own the active lease (generation ${record.leaseGeneration}) for tab ${tabId}; resume the session or claim with takeover: true to replace it.`,
+      false,
+      record.leaseGeneration,
+      "connection_mismatch",
+    );
   }
   return null;
+}
+
+function needsPreviousCredentialPurge(
+  record: LeaseRecord | undefined,
+  session: SessionHandle,
+  connectionId: ConnectionId,
+): record is LeaseRecord {
+  return (
+    record !== undefined &&
+    record.frozenAtMs === undefined &&
+    record.session === session &&
+    record.ownerConnectionId === connectionId &&
+    record.previousResumeCredential !== undefined
+  );
+}
+
+export async function ensurePreviousCredentialPurgedRecord(
+  state: LeaseStoreState,
+  tabId: number,
+  session: SessionHandle,
+  connectionId: ConnectionId,
+): Promise<void> {
+  if (!needsPreviousCredentialPurge(state.leasesByTab.get(tabId), session, connectionId)) {
+    return;
+  }
+  await withLeaseTx(state, async () => {
+    const record = state.leasesByTab.get(tabId);
+    if (!needsPreviousCredentialPurge(record, session, connectionId)) {
+      return;
+    }
+    const prev = record.previousResumeCredential;
+    delete record.previousResumeCredential;
+    try {
+      await persistLeases(state);
+      state.leasesDirty = false;
+    } catch (err) {
+      if (
+        state.leasesByTab.get(tabId) === record &&
+        record.previousResumeCredential === undefined
+      ) {
+        record.previousResumeCredential = prev;
+      }
+      state.leasesDirty = true;
+      throw err;
+    }
+  });
 }
 
 export function verifyLeaseOwnerRecord(

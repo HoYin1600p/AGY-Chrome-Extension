@@ -4268,9 +4268,15 @@ async fn seed_resume_credential(
 #[tokio::test]
 async fn resume_timeout_preserves_credentials_and_falls_back_after_two_failures() {
     let cred = "a".repeat(64);
+    let cred_rotated = "b".repeat(64);
+    let cred_fresh = "c".repeat(64);
+    let cred_rotated_final = "d".repeat(64);
+    let cred_fresh_rotated = "e".repeat(64);
     let profile_id = ProfileId::new("prof_rfb").unwrap();
     let prof_gen1 = make_profile_gen("prof_rfb", "bsess_rfb", "inst_rfb1", 1, 5001, None);
     let prof_gen2 = make_profile_gen("prof_rfb", "bsess_rfb", "inst_rfb2", 2, 5002, None);
+    let prof_gen3 = make_profile_gen("prof_rfb", "bsess_rfb", "inst_rfb3", 3, 5003, None);
+    let prof_gen4 = make_profile_gen("prof_rfb", "bsess_rfb", "inst_rfb4", 4, 5004, None);
 
     let backend = Arc::new(FallibleMockBackend::new(vec![prof_gen1]));
     seed_resume_credential(
@@ -4288,6 +4294,67 @@ async fn resume_timeout_preserves_credentials_and_falls_back_after_two_failures(
                 read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
             {
                 let env = status_ok_envelope(req.id, "prof_rfb", "bsess_rfb", 2);
+                write_frame_async(&mut stream, &env, MAX_IPC_FRAME_BYTES)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+    let cred_fresh_for_gen3 = cred_fresh.clone();
+    backend
+        .set_handler("inst_rfb3", move |mut stream| {
+            let cred_fresh_for_gen3 = cred_fresh_for_gen3.clone();
+            async move {
+                while let Ok(Some(Envelope::Request(req))) =
+                    read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+                {
+                    let env = match req.command {
+                        CommandRequest::BrowserTabClaim(_) => {
+                            Envelope::Response(ResponseEnvelope {
+                                v: 1,
+                                id: req.id,
+                                body: ResponseBody::Ok {
+                                    result: Box::new(CommandResponse::BrowserTabClaim(
+                                        TabClaimOutput {
+                                            tab: make_tab_summary(56, "https://example.com/fresh"),
+                                            lease: SessionLeaseInfo {
+                                                session_handle: SessionHandle::new(
+                                                    "sess_rfb_fresh",
+                                                )
+                                                .unwrap(),
+                                                profile_id: ProfileId::new("prof_rfb").unwrap(),
+                                                browser_session_id: BrowserSessionId::new(
+                                                    "bsess_rfb",
+                                                )
+                                                .unwrap(),
+                                                lease_generation: LeaseGeneration::from_u64(1),
+                                                attachment_generation: None,
+                                                document_generation: None,
+                                                tab_id: 56,
+                                                resume_credential: Some(
+                                                    cred_fresh_for_gen3.clone(),
+                                                ),
+                                            },
+                                        },
+                                    )),
+                                },
+                            })
+                        }
+                        _ => status_ok_envelope(req.id, "prof_rfb", "bsess_rfb", 3),
+                    };
+                    write_frame_async(&mut stream, &env, MAX_IPC_FRAME_BYTES)
+                        .await
+                        .unwrap();
+                }
+            }
+        })
+        .await;
+    backend
+        .set_handler("inst_rfb4", |mut stream| async move {
+            while let Ok(Some(Envelope::Request(req))) =
+                read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+            {
+                let env = status_ok_envelope(req.id, "prof_rfb", "bsess_rfb", 4);
                 write_frame_async(&mut stream, &env, MAX_IPC_FRAME_BYTES)
                     .await
                     .unwrap();
@@ -4376,14 +4443,213 @@ async fn resume_timeout_preserves_credentials_and_falls_back_after_two_failures(
         "fallback must keep stored resume credentials intact"
     );
 
+    // Reconnect #4 (gen 3): fallback was one-shot, so preserved credential MUST be presented and rotated.
+    *backend.profiles.lock().await = vec![prof_gen3];
+    let rotated_for_hook = cred_rotated.clone();
+    backend
+        .set_handshake_hook(move |claims, _timeout| {
+            let rotated_for_hook = rotated_for_hook.clone();
+            async move {
+                Ok(claims
+                    .into_iter()
+                    .map(|c| ResumedSessionInfo {
+                        session: c.session,
+                        lease_generation: LeaseGeneration::from_u64(2),
+                        resume_credential: rotated_for_hook.clone(),
+                    })
+                    .collect())
+            }
+        })
+        .await;
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    // Claim a fresh lease while connected on gen 3.
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserTabClaim(agy_protocol::TabClaimInput {
+            tab_id: 56,
+            takeover: None,
+            reason: None,
+        }),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pool.resume_claim_count(&profile_id).await, 2);
+
+    // Reconnect #5 (gen 4): both rotated cred and newly claimed fresh cred MUST be presented and rotated.
+    *backend.profiles.lock().await = vec![prof_gen4];
+    let rot_a = cred_rotated_final.clone();
+    let rot_b = cred_fresh_rotated.clone();
+    backend
+        .set_handshake_hook(move |claims, _timeout| {
+            let rot_a = rot_a.clone();
+            let rot_b = rot_b.clone();
+            async move {
+                Ok(claims
+                    .into_iter()
+                    .map(|c| {
+                        let next_cred = if c.session.as_str() == "sess_rfb" {
+                            rot_a.clone()
+                        } else {
+                            rot_b.clone()
+                        };
+                        ResumedSessionInfo {
+                            session: c.session,
+                            lease_generation: LeaseGeneration::from_u64(3),
+                            resume_credential: next_cred,
+                        }
+                    })
+                    .collect())
+            }
+        })
+        .await;
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
     let claims_log = backend.seen_claims.lock().await;
-    assert_eq!(claims_log.len(), 4);
+    assert_eq!(claims_log.len(), 6);
     assert!(claims_log[0].is_empty());
     assert_eq!(claims_log[1].len(), 1);
     assert_eq!(claims_log[1][0].resume_credential, cred);
     assert_eq!(claims_log[2].len(), 1);
     assert_eq!(claims_log[2][0].resume_credential, cred);
     assert!(claims_log[3].is_empty());
+    assert_eq!(
+        claims_log[4].len(),
+        1,
+        "4th reconnect after fallback must present preserved credential again"
+    );
+    assert_eq!(claims_log[4][0].resume_credential, cred);
+
+    let mut gen4_pairs: Vec<(&str, &str)> = claims_log[5]
+        .iter()
+        .map(|c| (c.session.as_str(), c.resume_credential.as_str()))
+        .collect();
+    gen4_pairs.sort_unstable();
+    assert_eq!(
+        gen4_pairs,
+        vec![
+            ("sess_rfb", cred_rotated.as_str()),
+            ("sess_rfb_fresh", cred_fresh.as_str()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn pre_auth_connect_failure_does_not_trip_resume_fallback() {
+    let cred = "f".repeat(64);
+    let prof_gen1 = make_profile_gen("prof_pa", "bsess_pa", "inst_pa1", 1, 5101, None);
+    let prof_gen2 = make_profile_gen("prof_pa", "bsess_pa", "inst_pa2", 2, 5102, None);
+    let backend = Arc::new(FallibleMockBackend::new(vec![prof_gen1]));
+    seed_resume_credential(
+        &backend, "inst_pa1", "prof_pa", "bsess_pa", "sess_pa", &cred,
+    )
+    .await;
+    backend
+        .set_handler("inst_pa2", |mut stream| async move {
+            while let Ok(Some(Envelope::Request(req))) =
+                read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+            {
+                let env = status_ok_envelope(req.id, "prof_pa", "bsess_pa", 2);
+                write_frame_async(&mut stream, &env, MAX_IPC_FRAME_BYTES)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+
+    let pool = Arc::new(ClientPool::new(
+        Arc::clone(&backend) as Arc<dyn ProfileBackend>
+    ));
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserTabClaim(agy_protocol::TabClaimInput {
+            tab_id: 55,
+            takeover: None,
+            reason: None,
+        }),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    *backend.profiles.lock().await = vec![prof_gen2];
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let attempt_hook = Arc::clone(&attempt);
+    backend
+        .set_handshake_hook(move |_claims, _timeout| {
+            let n = attempt_hook.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match n {
+                    0 => Err(ProtocolError::new(
+                        ErrorCode::IpcDisconnected,
+                        "IPC I/O error: pipe not found",
+                        false,
+                        Outcome::NotStarted,
+                    )),
+                    1 => Err(ProtocolError::new(
+                        ErrorCode::IpcDisconnected,
+                        "IPC connection closed: peer closed stream before auth_challenge",
+                        false,
+                        Outcome::NotStarted,
+                    )),
+                    2 => Err(ProtocolError::new(
+                        ErrorCode::Timeout,
+                        "IPC operation timed out: named pipe remained busy past 10s",
+                        false,
+                        Outcome::NotStarted,
+                    )),
+                    _ => Ok(Vec::new()),
+                }
+            }
+        })
+        .await;
+
+    for _ in 0..3 {
+        assert!(
+            pool.call_command(
+                None,
+                None,
+                CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+                CancellationToken::new(),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    // 4th attempt succeeds and must STILL present `cred` (pre-auth errors never consumed strikes).
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let claims_log = backend.seen_claims.lock().await;
+    assert_eq!(claims_log.len(), 5);
+    for entry in &claims_log[1..=4] {
+        assert_eq!(entry.len(), 1);
+        assert_eq!(entry[0].resume_credential, cred);
+    }
 }
 
 #[tokio::test]

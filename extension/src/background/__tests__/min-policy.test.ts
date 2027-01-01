@@ -1207,7 +1207,7 @@ describe("MinPolicy lease store", () => {
     // Freeze lease.
     await policy.freezeForDisconnect("cs_1", "conn_1", "drop");
 
-    // Frozen + matching session -> retryable: true.
+    // Frozen + matching session + same connection -> retryable: true.
     const frozenMatch = policy.verifyLeaseOwner(12, "sess_owner", "conn_1");
     expect(frozenMatch.ok).toBe(false);
     if (!frozenMatch.ok) {
@@ -1217,6 +1217,20 @@ describe("MinPolicy lease store", () => {
       expect(frozenMatch.error.details).toEqual({
         leaseGeneration: lease.leaseGeneration,
         reason: "lease_frozen_awaiting_resume",
+      });
+    }
+
+    // Frozen + matching session + different connection -> retryable: false, hints takeover: true.
+    const frozenDiffConn = policy.verifyLeaseOwner(12, "sess_owner", "conn_2");
+    expect(frozenDiffConn.ok).toBe(false);
+    if (!frozenDiffConn.ok) {
+      expect(frozenDiffConn.error.code).toBe("TAB_LEASE_CONFLICT");
+      expect(frozenDiffConn.error.retryable).toBe(false);
+      expect(frozenDiffConn.error.message).toContain(`generation ${lease.leaseGeneration}`);
+      expect(frozenDiffConn.error.message).toContain("takeover: true");
+      expect(frozenDiffConn.error.details).toEqual({
+        leaseGeneration: lease.leaseGeneration,
+        reason: "lease_frozen_different_connection",
       });
     }
 
@@ -1231,6 +1245,125 @@ describe("MinPolicy lease store", () => {
         reason: "session_mismatch",
       });
     }
+  });
+
+  it("ensurePreviousCredentialPurged fails closed on delayed/rejected storage.set() and persists purge durably across reload", async () => {
+    const base = createMemoryStorage();
+    let holdNextSet = false;
+    let rejectHeldSet = false;
+    let releaseHeldSet!: () => void;
+    let heldSetStartedResolve!: () => void;
+    let heldSetStarted = new Promise<void>((resolve) => {
+      heldSetStartedResolve = resolve;
+    });
+
+    const storage: SessionStorageLike = {
+      get: (k) => base.get(k),
+      set: async (items) => {
+        if (holdNextSet) {
+          holdNextSet = false;
+          heldSetStartedResolve();
+          await new Promise<void>((resolve, reject) => {
+            releaseHeldSet = () => {
+              if (rejectHeldSet) {
+                reject(new Error("purge write failed"));
+              } else {
+                resolve();
+              }
+            };
+          });
+        }
+        return base.set(items);
+      },
+    };
+
+    const randomHex = makeHexSequence();
+    const policy = new MinPolicy({
+      storage,
+      ownExtensionId: OWN_EXT_ID,
+      graceMs: DEFAULT_LEASE_GRACE_MS,
+      randomHex,
+    });
+    const initial = await policy.createLease({
+      session: "sess_purge",
+      ownerConnectionId: "conn_1",
+      clientSessionId: "cs_1",
+      tabId: 79,
+    });
+    const credA = initial.resumeCredential;
+    await policy.freezeForDisconnect("cs_1", "conn_1", "eof");
+    const resumed = await policy.resumeClaims("cs_1", "conn_2", [
+      { session: "sess_purge", resumeCredential: credA },
+    ]);
+    const credB = resumed[0]!.resumeCredential;
+
+    // 1. Mismatched connection/session and frozen state are no-ops.
+    await policy.ensurePreviousCredentialPurged(79, "sess_other", "conn_2");
+    await policy.ensurePreviousCredentialPurged(79, "sess_purge", "conn_1");
+    expect(policy.getLeaseForTab(79)?.previousResumeCredential).toBe(credA);
+
+    // 2. Delayed + rejected storage.set() fails closed and keeps memory + storage consistent.
+    holdNextSet = true;
+    rejectHeldSet = true;
+    let purgeSettled = false;
+    const failedPurge = policy
+      .ensurePreviousCredentialPurged(79, "sess_purge", "conn_2")
+      .finally(() => {
+        purgeSettled = true;
+      });
+    await heldSetStarted;
+    expect(purgeSettled).toBe(false);
+    releaseHeldSet();
+    await expect(failedPurge).rejects.toThrow("purge write failed");
+    expect(policy.getLeaseForTab(79)?.previousResumeCredential).toBe(credA);
+
+    const afterFailReload = new MinPolicy({
+      storage,
+      ownExtensionId: OWN_EXT_ID,
+      graceMs: DEFAULT_LEASE_GRACE_MS,
+      randomHex,
+    });
+    await afterFailReload.load();
+    expect(afterFailReload.getLeaseForTab(79)?.previousResumeCredential).toBe(credA);
+
+    // 3. Delayed + succeeding storage.set() durably removes previousResumeCredential across reload.
+    heldSetStarted = new Promise<void>((resolve) => {
+      heldSetStartedResolve = resolve;
+    });
+    holdNextSet = true;
+    rejectHeldSet = false;
+    let okPurgeSettled = false;
+    const okPurge = policy
+      .ensurePreviousCredentialPurged(79, "sess_purge", "conn_2")
+      .finally(() => {
+        okPurgeSettled = true;
+      });
+    await heldSetStarted;
+    expect(okPurgeSettled).toBe(false);
+    releaseHeldSet();
+    await okPurge;
+
+    const reloaded = new MinPolicy({
+      storage,
+      ownExtensionId: OWN_EXT_ID,
+      graceMs: DEFAULT_LEASE_GRACE_MS,
+      randomHex,
+    });
+    await reloaded.load();
+    expect(reloaded.getLeaseForTab(79)?.previousResumeCredential).toBeUndefined();
+
+    // After a subsequent disconnect, credA cannot be replayed while credB still resumes.
+    expect(await reloaded.freezeForDisconnect("cs_1", "conn_2", "later_eof")).toBe(1);
+    expect(
+      await reloaded.resumeClaims("cs_1", "conn_3", [
+        { session: "sess_purge", resumeCredential: credA },
+      ]),
+    ).toEqual([]);
+    expect(
+      await reloaded.resumeClaims("cs_1", "conn_3", [
+        { session: "sess_purge", resumeCredential: credB },
+      ]),
+    ).toHaveLength(1);
   });
 
   it("waitForPendingLeaseMutations awaits a single snapshot and rejects cleanly on AbortSignal", async () => {

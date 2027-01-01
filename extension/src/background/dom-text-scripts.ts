@@ -115,7 +115,7 @@ const SHARED_FLAT_DOM_HELPERS = `
     if (SKIPPED_TAGS[tag]) return true;
     if (style && style.display === "none") return true;
     if (hasAttr(el, "hidden") || el.hidden === true) return true;
-    if (tag === "DIALOG" && !hasAttr(el, "open") && el.open !== true) return true;
+    if (tag === "DIALOG" && !hasAttr(el, "open") && el.open !== true && !hasAttr(el, "popover")) return true;
     return false;
   }
 
@@ -180,7 +180,7 @@ const SHARED_FLAT_DOM_HELPERS = `
         if (isOverlayEl(cur)) return true;
         var cTag = String(cur.tagName || cur.nodeName || "").toUpperCase();
         if (SKIPPED_TAGS[cTag] || hasAttr(cur, "hidden") || cur.hidden === true) continue;
-        if (cTag === "DIALOG" && !hasAttr(cur, "open") && cur.open !== true) continue;
+        if (cTag === "DIALOG" && !hasAttr(cur, "open") && cur.open !== true && !hasAttr(cur, "popover")) continue;
       }
       var kids = cur.childNodes;
       if (!kids) continue;
@@ -233,7 +233,7 @@ const SHARED_FLAT_DOM_HELPERS = `
         var cTag = String(cur.tagName || cur.nodeName || "").toUpperCase();
         if (cTag === "SELECT" && isSensitiveControl(cur)) return true;
         if (SKIPPED_TAGS[cTag] || hasAttr(cur, "hidden") || cur.hidden === true) continue;
-        if (cTag === "DIALOG" && !hasAttr(cur, "open") && cur.open !== true) continue;
+        if (cTag === "DIALOG" && !hasAttr(cur, "open") && cur.open !== true && !hasAttr(cur, "popover")) continue;
       }
       var kids = cur.childNodes;
       if (!kids) continue;
@@ -384,14 +384,18 @@ const SHARED_FLAT_DOM_HELPERS = `
         }
         var minIdx = els.length > remaining ? els.length - remaining : 0;
         if (minIdx > 0) incomplete = true;
+        var discovered = [];
         for (var ei = els.length - 1; ei >= minIdx; ei--) {
           elementsScanned++;
           if ((elementsScanned & 1023) === 0 && nowMs() >= deadlineMs) {
             incomplete = true;
-            return;
+            break;
           }
           var sr = getOpenShadowRoot(els[ei]);
-          if (sr && !seenRoots.has(sr)) rootStack.push(sr);
+          if (sr && !seenRoots.has(sr)) discovered.push(sr);
+        }
+        for (var di = discovered.length - 1; di >= 0; di--) {
+          rootStack.push(discovered[di]);
         }
         return;
       }
@@ -456,6 +460,16 @@ const SHARED_FLAT_DOM_HELPERS = `
     }
     if (rootStack.length > 0) incomplete = true;
     return { targets: targets, incomplete: incomplete };
+  }
+
+  function capTextSafe(str) {
+    if (!str || str.length <= MAX_CHARS) return str;
+    var end = MAX_CHARS;
+    var last = str.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) {
+      end -= 1;
+    }
+    return str.slice(0, end);
   }
 
   function extractFlatDomText(root, redactedToken, treatAsTargetedNode, allowNativeOverflowFallback, sharedDeadlineMs) {
@@ -611,7 +625,7 @@ const SHARED_FLAT_DOM_HELPERS = `
       if (!overlaySeen && !sensitiveSelectSeen && !shadowOrSlotSeen) {
         var overflowFallback =
           typeof root.innerText === "string" ? root.innerText : (root.textContent || "");
-        return { text: overflowFallback, overflow: true };
+        return { text: capTextSafe(overflowFallback), overflow: true };
       }
       rootNeedsWalk = true;
     }
@@ -648,8 +662,12 @@ const SHARED_FLAT_DOM_HELPERS = `
       if (outLen + str.length > MAX_CHARS) {
         var remain = MAX_CHARS - outLen;
         if (remain > 0) {
-          chunks.push(str.slice(0, remain));
-          outLen = MAX_CHARS;
+          var last = str.charCodeAt(remain - 1);
+          if (last >= 0xd800 && last <= 0xdbff) remain -= 1;
+          if (remain > 0) {
+            chunks.push(str.slice(0, remain));
+            outLen += remain;
+          }
         }
         overflow = true;
         return;
@@ -877,10 +895,11 @@ const SHARED_FLAT_DOM_HELPERS = `
       totalOverflow &&
       !overlaySeen &&
       !sensitiveSelectSeen &&
+      !shadowOrSlotSeen &&
       typeof root.innerText === "string" &&
       root.innerText.length > walkedText.length
     ) {
-      return { text: root.innerText, overflow: true };
+      return { text: capTextSafe(root.innerText), overflow: true };
     }
     return { text: walkedText, overflow: totalOverflow };
   }
@@ -981,23 +1000,18 @@ export function buildTextWaitExpression(text: string): string {
   if (nativeFull.indexOf(needle) !== -1 && !hasOverlay(root) && !hasSensitiveSelect(root)) {
     return buildMatchResult(nativeFull, false);
   }
-  var sharedDeadlineMs = nowMs() + MAX_MS;
-  var modalScan = collectActiveModalTargets(root, sharedDeadlineMs);
-  var anyModalOverflow = modalScan.incomplete;
+  var MODAL_PHASE_MAX_MS = 50;
+  var modalDeadlineMs = nowMs() + MODAL_PHASE_MAX_MS;
+  var modalScan = collectActiveModalTargets(root, modalDeadlineMs);
   for (var mi = 0; mi < modalScan.targets.length; mi++) {
-    if (nowMs() >= sharedDeadlineMs) {
-      anyModalOverflow = true;
+    if (nowMs() >= modalDeadlineMs) {
       break;
     }
-    var mFlat = extractFlatDomText(modalScan.targets[mi], "[REDACTED]", false, false, sharedDeadlineMs);
-    if (mFlat.overflow) anyModalOverflow = true;
+    var mFlat = extractFlatDomText(modalScan.targets[mi], "[REDACTED]", false, false, modalDeadlineMs);
     var mMatch = buildMatchResult(mFlat.text, mFlat.overflow);
     if (mMatch.matched) return mMatch;
   }
-  if (nowMs() >= sharedDeadlineMs) {
-    return { matched: false, snippet: "", overflow: true };
-  }
-  var flat = extractFlatDomText(root, "[REDACTED]", false, false, sharedDeadlineMs);
-  return buildMatchResult(flat.text, flat.overflow || anyModalOverflow);
+  var flat = extractFlatDomText(root, "[REDACTED]", false, false);
+  return buildMatchResult(flat.text, flat.overflow);
 })()`;
 }

@@ -15,6 +15,27 @@ import {
   normalizeCommandError,
 } from "./m1-handlers-shared.js";
 
+async function awaitPreDispatchLeaseSync(
+  deps: M1SharedDeps,
+  entry: Omit<InFlightRequest, "controller">,
+  signal: AbortSignal,
+): Promise<void> {
+  await deps.policy.waitForPendingLeaseMutations(signal);
+  if (signal.aborted) {
+    throw signal.reason ?? createAbortError();
+  }
+  if (entry.tabId !== undefined && entry.session && entry.connectionId) {
+    await deps.policy.ensurePreviousCredentialPurged(
+      entry.tabId,
+      entry.session,
+      entry.connectionId,
+    );
+  }
+  if (signal.aborted) {
+    throw signal.reason ?? createAbortError();
+  }
+}
+
 async function runWithInFlightRequest(
   deps: M1SharedDeps,
   params: {
@@ -55,7 +76,7 @@ async function runWithInFlightRequest(
   }, deadlineMs);
 
   try {
-    await deps.policy.waitForPendingLeaseMutations(controller.signal);
+    await awaitPreDispatchLeaseSync(deps, params.entry, controller.signal);
     const result = await execute(controller.signal, deadlineAt);
     return {
       v: 1,

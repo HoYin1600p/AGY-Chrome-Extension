@@ -276,6 +276,7 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
         hitModalNodeCap: false,
         newlyAttached: 0
       };
+      var seenModalHosts = new Set();
       if (typeof document.querySelectorAll === "function") {
         try {
           var modals = document.querySelectorAll(MODAL_SELECTOR);
@@ -292,6 +293,7 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
               }
               var modalEl = modals[m];
               if (modalEl && modalEl.nodeType === 1) {
+                seenModalHosts.add(modalEl);
                 scanSubtree(modalEl, 0, true, state);
               }
             }
@@ -302,16 +304,32 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
         } catch (_err) {}
       }
       if (!done && !state.hitNodeCap && !state.hitTimeCap) {
-        var seenShadowModalHosts = new WeakSet();
         var shadowModalHosts = [];
+        var probedNodes = 0;
+        var hasProbeBudget = function() {
+          if (state.hitNodeCap || state.hitTimeCap) return false;
+          if (state.scannedCount + probedNodes >= state.maxNodes) {
+            state.hitNodeCap = true;
+            nodeOverflow = true;
+            return false;
+          }
+          if (state.deadlineMs !== null && Date.now() >= state.deadlineMs) {
+            state.hitTimeCap = true;
+            nodeOverflow = true;
+            return false;
+          }
+          probedNodes += 1;
+          return true;
+        };
         if (typeof document.querySelectorAll === "function") {
           try {
             var openEls = document.querySelectorAll("[open]");
             if (openEls && typeof openEls.length === "number") {
               for (var oe = 0; oe < openEls.length; oe++) {
+                if (done || !hasProbeBudget()) break;
                 var openEl = openEls[oe];
-                if (openEl && openEl.nodeType === 1 && !seenShadowModalHosts.has(openEl) && hasOpenShadowModal(openEl)) {
-                  seenShadowModalHosts.add(openEl);
+                if (openEl && openEl.nodeType === 1 && !seenModalHosts.has(openEl) && hasOpenShadowModal(openEl)) {
+                  seenModalHosts.add(openEl);
                   shadowModalHosts.push(openEl);
                 }
               }
@@ -319,16 +337,17 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
           } catch (_errOpen) {}
         }
         var bodyForShadowModals = document.body;
-        if (bodyForShadowModals) {
+        if (!done && !state.hitNodeCap && !state.hitTimeCap && bodyForShadowModals) {
           var bmChildren = bodyForShadowModals.children;
           if (!bmChildren || typeof bmChildren.length !== "number") {
             bmChildren = bodyForShadowModals.childNodes;
           }
           if (bmChildren && typeof bmChildren.length === "number") {
             for (var bm = bmChildren.length - 1; bm >= 0; bm--) {
+              if (done || !hasProbeBudget()) break;
               var bmChild = bmChildren[bm];
-              if (bmChild && bmChild.nodeType === 1 && !seenShadowModalHosts.has(bmChild) && hasOpenShadowModal(bmChild)) {
-                seenShadowModalHosts.add(bmChild);
+              if (bmChild && bmChild.nodeType === 1 && !seenModalHosts.has(bmChild) && hasOpenShadowModal(bmChild)) {
+                seenModalHosts.add(bmChild);
                 shadowModalHosts.push(bmChild);
               }
             }

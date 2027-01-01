@@ -880,12 +880,13 @@ describe("dom-text-scripts", () => {
       overflow: false,
     });
 
-    // 4. Shared extraction deadline fails closed (overflow: true) across modal + fallback.
+    // 4. Modal phase timeout does NOT starve full-page fallback; fallback failing its own budget returns overflow: true.
     const origNow = performance.now.bind(performance);
     let tick = 0;
     performance.now = () => {
       tick += 1;
-      // Call 1 sets sharedDeadlineMs = 0 + 150; subsequent calls exceed 150.
+      // Call 1 sets modalDeadlineMs = 0 + 50; call 2 exceeds modalDeadlineMs (200 >= 50).
+      // Fallback starts at 200 (markDeadlineMs = 350); subsequent calls return 200 so fallback completes.
       return tick === 1 ? 0 : 200;
     };
     try {
@@ -898,14 +899,35 @@ describe("dom-text-scripts", () => {
       expect(runScript(buildTextWaitExpression("Missing Needle"), deadlineBody)).toEqual({
         matched: false,
         snippet: "",
+        overflow: false,
+      });
+    } finally {
+      performance.now = origNow;
+    }
+
+    let fbTick = 0;
+    performance.now = () => {
+      fbTick += 1;
+      // Exceed both modal deadline AND fallback mark+walk deadlines monotonically.
+      return fbTick * 200;
+    };
+    try {
+      const slowFallbackBody = el("BODY", {
+        innerText: "",
+        childNodes: [el("X-HOST", { shadowRoot: { mode: "open", childNodes: [text("Later")] } })],
+        querySelectorAll: () => [],
+        querySelector: () => null,
+      });
+      expect(runScript(buildTextWaitExpression("Missing Needle"), slowFallbackBody)).toEqual({
+        matched: false,
+        snippet: "",
         overflow: true,
       });
     } finally {
       performance.now = origNow;
     }
 
-    // 5. Large page with a shadow child: read_text falls back to longer native innerText with overflow: true,
-    //    while buildTextWaitExpression does NOT use the shadow-blind native overflow fallback.
+    // 5. Large page with a shadow child: neither read_text nor buildTextWaitExpression uses the shadow-blind native overflow fallback.
     const manyKids: MockNode[] = [
       el("DIV", { innerText: "Head", childNodes: [text("Head")] }),
     ];
@@ -928,7 +950,8 @@ describe("dom-text-scripts", () => {
       overflow: boolean;
     };
     expect(readRes.overflow).toBe(true);
-    expect(readRes.text).toBe(nativeBodyText);
+    expect(readRes.text).toContain("Head");
+    expect(readRes.text).not.toBe(nativeBodyText);
 
     const waitRes = runScript(buildTextWaitExpression("Shadow Footer"), largeShadowBody) as {
       matched: boolean;
@@ -936,5 +959,249 @@ describe("dom-text-scripts", () => {
     };
     expect(waitRes.overflow).toBe(true);
     expect(waitRes.matched).toBe(false);
+  });
+
+  it("Round 2: handles open vs closed <dialog popover> across read, wait, and fallback overlay/select scans", () => {
+    const openPopover = el("DIALOG", {
+      attributes: { popover: "auto" },
+      style: { display: "block" },
+      childNodes: [text("Visible Popover Text")],
+    });
+    const closedPopover = el("DIALOG", {
+      attributes: { popover: "auto" },
+      style: { display: "none" },
+      childNodes: [text("Hidden Closed Popover")],
+    });
+    const shadowMarker = el("X-MARKER", { shadowRoot: { mode: "open", childNodes: [] } });
+    const body = el("BODY", {
+      innerText: "",
+      childNodes: [openPopover, closedPopover, shadowMarker],
+    });
+    const readRes = runScript(buildPageReadTextExpression(), body) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(readRes.overflow).toBe(false);
+    expect(readRes.text).toContain("Visible Popover Text");
+    expect(readRes.text).not.toContain("Hidden Closed Popover");
+
+    expect(runScript(buildTextWaitExpression("Visible Popover Text"), body)).toMatchObject({
+      matched: true,
+      snippet: "Visible Popover Text",
+      overflow: false,
+    });
+    expect(runScript(buildTextWaitExpression("Hidden Closed Popover"), body)).toMatchObject({
+      matched: false,
+      overflow: false,
+    });
+
+    // Fallback DFS loops in hasOverlay and hasSensitiveSelect (no querySelector/querySelectorAll)
+    // must enter <dialog popover> so overlays and sensitive selects inside it fail closed.
+    const popoverWithOverlay = el("DIALOG", {
+      attributes: { popover: "auto" },
+      style: { display: "block" },
+      childNodes: [
+        el("AGY-CHROME-OVERLAY", { childNodes: [text("POPOVER_OVERLAY_SECRET")] }),
+      ],
+    });
+    const overlayBody = el("BODY", {
+      innerText: "POPOVER_OVERLAY_SECRET",
+      childNodes: [popoverWithOverlay],
+    });
+    expect(runScript(buildTextWaitExpression("POPOVER_OVERLAY_SECRET"), overlayBody)).toMatchObject({
+      matched: false,
+    });
+
+    const popoverWithSecretSelect = el("DIALOG", {
+      attributes: { popover: "auto" },
+      style: { display: "block" },
+      childNodes: [
+        el("SELECT", {
+          attributes: { autocomplete: "cc-number" },
+          childNodes: [el("OPTION", { childNodes: [text("4111-SECRET")] })],
+        }),
+      ],
+    });
+    const selectBody = el("BODY", {
+      innerText: "4111-SECRET",
+      childNodes: [popoverWithSecretSelect],
+    });
+    expect(runScript(buildTextWaitExpression("4111-SECRET"), selectBody)).toMatchObject({
+      matched: false,
+    });
+  });
+
+  it("Round 2: does not let modal scan overflow or >32 modal candidates poison present:false full-page waits", () => {
+    const modals: MockNode[] = [];
+    for (let i = 0; i < 40; i += 1) {
+      modals.push(
+        el("DIV", {
+          attributes: { role: "dialog" },
+          childNodes: [text(`Modal ${i}`)],
+        }),
+      );
+    }
+    const over50k = new Array<MockNode>(50_005);
+    for (let i = 0; i < over50k.length; i += 1) {
+      over50k[i] = el("SPAN", {});
+    }
+    const allEls = [...modals, ...over50k];
+    const body = el("BODY", {
+      innerText: "",
+      childNodes: modals,
+      querySelectorAll: (sel: string) => {
+        if (sel.includes("dialog[open]")) return modals;
+        if (sel === "*") return allEls;
+        return [];
+      },
+      querySelector: () => null,
+    });
+    for (const m of modals) m.parentNode = body;
+
+    expect(runScript(buildTextWaitExpression("Definitely Absent"), body)).toEqual({
+      matched: false,
+      snippet: "",
+      overflow: false,
+    });
+  });
+
+  it("Round 2: pops tail-appended modal host ahead of >1,024 earlier shadow hosts", () => {
+    const earlierHosts: MockNode[] = [];
+    for (let i = 0; i < 1050; i += 1) {
+      earlierHosts.push(
+        el("EARLY-CARD", {
+          shadowRoot: {
+            mode: "open",
+            nodeType: 11,
+            childNodes: [el("SPAN", { childNodes: [text(`Card ${i}`)] })],
+            querySelectorAll: () => [],
+          },
+        }),
+      );
+    }
+    const innerOpenDialog = el("DIALOG", {
+      attributes: { open: "" },
+      childNodes: [text("Tail Sessions Dialog")],
+      getBoundingClientRect: () => ({ width: 400, height: 300 }),
+      checkVisibility: () => true,
+    });
+    const tailModalHost = el("MD-DIALOG", {
+      attributes: { open: "" },
+      style: { display: "contents" },
+      getBoundingClientRect: () => ({ width: 0, height: 0 }),
+    });
+    const tailSr = {
+      mode: "open",
+      nodeType: 11,
+      host: tailModalHost,
+      childNodes: [innerOpenDialog],
+      querySelector: (sel: string) => (sel === "dialog[open]" ? innerOpenDialog : null),
+      querySelectorAll: (sel: string) => (sel.includes("dialog[open]") ? [innerOpenDialog] : []),
+    };
+    innerOpenDialog.parentNode = tailSr;
+    tailModalHost.shadowRoot = tailSr;
+
+    const allEls = [...earlierHosts, tailModalHost];
+    const body = el("BODY", {
+      innerText: "Background page",
+      childNodes: allEls,
+      querySelectorAll: (sel: string) => (sel === "*" ? allEls : []),
+      querySelector: () => null,
+    });
+    for (const h of allEls) h.parentNode = body;
+
+    expect(runScript(buildTextWaitExpression("Tail Sessions Dialog"), body)).toMatchObject({
+      matched: true,
+      snippet: "Tail Sessions Dialog",
+      overflow: false,
+    });
+  });
+
+  it("Round 2: reserves fresh full-page walk budget after modal scan/markOverflow for non-modal shadow text", () => {
+    const origNow = performance.now.bind(performance);
+    let calls = 0;
+    performance.now = () => {
+      calls += 1;
+      // Call 1: modalDeadlineMs = 0 + 50
+      // Call 2: inside collectActiveModalTargets -> 60 (>= 50, exits modal phase immediately)
+      // Call 3: fallback startMs = 60 -> markDeadlineMs = 210
+      // Call 4+: inside fallback mark/walk -> 70 (< 210, completes cleanly)
+      if (calls === 1) return 0;
+      if (calls === 2) return 60;
+      if (calls === 3) return 60;
+      return 70;
+    };
+    try {
+      const shadowHost = el("MY-TOAST", {
+        shadowRoot: {
+          mode: "open",
+          nodeType: 11,
+          childNodes: [text("Non-modal Shadow Toast")],
+        },
+      });
+      const body = el("BODY", {
+        innerText: "Light only",
+        childNodes: [shadowHost],
+        querySelectorAll: () => [],
+        querySelector: () => null,
+      });
+      expect(runScript(buildTextWaitExpression("Non-modal Shadow Toast"), body)).toEqual({
+        matched: true,
+        snippet: "Non-modal Shadow Toast",
+        matchOffset: 0,
+        matchLength: 22,
+        contextComplete: true,
+        overflow: false,
+      });
+    } finally {
+      performance.now = origNow;
+    }
+  });
+
+  it("Round 2: caps native overflow fallback safely at MAX_CHARS without splitting surrogate pairs or dropping open-shadow text", () => {
+    // 1. Light-only overflow with a surrogate pair straddling MAX_CHARS boundary.
+    const prefix = "a".repeat(FLAT_DOM_TEXT_MAX_CHARS - 1);
+    const hugeNative = `${prefix}\uD83D\uDE00TAIL_AFTER_CAP`;
+    const manyLight: MockNode[] = new Array(FLAT_DOM_TEXT_MAX_NODES + 5);
+    for (let i = 0; i < manyLight.length; i += 1) {
+      manyLight[i] = el("SPAN", {});
+    }
+    const cappedBody = el("BODY", {
+      innerText: hugeNative,
+      childNodes: manyLight,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+    const cappedRes = runScript(buildPageReadTextExpression(), cappedBody) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(cappedRes.overflow).toBe(true);
+    expect(cappedRes.text.length).toBe(FLAT_DOM_TEXT_MAX_CHARS - 1);
+    const lastCode = cappedRes.text.charCodeAt(cappedRes.text.length - 1);
+    expect(lastCode >= 0xd800 && lastCode <= 0xdbff).toBe(false);
+
+    // 2. Open-shadow host present before overflow spans: read_text preserves walked open-shadow text instead of native innerText.
+    const headShadow = el("MY-MODAL", {
+      shadowRoot: { mode: "open", childNodes: [text("OPEN_SHADOW_TEXT")] },
+    });
+    const shadowOverflowKids: MockNode[] = [headShadow];
+    for (let i = 0; i < FLAT_DOM_TEXT_MAX_NODES + 5; i += 1) {
+      shadowOverflowKids.push(el("SPAN", {}));
+    }
+    const longerLightNative = `LIGHT_ONLY_${"X".repeat(500)}`;
+    const shadowBody = el("BODY", {
+      innerText: longerLightNative,
+      childNodes: shadowOverflowKids,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+    const shadowRes = runScript(buildPageReadTextExpression(), shadowBody) as {
+      text: string;
+      overflow: boolean;
+    };
+    expect(shadowRes.overflow).toBe(true);
+    expect(shadowRes.text).toContain("OPEN_SHADOW_TEXT");
+    expect(shadowRes.text).not.toBe(longerLightNative);
   });
 });

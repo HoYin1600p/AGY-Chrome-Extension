@@ -9,6 +9,7 @@ import type {
 } from "../shared/generated/protocol.js";
 import {
   createLeaseRecord,
+  ensurePreviousCredentialPurgedRecord,
   getLeaseBySessionRecord,
   getLeaseForTabRecord,
   isLeaseCurrentRecord,
@@ -267,6 +268,14 @@ export class MinPolicy {
 
   public listLeasesIncludingExpired(): LeaseRecord[] {
     return listAllLeases(this.state);
+  }
+
+  public ensurePreviousCredentialPurged(
+    tabId: number,
+    session: SessionHandle,
+    connectionId: ConnectionId,
+  ): Promise<void> {
+    return ensurePreviousCredentialPurgedRecord(this.state, tabId, session, connectionId);
   }
 
   public verifyLeaseOwner(

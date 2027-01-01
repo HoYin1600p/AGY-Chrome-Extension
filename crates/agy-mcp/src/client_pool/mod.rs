@@ -698,14 +698,13 @@ impl ClientPool {
                 reported_ms,
             )
             .await;
-            if has_claims {
-                record_resume_failure_outcome(
-                    &failures_for_task,
-                    &profile_id_for_task,
-                    res.as_ref().err(),
-                )
-                .await;
-            }
+            record_resume_failure_outcome(
+                &failures_for_task,
+                &profile_id_for_task,
+                has_claims,
+                res.as_ref().err(),
+            )
+            .await;
             let output = res?;
             apply_resumed_credentials(
                 &store_for_task,
@@ -874,9 +873,18 @@ async fn run_handshake_attempt(
     })?
 }
 
+fn is_pre_auth_connect_error(err: &ProtocolError) -> bool {
+    let msg = err.message.as_str();
+    msg.contains("named pipe remained busy past")
+        || msg.contains("Unix socket connect timed out after")
+        || msg.starts_with("IPC I/O error:")
+        || msg.contains("peer closed stream before auth_challenge")
+}
+
 async fn record_resume_failure_outcome(
     failures_map: &Arc<Mutex<HashMap<ProfileId, u32>>>,
     profile_id: &ProfileId,
+    has_claims: bool,
     err: Option<&ProtocolError>,
 ) {
     let mut guard = failures_map.lock().await;
@@ -884,7 +892,11 @@ async fn record_resume_failure_outcome(
         None => {
             guard.remove(profile_id);
         }
-        Some(e) if matches!(e.code, ErrorCode::Timeout | ErrorCode::IpcDisconnected) => {
+        Some(e)
+            if has_claims
+                && matches!(e.code, ErrorCode::Timeout | ErrorCode::IpcDisconnected)
+                && !is_pre_auth_connect_error(e) =>
+        {
             let entry = guard.entry(profile_id.clone()).or_insert(0);
             *entry = entry.saturating_add(1);
         }

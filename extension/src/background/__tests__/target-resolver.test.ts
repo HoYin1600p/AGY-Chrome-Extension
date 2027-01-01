@@ -17109,4 +17109,526 @@ describe("TargetResolver", () => {
     expect(text.indexOf("Confirm Modal")).toBeLessThan(text.indexOf("Runtime status bar"));
     resolver.dispose();
   });
+
+  it("Slice C2: demoted AX + shadow status overflow (>8 controls, >4 text lines) returns to ordinary order without exhausting shadow probes", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const probedBackendIds: number[] = [];
+    const ordinaryAxButtons = Array.from({ length: 3 }, (_, i) => ({
+      nodeId: `ord-ax-${i}`,
+      role: { value: "button" },
+      name: { value: `Ordinary AX ${i}` },
+      backendDOMNodeId: 20000 + i,
+    }));
+    const statusAxTexts = Array.from({ length: 5 }, (_, i) => ({
+      nodeId: `st-txt-${i}`,
+      role: { value: "StaticText" },
+      name: { value: `Status Text ${i}` },
+      backendDOMNodeId: 20100 + i,
+    }));
+    const statusAxButtons = Array.from({ length: 6 }, (_, i) => ({
+      nodeId: `st-btn-${i}`,
+      role: { value: "button" },
+      name: { value: `Status AX Btn ${i}` },
+      backendDOMNodeId: 20200 + i,
+    }));
+    // Many static-text noise nodes to force primary snapshot over byte limit and enter fallback.
+    const fillerTexts = Array.from({ length: 40 }, (_, i) => ({
+      nodeId: `filler-${i}`,
+      role: { value: "StaticText" },
+      name: { value: `Noise paragraph ${i} ${"n".repeat(60)}` },
+    }));
+    // Shadow status buttons (> MAX_SHADOW_BOX_PROBES = 64) placed AFTER an ordinary shadow button.
+    const shadowStatusButtons = Array.from({ length: 70 }, (_, i) => ({
+      nodeId: 22000 + i,
+      backendNodeId: 22000 + i,
+      nodeType: 1,
+      nodeName: "BUTTON",
+      attributes: ["aria-label", `Status Shadow Btn ${i}`],
+    }));
+    const fake = createFakeCdpPort((_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/overflow` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/overflow`, title: "Overflow" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 20999,
+                nodeType: 1,
+                nodeName: "SHADOW-HOST",
+                shadowRoots: [
+                  {
+                    nodeId: 21000,
+                    nodeType: 11,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 21001,
+                        backendNodeId: 21001,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-label", "Ordinary Shadow First"],
+                      },
+                      {
+                        nodeId: 21500,
+                        nodeType: 1,
+                        nodeName: "DIV",
+                        attributes: ["role", "status", "aria-label", "Shadow status bar"],
+                        children: [
+                          {
+                            nodeId: 21501,
+                            backendNodeId: 21501,
+                            nodeType: 1,
+                            nodeName: "H3",
+                            children: [{ nodeId: 21502, nodeType: 3, nodeName: "#text", nodeValue: "Shadow Status Heading" }],
+                          },
+                          ...shadowStatusButtons,
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              nodeId: "r",
+              role: { value: "RootWebArea" },
+              childIds: [...ordinaryAxButtons.map((b) => b.nodeId), "st-bar", ...fillerTexts.map((f) => f.nodeId)],
+            },
+            ...ordinaryAxButtons,
+            {
+              nodeId: "st-bar",
+              role: { value: "status" },
+              name: { value: "AX status bar" },
+              childIds: [...statusAxTexts.map((t) => t.nodeId), ...statusAxButtons.map((b) => b.nodeId)],
+            },
+            ...statusAxTexts,
+            ...statusAxButtons,
+            ...fillerTexts,
+          ],
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        const bid = Number(params?.backendNodeId ?? 0);
+        if (bid > 0) probedBackendIds.push(bid);
+        return { model: { content: [1, 1, 20, 1, 20, 20, 1, 20], width: 19, height: 19 } };
+      }
+      if (method === "DOM.resolveNode") return { object: { objectId: `obj-${String(params?.backendNodeId)}` } };
+      if (method === "Runtime.callFunctionOn") return { result: { type: "object", value: { visible: true } } };
+      if (method === "Runtime.releaseObject") return {};
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1506, "1", {
+      compact: true,
+      maxSerializedContentBytes: 1800,
+      inlineFallbackInteractive: true,
+    });
+    const text = res.snapshot.content.content;
+
+    // Status text cap: at most 4 non-interactive status lines total (header + first 3 StaticText).
+    const statusTextMatches = [
+      text.includes('"AX status bar"'),
+      text.includes('"Status Text 0"'),
+      text.includes('"Status Text 1"'),
+      text.includes('"Status Text 2"'),
+      text.includes('"Status Text 3"'),
+      text.includes('"Status Text 4"'),
+    ].filter(Boolean);
+    expect(statusTextMatches.length).toBeLessThanOrEqual(4);
+    expect(text).not.toContain('"Status Text 4"');
+    expect(text).not.toContain('"Shadow Status Heading"');
+
+    // First 8 status nodes admitted ahead of Ordinary AX 0 (4 text lines + 4 interactive AX buttons).
+    expect(text).toContain("Status AX Btn 3");
+    expect(text.indexOf("Status AX Btn 3")).toBeLessThan(text.indexOf("Ordinary AX 0"));
+
+    // Overflow AX status buttons (Btn 4, Btn 5) return to ordinary preorder AFTER Ordinary AX controls.
+    expect(text).toContain("Ordinary AX 0");
+    expect(text).toContain("Ordinary AX 2");
+    expect(text).toContain("Status AX Btn 4");
+    expect(text.indexOf("Ordinary AX 2")).toBeLessThan(text.indexOf("Status AX Btn 4"));
+
+    // Ordinary shadow button must NOT be starved of probes and must appear before overflow shadow status buttons.
+    expect(text).toContain("Ordinary Shadow First");
+    expect(probedBackendIds).toContain(21001);
+    const ordShadowIdx = text.indexOf("Ordinary Shadow First");
+    const firstShadowStatusIdx = text.indexOf("Status Shadow Btn 0");
+    if (firstShadowStatusIdx !== -1) {
+      expect(ordShadowIdx).toBeLessThan(firstShadowStatusIdx);
+    }
+    // Primary skipped? No, check the status shadow heading (21501) was NOT probed in fallback after textLinesUsed === 4.
+    expect(probedBackendIds.filter((id) => id === 21501).length).toBe(0);
+    resolver.dispose();
+  });
+
+  it("Slice C2: >600 B mixed AX + shadow status overflow demotes back to ordinary order", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const longLabel = "S".repeat(170);
+    const fillerTexts = Array.from({ length: 50 }, (_, i) => ({
+      nodeId: `b-filler-${i}`,
+      role: { value: "StaticText" },
+      name: { value: `Filler ${i} ${"f".repeat(80)}` },
+    }));
+    const fake = createFakeCdpPort((_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/status-bytes` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/status-bytes`, title: "StatusBytes" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 23000,
+                nodeType: 1,
+                nodeName: "HOST",
+                shadowRoots: [
+                  {
+                    nodeId: 23001,
+                    nodeType: 11,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 23002,
+                        backendNodeId: 23002,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                        attributes: ["aria-label", "Ord Shadow Before"],
+                      },
+                      {
+                        nodeId: 23010,
+                        nodeType: 1,
+                        nodeName: "DIV",
+                        attributes: ["role", "status", "aria-label", "Shadow status"],
+                        children: [
+                          {
+                            nodeId: 23011,
+                            backendNodeId: 23011,
+                            nodeType: 1,
+                            nodeName: "BUTTON",
+                            attributes: ["aria-label", `BigShadowStatus1 ${longLabel}`],
+                          },
+                          {
+                            nodeId: 23012,
+                            backendNodeId: 23012,
+                            nodeType: 1,
+                            nodeName: "BUTTON",
+                            attributes: ["aria-label", `BigShadowStatus2 ${longLabel}`],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              nodeId: "r",
+              role: { value: "RootWebArea" },
+              childIds: ["ord-ax", "st", ...fillerTexts.map((f) => f.nodeId)],
+            },
+            { nodeId: "ord-ax", role: { value: "button" }, name: { value: "Ord AX Before" }, backendDOMNodeId: 23100 },
+            {
+              nodeId: "st",
+              role: { value: "status" },
+              name: { value: "Mixed status bar" },
+              childIds: ["big-ax-1", "big-ax-2"],
+            },
+            { nodeId: "big-ax-1", role: { value: "button" }, name: { value: `BigAxStatus1 ${longLabel}` }, backendDOMNodeId: 23101 },
+            { nodeId: "big-ax-2", role: { value: "button" }, name: { value: `BigAxStatus2 ${longLabel}` }, backendDOMNodeId: 23102 },
+            ...fillerTexts,
+          ],
+        };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { content: [1, 1, 20, 1, 20, 20, 1, 20], width: 19, height: 19 } };
+      }
+      if (method === "DOM.resolveNode") return { object: { objectId: `obj-${String(params?.backendNodeId)}` } };
+      if (method === "Runtime.callFunctionOn") return { result: { type: "object", value: { visible: true } } };
+      if (method === "Runtime.releaseObject") return {};
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1507, "1", {
+      compact: true,
+      maxSerializedContentBytes: 2500,
+      inlineFallbackInteractive: true,
+    });
+    const text = res.snapshot.content.content;
+    // First big AX status buttons fit within 600 B ahead of Ord AX Before.
+    expect(text).toContain("BigAxStatus1");
+    expect(text).toContain("BigAxStatus2");
+    expect(text).toContain("Ord AX Before");
+    expect(text.indexOf("BigAxStatus2")).toBeLessThan(text.indexOf("Ord AX Before"));
+    // Shadow status buttons overflow the 600 B cap and must appear AFTER Ord Shadow Before.
+    expect(text).toContain("Ord Shadow Before");
+    expect(text).toContain("BigShadowStatus1");
+    expect(text).toContain("BigShadowStatus2");
+    expect(text.indexOf("Ord Shadow Before")).toBeLessThan(text.indexOf("BigShadowStatus1"));
+    resolver.dispose();
+  });
+
+  it("Slice C2: preserves shadow-only named region status landmark header without emitting non-status nested region", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fake = createFakeCdpPort((_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/shadow-region` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/shadow-region`, title: "ShadowRegion" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 24000,
+                nodeType: 1,
+                nodeName: "COLAB-HOST",
+                shadowRoots: [
+                  {
+                    nodeId: 24001,
+                    nodeType: 11,
+                    shadowRootType: "open",
+                    children: [
+                      {
+                        nodeId: 24010,
+                        backendNodeId: 24010,
+                        nodeType: 1,
+                        nodeName: "DIV",
+                        attributes: ["role", "region", "aria-label", "Runtime status bar"],
+                        children: [
+                          {
+                            nodeId: 24011,
+                            backendNodeId: 24011,
+                            nodeType: 1,
+                            nodeName: "DIV",
+                            attributes: ["role", "region", "aria-label", "Unrelated nested details"],
+                          },
+                          {
+                            nodeId: 24012,
+                            backendNodeId: 24012,
+                            nodeType: 1,
+                            nodeName: "BUTTON",
+                            attributes: ["aria-label", "Reconnect"],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return { nodes: [{ nodeId: "r", role: { value: "RootWebArea" } }] };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { content: [1, 1, 20, 1, 20, 20, 1, 20], width: 19, height: 19 } };
+      }
+      if (method === "DOM.resolveNode") return { object: { objectId: `obj-${String(params?.backendNodeId)}` } };
+      if (method === "Runtime.callFunctionOn") return { result: { type: "object", value: { visible: true } } };
+      if (method === "Runtime.releaseObject") return {};
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1508, "1", {
+      compact: true,
+      interactiveOnly: true,
+    });
+    const text = res.snapshot.content.content;
+    expect(text).toContain('region "Runtime status bar" [shadow]');
+    expect(text).not.toMatch(/\[@e\d+\]\s+region "Runtime status bar"/);
+    expect(text).toContain('button "Reconnect" [shadow]');
+    expect(text).not.toContain("Unrelated nested details");
+    resolver.dispose();
+  });
+
+  it("Slice C2: DOM-hidden child inside status or modal does not inherit priority under includeHidden: true", async () => {
+    const policy = new MinPolicy({ ownExtensionId: OWN_EXT_ID });
+    const fillerTexts = Array.from({ length: 40 }, (_, i) => ({
+      nodeId: `h-filler-${i}`,
+      role: { value: "StaticText" },
+      name: { value: `Hidden test noise ${i} ${"x".repeat(70)}` },
+    }));
+    const fake = createFakeCdpPort((_target, method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "root", url: `${ORIGIN_A}/hidden-inherit` } } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { url: `${ORIGIN_A}/hidden-inherit`, title: "HiddenInherit" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeId: 1,
+            nodeType: 9,
+            nodeName: "#document",
+            children: [
+              {
+                nodeId: 25010,
+                backendNodeId: 25010,
+                nodeType: 1,
+                nodeName: "DIV",
+                attributes: ["role", "status", "aria-label", "Active status bar"],
+                children: [
+                  {
+                    nodeId: 25011,
+                    backendNodeId: 25011,
+                    nodeType: 1,
+                    nodeName: "DIALOG",
+                    attributes: [],
+                    children: [
+                      {
+                        nodeId: 25012,
+                        backendNodeId: 25012,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                nodeId: 25020,
+                backendNodeId: 25020,
+                nodeType: 1,
+                nodeName: "DIALOG",
+                attributes: ["open", ""],
+                children: [
+                  {
+                    nodeId: 25021,
+                    backendNodeId: 25021,
+                    nodeType: 1,
+                    nodeName: "DIV",
+                    attributes: ["hidden", ""],
+                    children: [
+                      {
+                        nodeId: 25022,
+                        backendNodeId: 25022,
+                        nodeType: 1,
+                        nodeName: "BUTTON",
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              nodeId: "r",
+              role: { value: "RootWebArea" },
+              childIds: ["ord-btn", "st-bar", "open-dlg", ...fillerTexts.map((f) => f.nodeId)],
+            },
+            { nodeId: "ord-btn", role: { value: "button" }, name: { value: "Ordinary Visible" }, backendDOMNodeId: 25001 },
+            {
+              nodeId: "st-bar",
+              role: { value: "status" },
+              name: { value: "Active status bar" },
+              backendDOMNodeId: 25010,
+              childIds: ["st-vis-btn", "st-closed-dlg"],
+            },
+            { nodeId: "st-vis-btn", role: { value: "button" }, name: { value: "Visible Status Btn" }, backendDOMNodeId: 25013 },
+            {
+              nodeId: "st-closed-dlg",
+              role: { value: "dialog" },
+              name: { value: "Closed In Status" },
+              backendDOMNodeId: 25011,
+              childIds: ["st-closed-btn"],
+            },
+            {
+              nodeId: "st-closed-btn",
+              role: { value: "button" },
+              name: { value: "Closed Status Child Btn" },
+              backendDOMNodeId: 25012,
+            },
+            {
+              nodeId: "open-dlg",
+              role: { value: "dialog" },
+              name: { value: "Open Modal" },
+              backendDOMNodeId: 25020,
+              childIds: ["dlg-vis-btn", "dlg-hidden-wrap"],
+            },
+            { nodeId: "dlg-vis-btn", role: { value: "button" }, name: { value: "Visible Modal Btn" }, backendDOMNodeId: 25023 },
+            {
+              nodeId: "dlg-hidden-wrap",
+              role: { value: "generic" },
+              backendDOMNodeId: 25021,
+              childIds: ["dlg-hidden-btn"],
+            },
+            {
+              nodeId: "dlg-hidden-btn",
+              role: { value: "button" },
+              name: { value: "Hidden Modal Child Btn" },
+              backendDOMNodeId: 25022,
+            },
+            ...fillerTexts,
+          ],
+        };
+      }
+      return {};
+    });
+
+    const resolver = new TargetResolver({ debuggerTransport: fake.port, policy });
+    const res = await resolver.captureSnapshot(1509, "1", {
+      compact: true,
+      includeHidden: true,
+      maxSerializedContentBytes: 1500,
+      inlineFallbackInteractive: true,
+    });
+    const text = res.snapshot.content.content;
+    // Visible modal button is Group 1, ahead of visible status button.
+    expect(text).toContain("Visible Modal Btn");
+    expect(text).toContain("Visible Status Btn");
+    expect(text).toContain("Ordinary Visible");
+    expect(text.indexOf("Visible Modal Btn")).toBeLessThan(text.indexOf("Visible Status Btn"));
+    // Visible status button stays ahead of Ordinary Visible.
+    expect(text.indexOf("Visible Status Btn")).toBeLessThan(text.indexOf("Ordinary Visible"));
+    // Closed dialog inside status bar must NOT inherit status priority ahead of Ordinary Visible.
+    expect(text).toContain("Closed Status Child Btn");
+    expect(text.indexOf("Ordinary Visible")).toBeLessThan(text.indexOf("Closed Status Child Btn"));
+    // DOM-hidden child inside open modal must NOT inherit modal priority ahead of Visible Status Btn.
+    expect(text).toContain("Hidden Modal Child Btn");
+    expect(text.indexOf("Visible Status Btn")).toBeLessThan(text.indexOf("Hidden Modal Child Btn"));
+    expect(text.indexOf("Ordinary Visible")).toBeLessThan(text.indexOf("Hidden Modal Child Btn"));
+    resolver.dispose();
+  });
 });

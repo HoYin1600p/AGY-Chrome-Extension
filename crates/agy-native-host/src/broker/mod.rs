@@ -449,8 +449,27 @@ where
 
     let drain_reason = loop {
         tokio::select! {
+            biased;
             _ = channels.shutdown.cancelled() => {
                 break "shutdown_requested".to_owned();
+            }
+            maybe_abort = channels.handshake_abort_rx.recv() => {
+                if let Some(aborted) = maybe_abort {
+                    handle_handshake_aborted(aborted, &nmh_writer, &mut correlation, &staging);
+                }
+            }
+            maybe_disc = disconnect_rx.recv() => {
+                if let Some(disc) = maybe_disc {
+                    handle_client_disconnect(
+                        &disc.connection_id,
+                        &disc.client_session_id,
+                        &disc.reason,
+                        &nmh_writer,
+                        &mut correlation,
+                        &mut clients,
+                        &mut staging,
+                    );
+                }
             }
             _ = deadline_tick.tick() => {
                 sweep_expired_requests(
@@ -524,6 +543,12 @@ where
                 clients.insert(conn_id, handle);
             }
             maybe_resume = channels.resume_rx.recv() => {
+                drain_pending_handshake_aborts(
+                    &mut channels.handshake_abort_rx,
+                    &nmh_writer,
+                    &mut correlation,
+                    &staging,
+                );
                 let Some(req) = maybe_resume else {
                     continue;
                 };
@@ -538,37 +563,6 @@ where
             maybe_cancel_res = channels.resume_cancel_rx.recv() => {
                 if let Some(res_id) = maybe_cancel_res {
                     correlation.remove_resume(&res_id);
-                }
-            }
-            maybe_abort = channels.handshake_abort_rx.recv() => {
-                if let Some(aborted) = maybe_abort {
-                    debug!(
-                        connection_id = %aborted.connection_id,
-                        reason = %aborted.reason,
-                        "emitting client_disconnected for handshake aborted after resume"
-                    );
-                    let _ = nmh_writer.cancel_normal_by_connection_id(&aborted.connection_id);
-                    let removed = correlation.disconnect_client(&aborted.connection_id);
-                    settle_disconnected_pending(&staging.store, &removed, current_time_ms());
-                    emit_client_disconnected(
-                        &nmh_writer,
-                        &aborted.client_session_id,
-                        &aborted.connection_id,
-                        &aborted.reason,
-                    );
-                }
-            }
-            maybe_disc = disconnect_rx.recv() => {
-                if let Some(disc) = maybe_disc {
-                    handle_client_disconnect(
-                        &disc.connection_id,
-                        &disc.client_session_id,
-                        &disc.reason,
-                        &nmh_writer,
-                        &mut correlation,
-                        &mut clients,
-                        &mut staging,
-                    );
                 }
             }
             maybe_msg = inbound_rx.recv() => {
@@ -752,6 +746,39 @@ async fn drain_broker(
         }
     }
     staging.quiescence.wait_idle().await;
+}
+
+fn handle_handshake_aborted(
+    aborted: HandshakeAbortedNotice,
+    nmh_writer: &NmhWriter,
+    correlation: &mut CorrelationTable,
+    staging: &StagingBrokerState,
+) {
+    debug!(
+        connection_id = %aborted.connection_id,
+        reason = %aborted.reason,
+        "emitting client_disconnected for handshake aborted after resume"
+    );
+    let _ = nmh_writer.cancel_normal_by_connection_id(&aborted.connection_id);
+    let removed = correlation.disconnect_client(&aborted.connection_id);
+    settle_disconnected_pending(&staging.store, &removed, current_time_ms());
+    emit_client_disconnected(
+        nmh_writer,
+        &aborted.client_session_id,
+        &aborted.connection_id,
+        &aborted.reason,
+    );
+}
+
+fn drain_pending_handshake_aborts(
+    handshake_abort_rx: &mut mpsc::UnboundedReceiver<HandshakeAbortedNotice>,
+    nmh_writer: &NmhWriter,
+    correlation: &mut CorrelationTable,
+    staging: &StagingBrokerState,
+) {
+    while let Ok(aborted) = handshake_abort_rx.try_recv() {
+        handle_handshake_aborted(aborted, nmh_writer, correlation, staging);
+    }
 }
 
 fn handle_resume_relay(

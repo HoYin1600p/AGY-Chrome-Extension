@@ -4344,4 +4344,178 @@ describe("OPT-5 browser_tab_open includeSnapshot", () => {
     releaseBarrier();
     waitSpy.mockRestore();
   });
+
+  it("fails closed before handler dispatch when durable previousResumeCredential purge fails, and blocks replay across reload after success", async () => {
+    const store = new Map<string, unknown>();
+    let holdNextSet = false;
+    let rejectHeldSet = false;
+    let releaseHeldSet!: () => void;
+    let heldSetStartedResolve!: () => void;
+    let heldSetStarted = new Promise<void>((resolve) => {
+      heldSetStartedResolve = resolve;
+    });
+    const storage = {
+      async get(keys: string | string[] | null | undefined) {
+        const out: Record<string, unknown> = {};
+        if (typeof keys === "string") {
+          if (store.has(keys)) out[keys] = store.get(keys);
+        } else if (Array.isArray(keys)) {
+          for (const k of keys) {
+            if (store.has(k)) out[k] = store.get(k);
+          }
+        } else {
+          for (const [k, v] of store.entries()) out[k] = v;
+        }
+        return out;
+      },
+      async set(items: Record<string, unknown>) {
+        if (holdNextSet) {
+          holdNextSet = false;
+          heldSetStartedResolve();
+          await new Promise<void>((resolve, reject) => {
+            releaseHeldSet = () => {
+              if (rejectHeldSet) {
+                reject(new Error("storage write rejected"));
+              } else {
+                resolve();
+              }
+            };
+          });
+        }
+        for (const [k, v] of Object.entries(items)) {
+          store.set(k, JSON.parse(JSON.stringify(v)));
+        }
+      },
+    };
+
+    let seq = 1;
+    const randomHex = () => (seq++).toString(16).padStart(64, "0");
+    const policy = new MinPolicy({ storage, ownExtensionId: OWN_EXT_ID, randomHex });
+    const cdp = createFakeCdpPort();
+    const { api: tabsApi, tabs } = createFakeTabsApi();
+    tabs.set(300, {
+      id: 300,
+      index: 0,
+      windowId: 1,
+      highlighted: false,
+      active: false,
+      pinned: false,
+      incognito: false,
+      selected: false,
+      discarded: false,
+      autoDiscardable: true,
+      groupId: -1,
+      frozen: false,
+      lastAccessed: 0,
+      url: "https://example.com/",
+      title: "Example",
+    });
+    const handlers = new M1Handlers({
+      policy,
+      debuggerTransport: cdp,
+      tabsApi,
+      targetResolver: {
+        captureSnapshot: vi.fn(),
+        readText: vi.fn(),
+        getVisibleRefs: vi.fn(() => []),
+        verifyScreenshotFramePolicy: vi.fn(async (tabId: number) => ({
+          attachmentGeneration: cdp.getAttachmentGeneration(tabId) ?? "1",
+        })),
+        hasProtectedFrames: vi.fn(() => false),
+        getProtectedObservationRevision: vi.fn(() => 0),
+        getTabNavRevision: vi.fn(() => 0),
+        getLayoutMetrics: vi.fn(async () => ({
+          devicePixelRatio: 1,
+          viewportWidth: 800,
+          viewportHeight: 600,
+        })),
+        onTabDetached: vi.fn(),
+        onDocumentNavigated: vi.fn(),
+      },
+      getIdentity: () => ({
+        profileId: "prof_1",
+        browserSessionId: "bs_1",
+        instanceId: "inst_1",
+      }),
+    });
+
+    const initial = await policy.createLease({
+      session: "sess_h3",
+      ownerConnectionId: "conn_1",
+      clientSessionId: "cs_1",
+      tabId: 300,
+    });
+    const credA = initial.resumeCredential;
+    await policy.freezeForDisconnect("cs_1", "conn_1", "eof");
+    const resumed = await policy.resumeClaims("cs_1", "conn_2", [
+      { session: "sess_h3", resumeCredential: credA },
+    ]);
+    const credB = resumed[0]!.resumeCredential;
+
+    // 1. Delayed + rejected storage.set() fails closed before running CDP/handler.
+    holdNextSet = true;
+    rejectHeldSet = true;
+    const failReq = handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "req_h3_fail",
+      clientSessionId: "cs_1",
+      connectionId: "conn_2",
+      session: "sess_h3",
+      deadlineMs: 5_000,
+      command: { tool: "browser_screenshot", params: { tabId: 300, format: "png" } },
+    });
+    await heldSetStarted;
+    expect(cdp.attach).not.toHaveBeenCalled();
+    releaseHeldSet();
+    const failRes = await failReq;
+    expect(failRes?.kind).toBe("response");
+    if (failRes?.kind === "response") {
+      expect(failRes.body.status).toBe("error");
+    }
+    expect(cdp.attach).not.toHaveBeenCalled();
+    expect(policy.getLeaseForTab(300)?.previousResumeCredential).toBe(credA);
+
+    const afterFailReload = new MinPolicy({ storage, ownExtensionId: OWN_EXT_ID, randomHex });
+    await afterFailReload.load();
+    expect(afterFailReload.getLeaseForTab(300)?.previousResumeCredential).toBe(credA);
+
+    // 2. Delayed + succeeding storage.set() waits before dispatch and durably purges credA.
+    heldSetStarted = new Promise<void>((resolve) => {
+      heldSetStartedResolve = resolve;
+    });
+    holdNextSet = true;
+    rejectHeldSet = false;
+    const okReq = handlers.handleEnvelope({
+      v: 1,
+      kind: "request",
+      id: "req_h3_ok",
+      clientSessionId: "cs_1",
+      connectionId: "conn_2",
+      session: "sess_h3",
+      deadlineMs: 5_000,
+      command: { tool: "browser_screenshot", params: { tabId: 300, format: "png" } },
+    });
+    await heldSetStarted;
+    expect(cdp.attach).not.toHaveBeenCalled();
+    releaseHeldSet();
+    const okRes = await okReq;
+    expect(okRes?.kind === "response" && okRes.body.status === "ok").toBe(true);
+    expect(cdp.attach).toHaveBeenCalledTimes(1);
+
+    const afterOkReload = new MinPolicy({ storage, ownExtensionId: OWN_EXT_ID, randomHex });
+    await afterOkReload.load();
+    expect(afterOkReload.getLeaseForTab(300)?.previousResumeCredential).toBeUndefined();
+    expect(await afterOkReload.freezeForDisconnect("cs_1", "conn_2", "drop")).toBe(1);
+    expect(
+      await afterOkReload.resumeClaims("cs_1", "conn_3", [
+        { session: "sess_h3", resumeCredential: credA },
+      ]),
+    ).toEqual([]);
+    expect(
+      await afterOkReload.resumeClaims("cs_1", "conn_3", [
+        { session: "sess_h3", resumeCredential: credB },
+      ]),
+    ).toHaveLength(1);
+  });
 });
