@@ -15,10 +15,71 @@ use agy_protocol::{
     ResponseBody, ResponseEnvelope, StageFilesBody, StageFilesRequestEnvelope,
     StageFilesResponseEnvelope, TransportDirection, UploadFilesInput,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
+/// Maximum number of undelivered `client_disconnected` notices retained during
+/// NMH control-queue backpressure.
+pub(super) const MAX_PENDING_DISCONNECTS: usize = 4096;
+
+/// Connection-fenced `client_disconnected` notice awaiting NMH control-queue capacity.
+#[derive(Debug, Clone)]
+pub(super) struct PendingDisconnectNotice {
+    pub client_session_id: String,
+    pub connection_id: ConnectionId,
+    pub reason: String,
+}
+
+/// Bounded queue of connection-fenced `client_disconnected` notices awaiting NMH
+/// control-queue capacity, with a sticky overflow latch so resume relays fail closed
+/// once any disconnect notice had to be dropped.
+#[derive(Debug, Default)]
+pub(super) struct PendingDisconnectQueue {
+    notices: VecDeque<PendingDisconnectNotice>,
+    overflowed: bool,
+}
+
+impl PendingDisconnectQueue {
+    pub(super) fn is_empty(&self) -> bool {
+        self.notices.is_empty()
+    }
+
+    pub(super) fn is_overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    pub(super) fn blocks_resume(&self) -> bool {
+        self.overflowed || !self.notices.is_empty()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.notices.len()
+    }
+
+    pub(super) fn front(&self) -> Option<&PendingDisconnectNotice> {
+        self.notices.front()
+    }
+
+    pub(super) fn pop_front(&mut self) -> Option<PendingDisconnectNotice> {
+        self.notices.pop_front()
+    }
+
+    pub(super) fn push_back(&mut self, notice: PendingDisconnectNotice) {
+        self.notices.push_back(notice);
+    }
+
+    pub(super) fn mark_overflowed(&mut self) {
+        self.overflowed = true;
+    }
+
+    /// Drop queued notices when the NMH writer closes without clearing `overflowed`.
+    pub(super) fn clear_notices(&mut self) {
+        self.notices.clear();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_client_frame(
     msg: ClientInboundMessage,
     expected_profile_id: &ProfileId,
@@ -26,6 +87,7 @@ pub(super) fn handle_client_frame(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let connection_id = &msg.connection_id;
     let client_session_id = msg.client_session_id.as_str();
@@ -45,6 +107,7 @@ pub(super) fn handle_client_frame(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
         return;
     }
@@ -61,6 +124,7 @@ pub(super) fn handle_client_frame(
                 correlation,
                 clients,
                 staging,
+                pending_disconnects,
             );
         }
         Envelope::Cancel(cancel) => {
@@ -72,6 +136,7 @@ pub(super) fn handle_client_frame(
                 correlation,
                 clients,
                 staging,
+                pending_disconnects,
             );
         }
         Envelope::StageFilesRequest(stage) => {
@@ -84,6 +149,7 @@ pub(super) fn handle_client_frame(
                 correlation,
                 clients,
                 staging,
+                pending_disconnects,
             );
         }
         Envelope::Ping(ping) => {
@@ -126,6 +192,7 @@ fn handle_invalid_client_frame(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     warn!(
         connection_id = %connection_id,
@@ -146,6 +213,7 @@ fn handle_invalid_client_frame(
                 correlation,
                 clients,
                 staging,
+                pending_disconnects,
             );
             return;
         }
@@ -161,6 +229,7 @@ fn handle_invalid_client_frame(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
     }
 }
@@ -203,6 +272,7 @@ fn handle_client_request(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     if let Err(err) = validate_client_request_scope(&req, expected_profile_id) {
         send_error_response(
@@ -214,6 +284,7 @@ fn handle_client_request(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
         return;
     }
@@ -235,6 +306,7 @@ fn handle_client_request(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
         return;
     }
@@ -259,6 +331,7 @@ fn handle_client_request(
                 correlation,
                 clients,
                 staging,
+                pending_disconnects,
             );
             return;
         }
@@ -290,6 +363,7 @@ fn handle_client_request(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
     }
 }
@@ -313,6 +387,7 @@ fn handle_client_upload_request(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let ClientUploadRequest {
         original_id,
@@ -367,6 +442,7 @@ fn handle_client_upload_request(
                 correlation,
                 clients,
                 staging,
+                pending_disconnects,
             );
             return;
         }
@@ -388,9 +464,17 @@ fn handle_client_upload_request(
         staging.pending_upload_dispatches.push_back(pending_upload);
         return;
     }
-    dispatch_upload_request(pending_upload, nmh_writer, correlation, clients, staging);
+    dispatch_upload_request(
+        pending_upload,
+        nmh_writer,
+        correlation,
+        clients,
+        staging,
+        pending_disconnects,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_client_cancel(
     connection_id: &ConnectionId,
     client_session_id: &str,
@@ -399,6 +483,7 @@ fn handle_client_cancel(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let Some(fwd_id) =
         correlation.lookup_cancel_target(connection_id, client_session_id, &cancel.request_id)
@@ -411,6 +496,7 @@ fn handle_client_cancel(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
         return;
     };
@@ -459,6 +545,7 @@ fn handle_client_cancel(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
         return;
     }
@@ -469,6 +556,7 @@ fn handle_client_cancel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cancel_local_stage_request(
     connection_id: &ConnectionId,
     client_session_id: &str,
@@ -477,6 +565,7 @@ fn cancel_local_stage_request(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let cancelled = if let Some(pos) = staging.pending_stage_requests.iter().position(|w| {
         &w.connection_id == connection_id
@@ -520,6 +609,7 @@ fn cancel_local_stage_request(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
         return;
     }
@@ -540,6 +630,7 @@ fn handle_client_stage_request(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let reserve_res = if staging.store.is_none() {
         Err(ProtocolError::new(
@@ -565,6 +656,7 @@ fn handle_client_stage_request(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
         return;
     }
@@ -593,9 +685,11 @@ fn handle_client_stage_request(
         correlation,
         clients,
         staging,
+        pending_disconnects,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn send_mandatory_to_client(
     connection_id: &ConnectionId,
     client_session_id: &str,
@@ -604,6 +698,7 @@ pub(super) fn send_mandatory_to_client(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let is_bulk_response = matches!(
         envelope,
@@ -677,10 +772,12 @@ pub(super) fn send_mandatory_to_client(
             correlation,
             clients,
             staging,
+            pending_disconnects,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_client_disconnect(
     connection_id: &ConnectionId,
     client_session_id: &str,
@@ -689,6 +786,7 @@ pub(super) fn handle_client_disconnect(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let Some(handle) = clients.remove(connection_id) else {
         return;
@@ -709,7 +807,84 @@ pub(super) fn handle_client_disconnect(
         "IPC client disconnected; emitting connection-fenced client_disconnected"
     );
 
-    emit_client_disconnected(nmh_writer, client_session_id, connection_id, reason);
+    queue_or_emit_client_disconnected(
+        pending_disconnects,
+        nmh_writer,
+        PendingDisconnectNotice {
+            client_session_id: client_session_id.to_owned(),
+            connection_id: connection_id.clone(),
+            reason: reason.to_owned(),
+        },
+    );
+}
+
+pub(super) fn flush_pending_disconnects(
+    pending: &mut PendingDisconnectQueue,
+    nmh_writer: &NmhWriter,
+) {
+    while let Some(front) = pending.front() {
+        match emit_client_disconnected(
+            nmh_writer,
+            &front.client_session_id,
+            &front.connection_id,
+            &front.reason,
+        ) {
+            Ok(()) => {
+                pending.pop_front();
+            }
+            Err(NativeHostError::Backpressure(_)) => {
+                break;
+            }
+            Err(err) => {
+                debug!(
+                    error = %err,
+                    dropped = pending.len(),
+                    "could not flush pending client_disconnected notices (nmh writer closed)"
+                );
+                pending.clear_notices();
+                break;
+            }
+        }
+    }
+}
+
+pub(super) fn queue_or_emit_client_disconnected(
+    pending: &mut PendingDisconnectQueue,
+    nmh_writer: &NmhWriter,
+    notice: PendingDisconnectNotice,
+) {
+    flush_pending_disconnects(pending, nmh_writer);
+    if !pending.is_empty() {
+        if pending.len() >= MAX_PENDING_DISCONNECTS {
+            pending.mark_overflowed();
+            warn!(
+                connection_id = %notice.connection_id,
+                pending_len = pending.len(),
+                "pending client_disconnected queue full; marking overflowed and dropping notice to cap memory"
+            );
+            return;
+        }
+        pending.push_back(notice);
+        return;
+    }
+    match emit_client_disconnected(
+        nmh_writer,
+        &notice.client_session_id,
+        &notice.connection_id,
+        &notice.reason,
+    ) {
+        Ok(()) => {}
+        Err(NativeHostError::Backpressure(_)) => {
+            debug!(
+                connection_id = %notice.connection_id,
+                "control queue full; retaining client_disconnected for ordered retry"
+            );
+            pending.push_back(notice);
+        }
+        Err(err) => {
+            debug!(error = %err, "could not emit client_disconnected (nmh writer closed)");
+        }
+    }
 }
 
 pub(super) fn emit_client_disconnected(
@@ -717,16 +892,14 @@ pub(super) fn emit_client_disconnected(
     client_session_id: &str,
     connection_id: &ConnectionId,
     reason: &str,
-) {
+) -> Result<(), NativeHostError> {
     let env = Envelope::ClientDisconnected(ClientDisconnectedEnvelope {
         v: PROTOCOL_VERSION_MAX,
         client_session_id: client_session_id.to_owned(),
         connection_id: connection_id.clone(),
         reason: reason.to_owned(),
     });
-    if let Err(err) = nmh_writer.send_control(env) {
-        debug!(error = %err, "could not emit client_disconnected (nmh writer closed)");
-    }
+    nmh_writer.send_control(env)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -739,6 +912,7 @@ pub(super) fn send_error_response(
     correlation: &mut CorrelationTable,
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     staging: &mut StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     let resp = Envelope::Response(ResponseEnvelope {
         v: PROTOCOL_VERSION_MAX,
@@ -753,6 +927,7 @@ pub(super) fn send_error_response(
         correlation,
         clients,
         staging,
+        pending_disconnects,
     );
 }
 

@@ -1,5 +1,9 @@
 //! Unit and mock-IPC integration tests for `agy-mcp`.
 
+use agy_ipc::{
+    ServerIdentity, compute_auth_proof, generate_secret_hex64,
+    perform_client_handshake_with_progress, perform_server_handshake, verify_auth_proof,
+};
 use agy_mcp::tools::{
     build_click_input, build_dialog_input, build_fill_form_input, build_pointer_input,
     build_press_key_input, build_read_text_input, build_screenshot_input, build_scroll_input,
@@ -33,11 +37,11 @@ use agy_protocol::{
     TabReleaseOutput, TabRuntimeState, TabSummary, TypeOutput, UntrustedPageContent, ViewportRect,
     WaitCondition, WaitOutput, read_frame_async, write_frame_async,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::{Mutex, Notify};
@@ -4087,4 +4091,1294 @@ async fn browser_tab_open_include_snapshot_captures_strips_and_resumes_credentia
     assert_eq!(claims_log[1][0].resume_credential, cred_1);
 
     client.close(task).await;
+}
+
+type FallibleHandshakeHook = Arc<
+    dyn Fn(
+            Vec<ResumeCredentialClaim>,
+            Duration,
+        )
+            -> Pin<Box<dyn Future<Output = Result<Vec<ResumedSessionInfo>, ProtocolError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+struct FallibleMockBackend {
+    profiles: Arc<Mutex<Vec<DiscoveredProfile>>>,
+    handlers: Arc<Mutex<HashMap<String, MockHandler>>>,
+    handshake_hook: Arc<Mutex<Option<FallibleHandshakeHook>>>,
+    connect_count: Arc<AtomicUsize>,
+    seen_claims: Arc<Mutex<Vec<Vec<ResumeCredentialClaim>>>>,
+}
+
+impl FallibleMockBackend {
+    fn new(profiles: Vec<DiscoveredProfile>) -> Self {
+        Self {
+            profiles: Arc::new(Mutex::new(profiles)),
+            handlers: Arc::new(Mutex::new(HashMap::new())),
+            handshake_hook: Arc::new(Mutex::new(None)),
+            connect_count: Arc::new(AtomicUsize::new(0)),
+            seen_claims: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    async fn set_handler<F, Fut>(&self, key: &str, handler: F)
+    where
+        F: Fn(ProfileStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let wrapped: MockHandler = Arc::new(move |stream| Box::pin(handler(stream)));
+        self.handlers.lock().await.insert(key.to_owned(), wrapped);
+    }
+
+    async fn set_handshake_hook<F, Fut>(&self, hook: F)
+    where
+        F: Fn(Vec<ResumeCredentialClaim>, Duration) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<ResumedSessionInfo>, ProtocolError>> + Send + 'static,
+    {
+        *self.handshake_hook.lock().await = Some(Arc::new(move |claims, timeout| {
+            Box::pin(hook(claims, timeout))
+        }));
+    }
+}
+
+impl ProfileBackend for FallibleMockBackend {
+    fn discover_profiles<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<DiscoveredProfile>, ProtocolError>> + Send + 'a>>
+    {
+        let profiles = Arc::clone(&self.profiles);
+        Box::pin(async move { Ok(profiles.lock().await.clone()) })
+    }
+
+    fn connect_and_handshake<'a>(
+        &'a self,
+        profile: &'a DiscoveredProfile,
+        client_session_id: &'a str,
+        resume_claims: Vec<ResumeCredentialClaim>,
+        connect_timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<HandshakeOutput, ProtocolError>> + Send + 'a>> {
+        self.connect_and_handshake_with_progress(
+            profile,
+            client_session_id,
+            resume_claims,
+            connect_timeout,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    fn connect_and_handshake_with_progress<'a>(
+        &'a self,
+        profile: &'a DiscoveredProfile,
+        _client_session_id: &'a str,
+        resume_claims: Vec<ResumeCredentialClaim>,
+        connect_timeout: Duration,
+        credentials_sent: Arc<AtomicBool>,
+    ) -> Pin<Box<dyn Future<Output = Result<HandshakeOutput, ProtocolError>> + Send + 'a>> {
+        let handlers = Arc::clone(&self.handlers);
+        let count = Arc::clone(&self.connect_count);
+        let seen_claims = Arc::clone(&self.seen_claims);
+        let hook = Arc::clone(&self.handshake_hook);
+        let inst_id = profile.instance_id.as_str().to_owned();
+        let pid = profile.summary.profile_id.as_str().to_owned();
+        Box::pin(async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            seen_claims.lock().await.push(resume_claims.clone());
+            if !resume_claims.is_empty() {
+                credentials_sent.store(true, Ordering::Release);
+            }
+            let resumed_sessions = if let Some(h) = hook.lock().await.clone() {
+                h(resume_claims, connect_timeout).await?
+            } else {
+                Vec::new()
+            };
+            let (client_end, server_end) = tokio::io::duplex(1024 * 1024);
+            let handler = {
+                let guard = handlers.lock().await;
+                guard.get(&inst_id).or_else(|| guard.get(&pid)).cloned()
+            };
+            if let Some(h) = handler {
+                tokio::spawn(async move {
+                    h(Box::new(server_end)).await;
+                });
+            }
+            Ok(HandshakeOutput {
+                stream: Box::new(client_end) as ProfileStream,
+                resumed_sessions,
+            })
+        })
+    }
+}
+
+fn status_ok_envelope(id: String, profile_id: &str, bsess: &str, host_gen: u64) -> Envelope {
+    Envelope::Response(ResponseEnvelope {
+        v: 1,
+        id,
+        body: ResponseBody::Ok {
+            result: Box::new(CommandResponse::BrowserStatus(StatusOutput {
+                connected: true,
+                profiles: vec![],
+                active_profile_id: None,
+                profile_id: Some(ProfileId::new(profile_id).unwrap()),
+                profile_label: None,
+                browser_session_id: Some(BrowserSessionId::new(bsess).unwrap()),
+                host_generation: Some(HostGeneration::from_u64(host_gen)),
+                instance_id: None,
+                paused: false,
+                protocol_version: 1,
+                autonomy_mode: AutonomyMode::ConfirmSensitive,
+                controlled_tabs: vec![],
+                pending_approvals: vec![],
+                active_dialogs: vec![],
+            })),
+        },
+    })
+}
+
+async fn seed_resume_credential(
+    backend: &Arc<FallibleMockBackend>,
+    inst_id: &str,
+    profile_id: &str,
+    bsess: &str,
+    session_id: &str,
+    cred: &str,
+) {
+    let p = profile_id.to_owned();
+    let b = bsess.to_owned();
+    let s = session_id.to_owned();
+    let c = cred.to_owned();
+    backend
+        .set_handler(inst_id, move |mut stream| {
+            let p = p.clone();
+            let b = b.clone();
+            let s = s.clone();
+            let c = c.clone();
+            async move {
+                while let Ok(Some(Envelope::Request(req))) =
+                    read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+                {
+                    let out = CommandResponse::BrowserTabClaim(TabClaimOutput {
+                        tab: make_tab_summary(55, "https://example.com"),
+                        lease: SessionLeaseInfo {
+                            session_handle: SessionHandle::new(&s).unwrap(),
+                            profile_id: ProfileId::new(&p).unwrap(),
+                            browser_session_id: BrowserSessionId::new(&b).unwrap(),
+                            lease_generation: LeaseGeneration::from_u64(1),
+                            attachment_generation: None,
+                            document_generation: None,
+                            tab_id: 55,
+                            resume_credential: Some(c.clone()),
+                        },
+                    });
+                    write_frame_async(
+                        &mut stream,
+                        &Envelope::Response(ResponseEnvelope {
+                            v: 1,
+                            id: req.id,
+                            body: ResponseBody::Ok {
+                                result: Box::new(out),
+                            },
+                        }),
+                        MAX_IPC_FRAME_BYTES,
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn resume_timeout_preserves_credentials_and_falls_back_after_two_failures() {
+    let cred = "a".repeat(64);
+    let cred_rotated = "b".repeat(64);
+    let cred_fresh = "c".repeat(64);
+    let cred_rotated_final = "d".repeat(64);
+    let cred_fresh_rotated = "e".repeat(64);
+    let profile_id = ProfileId::new("prof_rfb").unwrap();
+    let prof_gen1 = make_profile_gen("prof_rfb", "bsess_rfb", "inst_rfb1", 1, 5001, None);
+    let prof_gen2 = make_profile_gen("prof_rfb", "bsess_rfb", "inst_rfb2", 2, 5002, None);
+    let prof_gen3 = make_profile_gen("prof_rfb", "bsess_rfb", "inst_rfb3", 3, 5003, None);
+    let prof_gen4 = make_profile_gen("prof_rfb", "bsess_rfb", "inst_rfb4", 4, 5004, None);
+
+    let backend = Arc::new(FallibleMockBackend::new(vec![prof_gen1]));
+    seed_resume_credential(
+        &backend,
+        "inst_rfb1",
+        "prof_rfb",
+        "bsess_rfb",
+        "sess_rfb",
+        &cred,
+    )
+    .await;
+    backend
+        .set_handler("inst_rfb2", |mut stream| async move {
+            while let Ok(Some(Envelope::Request(req))) =
+                read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+            {
+                let env = status_ok_envelope(req.id, "prof_rfb", "bsess_rfb", 2);
+                write_frame_async(&mut stream, &env, MAX_IPC_FRAME_BYTES)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+    let cred_fresh_for_gen3 = cred_fresh.clone();
+    backend
+        .set_handler("inst_rfb3", move |mut stream| {
+            let cred_fresh_for_gen3 = cred_fresh_for_gen3.clone();
+            async move {
+                while let Ok(Some(Envelope::Request(req))) =
+                    read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+                {
+                    let env = match req.command {
+                        CommandRequest::BrowserTabClaim(_) => {
+                            Envelope::Response(ResponseEnvelope {
+                                v: 1,
+                                id: req.id,
+                                body: ResponseBody::Ok {
+                                    result: Box::new(CommandResponse::BrowserTabClaim(
+                                        TabClaimOutput {
+                                            tab: make_tab_summary(56, "https://example.com/fresh"),
+                                            lease: SessionLeaseInfo {
+                                                session_handle: SessionHandle::new(
+                                                    "sess_rfb_fresh",
+                                                )
+                                                .unwrap(),
+                                                profile_id: ProfileId::new("prof_rfb").unwrap(),
+                                                browser_session_id: BrowserSessionId::new(
+                                                    "bsess_rfb",
+                                                )
+                                                .unwrap(),
+                                                lease_generation: LeaseGeneration::from_u64(1),
+                                                attachment_generation: None,
+                                                document_generation: None,
+                                                tab_id: 56,
+                                                resume_credential: Some(
+                                                    cred_fresh_for_gen3.clone(),
+                                                ),
+                                            },
+                                        },
+                                    )),
+                                },
+                            })
+                        }
+                        _ => status_ok_envelope(req.id, "prof_rfb", "bsess_rfb", 3),
+                    };
+                    write_frame_async(&mut stream, &env, MAX_IPC_FRAME_BYTES)
+                        .await
+                        .unwrap();
+                }
+            }
+        })
+        .await;
+    backend
+        .set_handler("inst_rfb4", |mut stream| async move {
+            while let Ok(Some(Envelope::Request(req))) =
+                read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+            {
+                let env = status_ok_envelope(req.id, "prof_rfb", "bsess_rfb", 4);
+                write_frame_async(&mut stream, &env, MAX_IPC_FRAME_BYTES)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+
+    let pool = Arc::new(ClientPool::new(
+        Arc::clone(&backend) as Arc<dyn ProfileBackend>
+    ));
+
+    // Seed credential on gen 1.
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserTabClaim(agy_protocol::TabClaimInput {
+            tab_id: 55,
+            takeover: None,
+            reason: None,
+        }),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pool.resume_claim_count(&profile_id).await, 1);
+
+    // Switch to gen 2 where credential-bearing handshakes fail with Timeout.
+    *backend.profiles.lock().await = vec![prof_gen2];
+    backend
+        .set_handshake_hook(|claims, timeout| async move {
+            if !claims.is_empty() {
+                assert!(
+                    timeout >= Duration::from_secs(10),
+                    "credential-bearing handshake must use >= 10s timeout, got {timeout:?}"
+                );
+                return Err(ProtocolError::new(
+                    ErrorCode::Timeout,
+                    "simulated resume timeout",
+                    false,
+                    Outcome::NotStarted,
+                ));
+            }
+            Ok(Vec::new())
+        })
+        .await;
+
+    // Failure #1: returns Timeout, preserves ResumeStore credential.
+    let err1 = pool
+        .call_command(
+            None,
+            None,
+            CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err1.code, ErrorCode::Timeout);
+    assert_eq!(pool.resume_claim_count(&profile_id).await, 1);
+
+    // Failure #2: still presents credential, returns Timeout, preserves ResumeStore credential.
+    let err2 = pool
+        .call_command(
+            None,
+            None,
+            CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err2.code, ErrorCode::Timeout);
+    assert_eq!(pool.resume_claim_count(&profile_id).await, 1);
+
+    // Attempt #3: falls back to empty claims so browser_status succeeds without wiping store.
+    let ok = pool
+        .call_command(
+            None,
+            None,
+            CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(ok.is_ok(), "fallback empty-claims connect must succeed");
+    assert_eq!(
+        pool.resume_claim_count(&profile_id).await,
+        1,
+        "fallback must keep stored resume credentials intact"
+    );
+
+    // Reconnect #4 (gen 3): fallback was one-shot, so preserved credential MUST be presented and rotated.
+    *backend.profiles.lock().await = vec![prof_gen3];
+    let rotated_for_hook = cred_rotated.clone();
+    backend
+        .set_handshake_hook(move |claims, _timeout| {
+            let rotated_for_hook = rotated_for_hook.clone();
+            async move {
+                Ok(claims
+                    .into_iter()
+                    .map(|c| ResumedSessionInfo {
+                        session: c.session,
+                        lease_generation: LeaseGeneration::from_u64(2),
+                        resume_credential: rotated_for_hook.clone(),
+                    })
+                    .collect())
+            }
+        })
+        .await;
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    // Claim a fresh lease while connected on gen 3.
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserTabClaim(agy_protocol::TabClaimInput {
+            tab_id: 56,
+            takeover: None,
+            reason: None,
+        }),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pool.resume_claim_count(&profile_id).await, 2);
+
+    // Reconnect #5 (gen 4): both rotated cred and newly claimed fresh cred MUST be presented and rotated.
+    *backend.profiles.lock().await = vec![prof_gen4];
+    let rot_a = cred_rotated_final.clone();
+    let rot_b = cred_fresh_rotated.clone();
+    backend
+        .set_handshake_hook(move |claims, _timeout| {
+            let rot_a = rot_a.clone();
+            let rot_b = rot_b.clone();
+            async move {
+                Ok(claims
+                    .into_iter()
+                    .map(|c| {
+                        let next_cred = if c.session.as_str() == "sess_rfb" {
+                            rot_a.clone()
+                        } else {
+                            rot_b.clone()
+                        };
+                        ResumedSessionInfo {
+                            session: c.session,
+                            lease_generation: LeaseGeneration::from_u64(3),
+                            resume_credential: next_cred,
+                        }
+                    })
+                    .collect())
+            }
+        })
+        .await;
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let claims_log = backend.seen_claims.lock().await;
+    assert_eq!(claims_log.len(), 6);
+    assert!(claims_log[0].is_empty());
+    assert_eq!(claims_log[1].len(), 1);
+    assert_eq!(claims_log[1][0].resume_credential, cred);
+    assert_eq!(claims_log[2].len(), 1);
+    assert_eq!(claims_log[2][0].resume_credential, cred);
+    assert!(claims_log[3].is_empty());
+    assert_eq!(
+        claims_log[4].len(),
+        1,
+        "4th reconnect after fallback must present preserved credential again"
+    );
+    assert_eq!(claims_log[4][0].resume_credential, cred);
+
+    let mut gen4_pairs: Vec<(&str, &str)> = claims_log[5]
+        .iter()
+        .map(|c| (c.session.as_str(), c.resume_credential.as_str()))
+        .collect();
+    gen4_pairs.sort_unstable();
+    assert_eq!(
+        gen4_pairs,
+        vec![
+            ("sess_rfb", cred_rotated.as_str()),
+            ("sess_rfb_fresh", cred_fresh.as_str()),
+        ]
+    );
+}
+
+enum DuplexHandshakeBehavior {
+    Accept {
+        rotated_cred: Option<String>,
+    },
+    EofDuringHello,
+    TruncatedFrameBeforeChallenge,
+    EofBeforeChallenge,
+    StallBeforeChallenge {
+        release: Arc<Notify>,
+        dropped: Arc<Notify>,
+    },
+    DropAfterAuthResponse,
+}
+
+struct DropNotifyGuard {
+    dropped: Option<Arc<Notify>>,
+    credentials_sent: Arc<AtomicBool>,
+    log: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Drop for DropNotifyGuard {
+    fn drop(&mut self) {
+        let sent = self.credentials_sent.load(Ordering::Acquire);
+        if let Ok(mut guard) = self.log.try_lock() {
+            guard.push(sent);
+        }
+        if let Some(notify) = self.dropped.take() {
+            notify.notify_waiters();
+        }
+    }
+}
+
+struct DuplexHandshakeBackend {
+    profiles: Arc<Mutex<Vec<DiscoveredProfile>>>,
+    handlers: Arc<Mutex<HashMap<String, MockHandler>>>,
+    behaviors: Arc<Mutex<VecDeque<DuplexHandshakeBehavior>>>,
+    server_claims_log: Arc<Mutex<Vec<Option<Vec<ResumeCredentialClaim>>>>>,
+    credentials_sent_log: Arc<Mutex<Vec<bool>>>,
+}
+
+impl DuplexHandshakeBackend {
+    fn new(profiles: Vec<DiscoveredProfile>) -> Self {
+        Self {
+            profiles: Arc::new(Mutex::new(profiles)),
+            handlers: Arc::new(Mutex::new(HashMap::new())),
+            behaviors: Arc::new(Mutex::new(VecDeque::new())),
+            server_claims_log: Arc::new(Mutex::new(Vec::new())),
+            credentials_sent_log: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    async fn set_handler<F, Fut>(&self, key: &str, handler: F)
+    where
+        F: Fn(ProfileStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let wrapped: MockHandler = Arc::new(move |stream| Box::pin(handler(stream)));
+        self.handlers.lock().await.insert(key.to_owned(), wrapped);
+    }
+
+    async fn push_behavior(&self, behavior: DuplexHandshakeBehavior) {
+        self.behaviors.lock().await.push_back(behavior);
+    }
+}
+
+impl ProfileBackend for DuplexHandshakeBackend {
+    fn discover_profiles<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<DiscoveredProfile>, ProtocolError>> + Send + 'a>>
+    {
+        let profiles = Arc::clone(&self.profiles);
+        Box::pin(async move { Ok(profiles.lock().await.clone()) })
+    }
+
+    fn connect_and_handshake<'a>(
+        &'a self,
+        profile: &'a DiscoveredProfile,
+        client_session_id: &'a str,
+        resume_claims: Vec<ResumeCredentialClaim>,
+        connect_timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<HandshakeOutput, ProtocolError>> + Send + 'a>> {
+        self.connect_and_handshake_with_progress(
+            profile,
+            client_session_id,
+            resume_claims,
+            connect_timeout,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    fn connect_and_handshake_with_progress<'a>(
+        &'a self,
+        profile: &'a DiscoveredProfile,
+        client_session_id: &'a str,
+        resume_claims: Vec<ResumeCredentialClaim>,
+        _connect_timeout: Duration,
+        credentials_sent: Arc<AtomicBool>,
+    ) -> Pin<Box<dyn Future<Output = Result<HandshakeOutput, ProtocolError>> + Send + 'a>> {
+        let handlers = Arc::clone(&self.handlers);
+        let behaviors = Arc::clone(&self.behaviors);
+        let server_claims_log = Arc::clone(&self.server_claims_log);
+        let credentials_sent_log = Arc::clone(&self.credentials_sent_log);
+        let profile = profile.clone();
+        let client_session_id = client_session_id.to_owned();
+        Box::pin(async move {
+            let behavior = behaviors
+                .lock()
+                .await
+                .pop_front()
+                .unwrap_or(DuplexHandshakeBehavior::Accept { rotated_cred: None });
+            let dropped_notify = match &behavior {
+                DuplexHandshakeBehavior::StallBeforeChallenge { dropped, .. } => {
+                    Some(Arc::clone(dropped))
+                }
+                _ => None,
+            };
+            let _drop_guard = DropNotifyGuard {
+                dropped: dropped_notify,
+                credentials_sent: Arc::clone(&credentials_sent),
+                log: credentials_sent_log,
+            };
+
+            let (mut client_end, mut server_end) = tokio::io::duplex(1024 * 1024);
+            let identity = ServerIdentity {
+                profile_id: profile.summary.profile_id.clone(),
+                browser_session_id: profile.summary.browser_session_id.clone(),
+                host_generation: profile.summary.host_generation.clone(),
+                instance_id: profile.instance_id.clone(),
+                staging_root: None,
+                capabilities: Vec::new(),
+            };
+            let secret = profile.auth_secret.clone();
+            let inst_id = profile.instance_id.as_str().to_owned();
+            let pid = profile.summary.profile_id.as_str().to_owned();
+
+            tokio::spawn(async move {
+                match behavior {
+                    DuplexHandshakeBehavior::Accept { rotated_cred } => {
+                        let saw_nonempty = Arc::new(AtomicBool::new(false));
+                        let saw_flag = Arc::clone(&saw_nonempty);
+                        let claims_for_cb = Arc::clone(&server_claims_log);
+                        let server_res = perform_server_handshake(
+                            &mut server_end,
+                            &secret,
+                            &identity,
+                            |_conn_id, _client_sid, claims| async move {
+                                saw_flag.store(true, Ordering::SeqCst);
+                                claims_for_cb.lock().await.push(Some(claims.clone()));
+                                match rotated_cred {
+                                    Some(next_cred) => claims
+                                        .into_iter()
+                                        .map(|c| ResumedSessionInfo {
+                                            session: c.session,
+                                            lease_generation: LeaseGeneration::from_u64(2),
+                                            resume_credential: next_cred.clone(),
+                                        })
+                                        .collect(),
+                                    None => Vec::new(),
+                                }
+                            },
+                        )
+                        .await;
+                        if server_res.is_ok() && !saw_nonempty.load(Ordering::SeqCst) {
+                            server_claims_log.lock().await.push(Some(Vec::new()));
+                        }
+                        if server_res.is_ok() {
+                            let handler = {
+                                let guard = handlers.lock().await;
+                                guard.get(&inst_id).or_else(|| guard.get(&pid)).cloned()
+                            };
+                            if let Some(h) = handler {
+                                h(Box::new(server_end)).await;
+                            }
+                        }
+                    }
+                    DuplexHandshakeBehavior::EofDuringHello => {
+                        server_claims_log.lock().await.push(None);
+                        drop(server_end);
+                    }
+                    DuplexHandshakeBehavior::TruncatedFrameBeforeChallenge => {
+                        let _ =
+                            read_frame_async::<_, Envelope>(&mut server_end, MAX_IPC_FRAME_BYTES)
+                                .await;
+                        server_claims_log.lock().await.push(None);
+                        let _ = server_end.write_all(&[0x00, 0x01]).await;
+                        drop(server_end);
+                    }
+                    DuplexHandshakeBehavior::EofBeforeChallenge => {
+                        let _ =
+                            read_frame_async::<_, Envelope>(&mut server_end, MAX_IPC_FRAME_BYTES)
+                                .await;
+                        server_claims_log.lock().await.push(None);
+                        drop(server_end);
+                    }
+                    DuplexHandshakeBehavior::StallBeforeChallenge { release, .. } => {
+                        let _ =
+                            read_frame_async::<_, Envelope>(&mut server_end, MAX_IPC_FRAME_BYTES)
+                                .await;
+                        server_claims_log.lock().await.push(None);
+                        release.notified().await;
+                        drop(server_end);
+                    }
+                    DuplexHandshakeBehavior::DropAfterAuthResponse => {
+                        let hello_env: Envelope =
+                            read_frame_async(&mut server_end, MAX_IPC_FRAME_BYTES)
+                                .await
+                                .expect("read hello")
+                                .expect("client closed before hello");
+                        let Envelope::Hello(hello) = hello_env else {
+                            panic!("expected hello, got {}", hello_env.kind());
+                        };
+                        let connection_id = agy_protocol::ConnectionId::generate();
+                        let server_nonce = generate_secret_hex64();
+                        let server_proof = compute_auth_proof(
+                            &secret,
+                            "server",
+                            connection_id.as_str(),
+                            &hello.client_nonce,
+                            &server_nonce,
+                        )
+                        .expect("compute server proof");
+                        let challenge =
+                            Envelope::AuthChallenge(agy_protocol::AuthChallengeEnvelope {
+                                v: agy_protocol::PROTOCOL_VERSION_MAX,
+                                connection_id: connection_id.clone(),
+                                server_nonce: server_nonce.clone(),
+                                server_proof,
+                            });
+                        challenge
+                            .validate_for_transport(
+                                agy_protocol::TransportDirection::IpcHostToClient,
+                            )
+                            .expect("valid challenge");
+                        write_frame_async(&mut server_end, &challenge, MAX_IPC_FRAME_BYTES)
+                            .await
+                            .expect("write auth_challenge");
+
+                        let resp_env: Envelope =
+                            read_frame_async(&mut server_end, MAX_IPC_FRAME_BYTES)
+                                .await
+                                .expect("read auth_response")
+                                .expect("client closed before auth_response");
+                        resp_env
+                            .validate_for_transport(
+                                agy_protocol::TransportDirection::IpcClientToHost,
+                            )
+                            .expect("valid auth_response");
+                        let Envelope::AuthResponse(resp) = resp_env else {
+                            panic!("expected auth_response, got {}", resp_env.kind());
+                        };
+                        assert!(verify_auth_proof(
+                            &secret,
+                            "client",
+                            connection_id.as_str(),
+                            &hello.client_nonce,
+                            &server_nonce,
+                            &resp.client_proof,
+                        ));
+                        server_claims_log
+                            .lock()
+                            .await
+                            .push(Some(resp.resume_credentials.unwrap_or_default()));
+                        drop(server_end);
+                    }
+                }
+            });
+
+            let handshake = perform_client_handshake_with_progress(
+                &mut client_end,
+                &profile.auth_secret,
+                agy_mcp::MCP_CLIENT_NAME,
+                agy_mcp::MCP_CLIENT_VERSION,
+                &client_session_id,
+                resume_claims,
+                Some(&credentials_sent),
+            )
+            .await
+            .map_err(|err| err.to_protocol_error(Outcome::NotStarted))?;
+
+            Ok(HandshakeOutput {
+                stream: Box::new(client_end) as ProfileStream,
+                resumed_sessions: handshake.resumed_sessions,
+            })
+        })
+    }
+}
+
+async fn seed_duplex_resume_credential(
+    backend: &Arc<DuplexHandshakeBackend>,
+    inst_id: &str,
+    profile_id: &str,
+    bsess: &str,
+    session_id: &str,
+    cred: &str,
+) {
+    let p = profile_id.to_owned();
+    let b = bsess.to_owned();
+    let s = session_id.to_owned();
+    let c = cred.to_owned();
+    backend
+        .set_handler(inst_id, move |mut stream| {
+            let p = p.clone();
+            let b = b.clone();
+            let s = s.clone();
+            let c = c.clone();
+            async move {
+                while let Ok(Some(Envelope::Request(req))) =
+                    read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+                {
+                    let out = CommandResponse::BrowserTabClaim(TabClaimOutput {
+                        tab: make_tab_summary(55, "https://example.com"),
+                        lease: SessionLeaseInfo {
+                            session_handle: SessionHandle::new(&s).unwrap(),
+                            profile_id: ProfileId::new(&p).unwrap(),
+                            browser_session_id: BrowserSessionId::new(&b).unwrap(),
+                            lease_generation: LeaseGeneration::from_u64(1),
+                            attachment_generation: None,
+                            document_generation: None,
+                            tab_id: 55,
+                            resume_credential: Some(c.clone()),
+                        },
+                    });
+                    write_frame_async(
+                        &mut stream,
+                        &Envelope::Response(ResponseEnvelope {
+                            v: 1,
+                            id: req.id,
+                            body: ResponseBody::Ok {
+                                result: Box::new(out),
+                            },
+                        }),
+                        MAX_IPC_FRAME_BYTES,
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn pre_auth_connect_failure_does_not_trip_resume_fallback() {
+    let cred = "f".repeat(64);
+    let prof_gen1 = make_profile_gen("prof_pa", "bsess_pa", "inst_pa1", 1, 5101, None);
+    let prof_gen2 = make_profile_gen("prof_pa", "bsess_pa", "inst_pa2", 2, 5102, None);
+    let backend = Arc::new(DuplexHandshakeBackend::new(vec![prof_gen1]));
+    seed_duplex_resume_credential(
+        &backend, "inst_pa1", "prof_pa", "bsess_pa", "sess_pa", &cred,
+    )
+    .await;
+    backend
+        .set_handler("inst_pa2", |mut stream| async move {
+            while let Ok(Some(Envelope::Request(req))) =
+                read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+            {
+                let env = status_ok_envelope(req.id, "prof_pa", "bsess_pa", 2);
+                write_frame_async(&mut stream, &env, MAX_IPC_FRAME_BYTES)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+
+    let pool = Arc::new(ClientPool::new(
+        Arc::clone(&backend) as Arc<dyn ProfileBackend>
+    ));
+    backend
+        .push_behavior(DuplexHandshakeBehavior::Accept { rotated_cred: None })
+        .await;
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserTabClaim(agy_protocol::TabClaimInput {
+            tab_id: 55,
+            takeover: None,
+            reason: None,
+        }),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    *backend.profiles.lock().await = vec![prof_gen2];
+    backend
+        .push_behavior(DuplexHandshakeBehavior::EofDuringHello)
+        .await;
+    backend
+        .push_behavior(DuplexHandshakeBehavior::TruncatedFrameBeforeChallenge)
+        .await;
+    backend
+        .push_behavior(DuplexHandshakeBehavior::EofBeforeChallenge)
+        .await;
+    backend
+        .push_behavior(DuplexHandshakeBehavior::Accept { rotated_cred: None })
+        .await;
+
+    for expected_code in [
+        ErrorCode::IpcDisconnected,
+        ErrorCode::InvalidParams,
+        ErrorCode::IpcDisconnected,
+    ] {
+        let err = pool
+            .call_command(
+                None,
+                None,
+                CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, expected_code);
+    }
+
+    // 4th attempt succeeds and must STILL present `cred` (pre-challenge failures never consumed strikes).
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let sent_log = backend.credentials_sent_log.lock().await;
+    assert_eq!(*sent_log, vec![false, false, false, false, true]);
+    drop(sent_log);
+
+    let claims_log = backend.server_claims_log.lock().await;
+    assert_eq!(claims_log.len(), 5);
+    assert_eq!(claims_log[0].as_deref(), Some([].as_slice()));
+    assert!(claims_log[1].is_none());
+    assert!(claims_log[2].is_none());
+    assert!(claims_log[3].is_none());
+    let final_claims = claims_log[4].as_ref().expect("final handshake claims");
+    assert_eq!(final_claims.len(), 1);
+    assert_eq!(final_claims[0].resume_credential, cred);
+}
+
+#[tokio::test]
+async fn pre_challenge_outer_handshake_timeout_does_not_trip_resume_fallback() {
+    let cred = "e".repeat(64);
+    let profile_id = ProfileId::new("prof_pato").unwrap();
+    let prof_gen1 = make_profile_gen("prof_pato", "bsess_pato", "inst_pato1", 1, 5201, None);
+    let prof_gen2 = make_profile_gen("prof_pato", "bsess_pato", "inst_pato2", 2, 5202, None);
+    let backend = Arc::new(DuplexHandshakeBackend::new(vec![prof_gen1]));
+    seed_duplex_resume_credential(
+        &backend,
+        "inst_pato1",
+        "prof_pato",
+        "bsess_pato",
+        "sess_pato",
+        &cred,
+    )
+    .await;
+    backend
+        .set_handler("inst_pato2", |mut stream| async move {
+            while let Ok(Some(Envelope::Request(req))) =
+                read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+            {
+                let env = status_ok_envelope(req.id, "prof_pato", "bsess_pato", 2);
+                write_frame_async(&mut stream, &env, MAX_IPC_FRAME_BYTES)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+
+    let pool = Arc::new(ClientPool::new(
+        Arc::clone(&backend) as Arc<dyn ProfileBackend>
+    ));
+    backend
+        .push_behavior(DuplexHandshakeBehavior::Accept { rotated_cred: None })
+        .await;
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserTabClaim(agy_protocol::TabClaimInput {
+            tab_id: 55,
+            takeover: None,
+            reason: None,
+        }),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    *backend.profiles.lock().await = vec![prof_gen2];
+    for _ in 0..2 {
+        let release = Arc::new(Notify::new());
+        let dropped = Arc::new(Notify::new());
+        backend
+            .push_behavior(DuplexHandshakeBehavior::StallBeforeChallenge {
+                release: Arc::clone(&release),
+                dropped: Arc::clone(&dropped),
+            })
+            .await;
+
+        let err = pool
+            .call_command_with_deadline(
+                None,
+                None,
+                CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+                500,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+
+        // Wait for the detached outer 10s credential handshake timeout to drop the future
+        // and finish recording the (non-)strike before starting the next attempt.
+        tokio::time::timeout(Duration::from_secs(15), dropped.notified())
+            .await
+            .expect("outer handshake timeout should cancel stalled pre-challenge handshake");
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    backend
+        .push_behavior(DuplexHandshakeBehavior::Accept {
+            rotated_cred: Some("f".repeat(64)),
+        })
+        .await;
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pool.resume_claim_count(&profile_id).await, 1);
+
+    let sent_log = backend.credentials_sent_log.lock().await;
+    assert_eq!(*sent_log, vec![false, false, false, true]);
+    drop(sent_log);
+
+    let claims_log = backend.server_claims_log.lock().await;
+    assert_eq!(claims_log.len(), 4);
+    assert!(claims_log[1].is_none());
+    assert!(claims_log[2].is_none());
+    let final_claims = claims_log[3].as_ref().expect("final handshake claims");
+    assert_eq!(final_claims.len(), 1);
+    assert_eq!(final_claims[0].resume_credential, cred);
+}
+
+#[tokio::test]
+async fn post_auth_response_failures_trigger_persistent_fallback_and_reset_strikes() {
+    let cred = "d".repeat(64);
+    let profile_id = ProfileId::new("prof_post").unwrap();
+    let prof_gen1 = make_profile_gen("prof_post", "bsess_post", "inst_post1", 1, 5301, None);
+    let prof_gen2 = make_profile_gen("prof_post", "bsess_post", "inst_post2", 2, 5302, None);
+    let prof_gen3 = make_profile_gen("prof_post", "bsess_post", "inst_post3", 3, 5303, None);
+    let backend = Arc::new(DuplexHandshakeBackend::new(vec![prof_gen1]));
+    seed_duplex_resume_credential(
+        &backend,
+        "inst_post1",
+        "prof_post",
+        "bsess_post",
+        "sess_post",
+        &cred,
+    )
+    .await;
+    for (inst, host_gen) in [("inst_post2", 2u64), ("inst_post3", 3u64)] {
+        backend
+            .set_handler(inst, move |mut stream| async move {
+                while let Ok(Some(Envelope::Request(req))) =
+                    read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+                {
+                    let env = status_ok_envelope(req.id, "prof_post", "bsess_post", host_gen);
+                    write_frame_async(&mut stream, &env, MAX_IPC_FRAME_BYTES)
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+    }
+
+    let pool = Arc::new(ClientPool::new(
+        Arc::clone(&backend) as Arc<dyn ProfileBackend>
+    ));
+    backend
+        .push_behavior(DuplexHandshakeBehavior::Accept { rotated_cred: None })
+        .await;
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserTabClaim(agy_protocol::TabClaimInput {
+            tab_id: 55,
+            takeover: None,
+            reason: None,
+        }),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pool.resume_claim_count(&profile_id).await, 1);
+
+    *backend.profiles.lock().await = vec![prof_gen2];
+    backend
+        .push_behavior(DuplexHandshakeBehavior::DropAfterAuthResponse)
+        .await;
+    backend
+        .push_behavior(DuplexHandshakeBehavior::DropAfterAuthResponse)
+        .await;
+    backend
+        .push_behavior(DuplexHandshakeBehavior::DropAfterAuthResponse)
+        .await;
+    backend
+        .push_behavior(DuplexHandshakeBehavior::Accept { rotated_cred: None })
+        .await;
+
+    // Two failures AFTER auth_response credential presentation count as strikes.
+    for _ in 0..2 {
+        let err = pool
+            .call_command(
+                None,
+                None,
+                CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IpcDisconnected);
+        assert_eq!(pool.resume_claim_count(&profile_id).await, 1);
+    }
+
+    // Attempt #3 falls back to empty claims and fails; fallback persists while creds stay intact.
+    let err = pool
+        .call_command(
+            None,
+            None,
+            CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::IpcDisconnected);
+    assert_eq!(pool.resume_claim_count(&profile_id).await, 1);
+
+    // Attempt #4 keeps using empty claims until handshake succeeds, resetting strikes.
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pool.resume_claim_count(&profile_id).await, 1);
+
+    // Reconnect #5 (gen 3): success reset strikes, so stored credential is presented again.
+    *backend.profiles.lock().await = vec![prof_gen3];
+    backend
+        .push_behavior(DuplexHandshakeBehavior::Accept { rotated_cred: None })
+        .await;
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let sent_log = backend.credentials_sent_log.lock().await;
+    assert_eq!(*sent_log, vec![false, true, true, false, false, true]);
+    drop(sent_log);
+
+    let claims_log = backend.server_claims_log.lock().await;
+    assert_eq!(claims_log.len(), 6);
+    assert_eq!(claims_log[0].as_deref(), Some([].as_slice()));
+    assert_eq!(claims_log[1].as_ref().unwrap()[0].resume_credential, cred);
+    assert_eq!(claims_log[2].as_ref().unwrap()[0].resume_credential, cred);
+    assert_eq!(claims_log[3].as_deref(), Some([].as_slice()));
+    assert_eq!(claims_log[4].as_deref(), Some([].as_slice()));
+    assert_eq!(claims_log[5].as_ref().unwrap()[0].resume_credential, cred);
+}
+
+#[tokio::test]
+async fn credential_bearing_detached_handshake_survives_short_caller_deadline() {
+    let cred1 = "1".repeat(64);
+    let cred2 = "2".repeat(64);
+    let prof_gen1 = make_profile_gen("prof_det", "bsess_det", "inst_det1", 1, 6001, None);
+    let prof_gen2 = make_profile_gen("prof_det", "bsess_det", "inst_det2", 2, 6002, None);
+    let prof_gen3 = make_profile_gen("prof_det", "bsess_det", "inst_det3", 3, 6003, None);
+
+    let backend = Arc::new(FallibleMockBackend::new(vec![prof_gen1]));
+    seed_resume_credential(
+        &backend,
+        "inst_det1",
+        "prof_det",
+        "bsess_det",
+        "sess_det",
+        &cred1,
+    )
+    .await;
+    for (inst, host_gen) in [("inst_det2", 2u64), ("inst_det3", 3u64)] {
+        backend
+            .set_handler(inst, move |mut stream| async move {
+                while let Ok(Some(Envelope::Request(req))) =
+                    read_frame_async::<_, Envelope>(&mut stream, MAX_IPC_FRAME_BYTES).await
+                {
+                    let env = status_ok_envelope(req.id, "prof_det", "bsess_det", host_gen);
+                    write_frame_async(&mut stream, &env, MAX_IPC_FRAME_BYTES)
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+    }
+
+    let pool = Arc::new(ClientPool::new(
+        Arc::clone(&backend) as Arc<dyn ProfileBackend>
+    ));
+
+    // Seed cred1 on gen 1.
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserTabClaim(agy_protocol::TabClaimInput {
+            tab_id: 55,
+            takeover: None,
+            reason: None,
+        }),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    // Gen 2 handshake takes 700ms (> 500ms caller deadline) and rotates cred1 -> cred2.
+    *backend.profiles.lock().await = vec![prof_gen2];
+    let cred2_hook = cred2.clone();
+    let hs_finished = Arc::new(Notify::new());
+    let hs_finished_tx = Arc::clone(&hs_finished);
+    backend
+        .set_handshake_hook(move |claims, timeout| {
+            let cred2_hook = cred2_hook.clone();
+            let hs_finished_tx = Arc::clone(&hs_finished_tx);
+            async move {
+                if !claims.is_empty() {
+                    assert!(
+                        timeout >= Duration::from_secs(10),
+                        "expected >= 10s credential handshake timeout, got {timeout:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    hs_finished_tx.notify_waiters();
+                    return Ok(vec![ResumedSessionInfo {
+                        session: SessionHandle::new("sess_det").unwrap(),
+                        lease_generation: LeaseGeneration::from_u64(2),
+                        resume_credential: cred2_hook,
+                    }]);
+                }
+                Ok(Vec::new())
+            }
+        })
+        .await;
+
+    let caller_err = pool
+        .call_command_with_deadline(
+            None,
+            None,
+            CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+            500,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(caller_err.code, ErrorCode::Timeout);
+
+    // Wait for the detached credential-bearing handshake to finish rotating & registering conn.
+    tokio::time::timeout(Duration::from_secs(2), hs_finished.notified())
+        .await
+        .expect("detached handshake should complete despite 500ms caller deadline");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Next call reuses the pooled gen-2 connection without spawning another handshake.
+    let gen2_ok = pool
+        .call_command(
+            None,
+            None,
+            CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(gen2_ok.is_ok());
+    assert_eq!(backend.connect_count.load(Ordering::SeqCst), 2);
+
+    // Reconnect on gen 3 must present rotated cred2 (proving atomic commit succeeded).
+    backend
+        .set_handshake_hook(|_claims, _timeout| async { Ok(Vec::new()) })
+        .await;
+    *backend.profiles.lock().await = vec![prof_gen3];
+    pool.call_command(
+        None,
+        None,
+        CommandRequest::BrowserStatus(agy_protocol::StatusInput {}),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let claims_log = backend.seen_claims.lock().await;
+    assert_eq!(claims_log.len(), 3);
+    assert_eq!(claims_log[1][0].resume_credential, cred1);
+    assert_eq!(claims_log[2][0].resume_credential, cred2);
 }

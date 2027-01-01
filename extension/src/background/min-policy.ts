@@ -9,6 +9,7 @@ import type {
 } from "../shared/generated/protocol.js";
 import {
   createLeaseRecord,
+  ensurePreviousCredentialPurgedRecord,
   getLeaseBySessionRecord,
   getLeaseForTabRecord,
   isLeaseCurrentRecord,
@@ -35,6 +36,7 @@ import {
   loadPolicyState,
   persistLeases,
   setPausedState,
+  waitForPendingLeaseMutationsState,
 } from "./min-policy-storage.js";
 import {
   type CreateLeaseInput,
@@ -98,18 +100,30 @@ export class MinPolicy {
   private readonly state: LeaseStoreState;
 
   constructor(options: MinPolicyOptions = {}) {
+    const getGlobalChrome = (): {
+      runtime?: { id?: string };
+      storage?: { session?: SessionStorageLike };
+    } | undefined =>
+      (
+        globalThis as {
+          chrome?: {
+            runtime?: { id?: string };
+            storage?: { session?: SessionStorageLike };
+          };
+        }
+      ).chrome;
     const extId = options.ownExtensionId;
     if (typeof extId === "function") {
       this.ownExtensionIdGetter = extId;
     } else if (typeof extId === "string") {
       this.ownExtensionIdGetter = () => extId;
     } else {
-      this.ownExtensionIdGetter = () => globalThis.chrome?.runtime?.id ?? "";
+      this.ownExtensionIdGetter = () => getGlobalChrome()?.runtime?.id ?? "";
     }
     this.domainRuleChecker = options.domainRuleChecker;
     this.explicitBlockChecker = options.explicitBlockChecker;
     this.state = {
-      storage: options.storage ?? globalThis.chrome?.storage?.session,
+      storage: options.storage ?? getGlobalChrome()?.storage?.session,
       storageKey: options.storageKey ?? LEASE_STORAGE_KEY,
       now: options.now ?? (() => Date.now()),
       graceMs: options.graceMs ?? DEFAULT_LEASE_GRACE_MS,
@@ -121,6 +135,7 @@ export class MinPolicy {
       nextLeaseGeneration: 1n,
       persistChain: Promise.resolve(),
       leaseTxChain: Promise.resolve(),
+      activeLeaseTxCount: 0,
       leasesDirty: false,
       paused: false,
       pauseReason: null,
@@ -213,6 +228,10 @@ export class MinPolicy {
     return persistLeases(this.state);
   }
 
+  public waitForPendingLeaseMutations(signal?: AbortSignal): Promise<void> {
+    return waitForPendingLeaseMutationsState(this.state, signal);
+  }
+
   public retireConnection(clientSessionId: string, connectionId: ConnectionId): void {
     retireConnectionInState(this.state, clientSessionId, connectionId);
   }
@@ -261,6 +280,14 @@ export class MinPolicy {
 
   public listLeasesIncludingExpired(): LeaseRecord[] {
     return listAllLeases(this.state);
+  }
+
+  public ensurePreviousCredentialPurged(
+    tabId: number,
+    session: SessionHandle,
+    connectionId: ConnectionId,
+  ): Promise<void> {
+    return ensurePreviousCredentialPurgedRecord(this.state, tabId, session, connectionId);
   }
 
   public verifyLeaseOwner(

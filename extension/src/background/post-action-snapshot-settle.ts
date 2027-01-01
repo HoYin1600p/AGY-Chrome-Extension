@@ -29,60 +29,8 @@ function clampFiniteMs(value: number, fallback: number): number {
   return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback;
 }
 
-function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
-  const safeQuiet = clampFiniteMs(quietMs, 0);
-  const safeMax = clampFiniteMs(maxSettleMs, 0);
-  return `(function() {
-  return new Promise(function(resolve) {
-    var MAX_SHADOW_ROOTS = 512;
-    var MAX_SCAN_NODES = 50000;
-    var MAX_DISCOVERY_MS = 20;
-    var MAX_BATCH_SCAN_NODES = 256;
-    var MAX_SHADOW_DEPTH = 12;
-    var MAX_MODAL_CANDIDATES = 32;
-    var MODAL_SELECTOR = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
-    var quietMs = ${safeQuiet};
-    var maxMs = ${safeMax};
-    var done = false;
-    var quietTimer = null;
-    var maxTimer = null;
-    var observer = null;
-    var observedRoots = new WeakSet();
-    var shadowCount = 0;
-    var rootOverflow = false;
-    var depthOverflow = false;
-    var nodeOverflow = false;
-    var batchOverflow = false;
-    var modalTruncated = false;
-    var discoveryIncomplete = false;
-    var modalDiscoveryComplete = true;
-    var didQuietRescan = false;
-    var batchOverflowWave = 0;
-    var rescannedOverflowWave = 0;
-    var obsOpts = {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      characterData: true
-    };
-    function finish(settled) {
-      if (done) return;
-      done = true;
-      if (quietTimer !== null) {
-        clearTimeout(quietTimer);
-        quietTimer = null;
-      }
-      if (maxTimer !== null) {
-        clearTimeout(maxTimer);
-        maxTimer = null;
-      }
-      if (observer) {
-        try { observer.disconnect(); } catch (_err) {}
-        observer = null;
-      }
-      resolve({ settled: settled });
-    }
-    function isOverlaySelf(node) {
+function buildSettleOverlayHelpersSource(): string {
+  return `    function isOverlaySelf(node) {
       if (!node || node.nodeType !== 1) return false;
       var tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
       if (tag === "AGY-CHROME-OVERLAY") return true;
@@ -146,6 +94,24 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
       } catch (_err2) {}
       return false;
     }
+    function hasOpenShadowModal(el, state) {
+      if (!el || el.nodeType !== 1) return false;
+      var sr = null;
+      try { sr = el.shadowRoot || null; } catch (_err) {
+        if (state) state.noShadowRoot.add(el);
+        return false;
+      }
+      if (!sr) {
+        if (state) state.noShadowRoot.add(el);
+        return false;
+      }
+      if (typeof sr.querySelector !== "function") return false;
+      try {
+        return Boolean(sr.querySelector(MODAL_SELECTOR));
+      } catch (_err2) {
+        return false;
+      }
+    }
     function isInModalContext(node) {
       var cur = node;
       var steps = 0;
@@ -168,6 +134,24 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
         }
       }
       return depth;
+    }`;
+}
+
+function buildSettleDiscoveryHelpersSource(): string {
+  return `    function createScanState(maxNodes, deadlineMs) {
+      return {
+        scanned: new WeakSet(),
+        probedShadowModal: new WeakSet(),
+        noShadowRoot: new WeakSet(),
+        scannedCount: 0,
+        visitCount: 0,
+        maxNodes: maxNodes,
+        deadlineMs: deadlineMs,
+        hitNodeCap: false,
+        hitTimeCap: false,
+        hitModalNodeCap: false,
+        newlyAttached: 0
+      };
     }
     function observeShadowRoot(sr) {
       if (!sr || typeof sr !== "object") return false;
@@ -198,10 +182,32 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
         }
       }
     }
-    function isDiscoveryExpired(state) {
+    function isDiscoveryExpired(state, forceClockCheck) {
       if (state.deadlineMs === null) return false;
-      if (state.scannedCount > 0 && (state.scannedCount & 63) !== 0) return false;
+      if (!forceClockCheck && state.visitCount > 0 && (state.visitCount & 63) !== 0) return false;
       return Date.now() >= state.deadlineMs;
+    }
+    function tryChargeNode(el, state, forceClockCheck, markOverflowOnCap, inModal) {
+      if (!el || typeof el !== "object") return false;
+      if (state.hitNodeCap || state.hitTimeCap) return false;
+      state.visitCount += 1;
+      var alreadyCounted = state.scanned.has(el) || state.probedShadowModal.has(el);
+      if (!alreadyCounted && state.scannedCount >= state.maxNodes) {
+        state.hitNodeCap = true;
+        if (inModal) state.hitModalNodeCap = true;
+        if (markOverflowOnCap) nodeOverflow = true;
+        return false;
+      }
+      if (isDiscoveryExpired(state, forceClockCheck)) {
+        state.hitTimeCap = true;
+        if (inModal) state.hitModalNodeCap = true;
+        if (markOverflowOnCap) nodeOverflow = true;
+        return false;
+      }
+      if (!alreadyCounted) {
+        state.scannedCount += 1;
+      }
+      return true;
     }
     function scanSubtree(root, startDepth, startInModal, state) {
       if (done || !root || root.nodeType !== 1 || state.hitNodeCap || state.hitTimeCap) return;
@@ -213,24 +219,16 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
         var depth = item.depth;
         var inModal = item.inModal;
         if (!node || typeof node !== "object" || state.scanned.has(node)) continue;
-        if (state.scannedCount >= state.maxNodes) {
-          state.hitNodeCap = true;
-          if (inModal) state.hitModalNodeCap = true;
-          break;
-        }
-        if (isDiscoveryExpired(state)) {
-          state.hitTimeCap = true;
-          if (inModal) state.hitModalNodeCap = true;
-          break;
-        }
+        if (!tryChargeNode(node, state, false, false, inModal)) break;
         state.scanned.add(node);
-        state.scannedCount += 1;
         if (isOverlaySelf(node)) continue;
         if (!inModal && isModalElement(node)) {
           inModal = true;
         }
         var sr = null;
-        try { sr = node.shadowRoot || null; } catch (_err) {}
+        if (!state.noShadowRoot.has(node)) {
+          try { sr = node.shadowRoot || null; } catch (_err) {}
+        }
         if (sr) {
           if (depth >= MAX_SHADOW_DEPTH) {
             depthOverflow = true;
@@ -253,18 +251,21 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
         !batchOverflow &&
         !discoveryIncomplete;
     }
+    function probeShadowModalCandidate(el, state, confirmedModalHosts, shadowModalHosts) {
+      if (!el || el.nodeType !== 1) return true;
+      if (confirmedModalHosts.has(el) || state.probedShadowModal.has(el)) return true;
+      if (!tryChargeNode(el, state, true, true, false)) return false;
+      state.probedShadowModal.add(el);
+      if (hasOpenShadowModal(el, state)) {
+        confirmedModalHosts.add(el);
+        shadowModalHosts.push(el);
+      }
+      return true;
+    }
     function discoverRoots() {
       var discoveryBudgetMs = maxMs < MAX_DISCOVERY_MS ? maxMs : MAX_DISCOVERY_MS;
-      var state = {
-        scanned: new WeakSet(),
-        scannedCount: 0,
-        maxNodes: MAX_SCAN_NODES,
-        deadlineMs: Date.now() + discoveryBudgetMs,
-        hitNodeCap: false,
-        hitTimeCap: false,
-        hitModalNodeCap: false,
-        newlyAttached: 0
-      };
+      var state = createScanState(MAX_SCAN_NODES, Date.now() + discoveryBudgetMs);
+      var confirmedModalHosts = new WeakSet();
       if (typeof document.querySelectorAll === "function") {
         try {
           var modals = document.querySelectorAll(MODAL_SELECTOR);
@@ -281,6 +282,7 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
               }
               var modalEl = modals[m];
               if (modalEl && modalEl.nodeType === 1) {
+                confirmedModalHosts.add(modalEl);
                 scanSubtree(modalEl, 0, true, state);
               }
             }
@@ -289,6 +291,46 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
             }
           }
         } catch (_err) {}
+      }
+      if (!done && !state.hitNodeCap && !state.hitTimeCap) {
+        var shadowModalHosts = [];
+        if (typeof document.querySelectorAll === "function") {
+          try {
+            var openEls = document.querySelectorAll("[open]");
+            if (openEls && typeof openEls.length === "number") {
+              for (var oe = 0; oe < openEls.length; oe++) {
+                if (done || !probeShadowModalCandidate(openEls[oe], state, confirmedModalHosts, shadowModalHosts)) break;
+              }
+            }
+          } catch (_errOpen) {}
+        }
+        var bodyForShadowModals = document.body;
+        if (!done && !state.hitNodeCap && !state.hitTimeCap && bodyForShadowModals) {
+          var bmChildren = bodyForShadowModals.children;
+          if (!bmChildren || typeof bmChildren.length !== "number") {
+            bmChildren = bodyForShadowModals.childNodes;
+          }
+          if (bmChildren && typeof bmChildren.length === "number") {
+            for (var bm = bmChildren.length - 1; bm >= 0; bm--) {
+              if (done || !probeShadowModalCandidate(bmChildren[bm], state, confirmedModalHosts, shadowModalHosts)) break;
+            }
+          }
+        }
+        if (shadowModalHosts.length > MAX_MODAL_CANDIDATES) {
+          modalTruncated = true;
+        }
+        var smLimit = shadowModalHosts.length < MAX_MODAL_CANDIDATES ? shadowModalHosts.length : MAX_MODAL_CANDIDATES;
+        for (var sm = 0; sm < smLimit; sm++) {
+          if (done) break;
+          if (state.hitNodeCap || state.hitTimeCap) {
+            nodeOverflow = true;
+            break;
+          }
+          scanSubtree(shadowModalHosts[sm], 0, true, state);
+        }
+        if (state.hitModalNodeCap) {
+          nodeOverflow = true;
+        }
       }
       var body = document.body;
       if (body && !done && !state.hitNodeCap && !state.hitTimeCap) {
@@ -328,13 +370,19 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
       } else if (!body && !done && !state.hitNodeCap && !state.hitTimeCap && document.documentElement && document.documentElement.nodeType === 1) {
         scanSubtree(document.documentElement, 0, false, state);
       }
+      if (!state.hitTimeCap && isDiscoveryExpired(state, true)) {
+        state.hitTimeCap = true;
+      }
       if (state.hitNodeCap || state.hitTimeCap) {
         discoveryIncomplete = true;
       }
       updateModalDiscoveryComplete();
       return state.newlyAttached;
-    }
-    function handleMutations(records) {
+    }`;
+}
+
+function buildSettleObserverBodySource(): string {
+  return `    function handleMutations(records) {
       if (done) return;
       var hasRecords = records && typeof records.length === "number" && records.length > 0;
       var anyRelevant = !hasRecords;
@@ -347,16 +395,7 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
           var added = rec && rec.addedNodes;
           if (added && typeof added.length === "number" && added.length > 0) {
             if (!batchState) {
-              batchState = {
-                scanned: new WeakSet(),
-                scannedCount: 0,
-                maxNodes: MAX_BATCH_SCAN_NODES,
-                deadlineMs: null,
-                hitNodeCap: false,
-                hitTimeCap: false,
-                hitModalNodeCap: false,
-                newlyAttached: 0
-              };
+              batchState = createScanState(MAX_BATCH_SCAN_NODES, null);
             }
             for (var j = 0; j < added.length; j++) {
               if (done || batchState.hitNodeCap) break;
@@ -411,6 +450,10 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
           }
         }
         updateModalDiscoveryComplete();
+        if (maxMs > 0 && Date.now() >= settleDeadlineMs) {
+          finish(false);
+          return;
+        }
         finish(modalDiscoveryComplete);
       }, quietMs);
     }
@@ -420,6 +463,7 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
       return;
     }
     // Install maxTimer before initial shadow-root discovery so discovery is bounded by maxMs.
+    var settleDeadlineMs = Date.now() + maxMs;
     maxTimer = setTimeout(function() { finish(false); }, maxMs);
     try {
       observer = new MutationObserver(handleMutations);
@@ -432,7 +476,65 @@ function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
     discoverRoots();
     if (!done) {
       scheduleQuiet();
+    }`;
+}
+
+function buildQuietDomExpression(quietMs: number, maxSettleMs: number): string {
+  const safeQuiet = clampFiniteMs(quietMs, 0);
+  const safeMax = clampFiniteMs(maxSettleMs, 0);
+  return `(function() {
+  return new Promise(function(resolve) {
+    var MAX_SHADOW_ROOTS = 1024;
+    var MAX_SCAN_NODES = 50000;
+    var MAX_DISCOVERY_MS = 20;
+    var MAX_BATCH_SCAN_NODES = 256;
+    var MAX_SHADOW_DEPTH = 12;
+    var MAX_MODAL_CANDIDATES = 32;
+    var MODAL_SELECTOR = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+    var quietMs = ${safeQuiet};
+    var maxMs = ${safeMax};
+    var done = false;
+    var quietTimer = null;
+    var maxTimer = null;
+    var observer = null;
+    var observedRoots = new WeakSet();
+    var shadowCount = 0;
+    var rootOverflow = false;
+    var depthOverflow = false;
+    var nodeOverflow = false;
+    var batchOverflow = false;
+    var modalTruncated = false;
+    var discoveryIncomplete = false;
+    var modalDiscoveryComplete = true;
+    var didQuietRescan = false;
+    var batchOverflowWave = 0;
+    var rescannedOverflowWave = 0;
+    var obsOpts = {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      characterData: true
+    };
+    function finish(settled) {
+      if (done) return;
+      done = true;
+      if (quietTimer !== null) {
+        clearTimeout(quietTimer);
+        quietTimer = null;
+      }
+      if (maxTimer !== null) {
+        clearTimeout(maxTimer);
+        maxTimer = null;
+      }
+      if (observer) {
+        try { observer.disconnect(); } catch (_err) {}
+        observer = null;
+      }
+      resolve({ settled: settled });
     }
+${buildSettleOverlayHelpersSource()}
+${buildSettleDiscoveryHelpersSource()}
+${buildSettleObserverBodySource()}
   });
 })()`;
 }
@@ -483,7 +585,7 @@ export async function waitForDomQuiet(options: SettleDomOptions): Promise<Settle
           );
           void treePromise.catch(() => undefined);
           const treeRes = await treePromise;
-          if (typeof treeRes?.frameTree?.frame?.id === "string") {
+          if (typeof treeRes.frameTree?.frame?.id === "string") {
             frameId = treeRes.frameTree.frame.id;
           }
         } catch {
@@ -505,7 +607,7 @@ export async function waitForDomQuiet(options: SettleDomOptions): Promise<Settle
           );
           void worldPromise.catch(() => undefined);
           const worldRes = await worldPromise;
-          if (typeof worldRes?.executionContextId === "number") {
+          if (typeof worldRes.executionContextId === "number") {
             contextId = worldRes.executionContextId;
           }
         } catch {
@@ -571,7 +673,7 @@ export async function waitForDomQuiet(options: SettleDomOptions): Promise<Settle
     if (isCancelled() || outcome === null) {
       return { settled: false };
     }
-    const val = outcome?.result?.value as { settled?: unknown } | undefined;
+    const val = outcome.result?.value as { settled?: unknown } | undefined;
     return { settled: val?.settled === true };
   } catch {
     return { settled: false };

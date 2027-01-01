@@ -22,7 +22,10 @@ pub use canonicalize::{
 };
 pub use staging_coord::{BrokerHooks, RootCanonicalizer, StageWorkerFn};
 
-use client::{emit_client_disconnected, handle_client_disconnect, handle_client_frame};
+use client::{
+    PendingDisconnectNotice, PendingDisconnectQueue, flush_pending_disconnects,
+    handle_client_disconnect, handle_client_frame, queue_or_emit_client_disconnected,
+};
 use extension::handle_extension_frame;
 use staging_coord::{
     PendingStageWaiter, PendingUploadDispatch, ProfileCanonicalizationDone, StageCompletion,
@@ -96,7 +99,7 @@ pub struct ResumeRelayRequest {
     pub connection_id: ConnectionId,
     pub client_session_id: String,
     pub claims: Vec<ResumeCredentialClaim>,
-    pub reply: oneshot::Sender<Vec<ResumedSessionInfo>>,
+    pub reply: oneshot::Sender<Result<Vec<ResumedSessionInfo>, agy_ipc::IpcError>>,
 }
 
 /// Notification sent when a handshake fails or drops *after* `relay_resume`
@@ -152,9 +155,14 @@ impl<S> BrokerIngress<S> {
         connection_id: ConnectionId,
         client_session_id: String,
         claims: Vec<ResumeCredentialClaim>,
-    ) -> Vec<ResumedSessionInfo> {
-        if claims.is_empty() || self.shutdown.is_cancelled() {
-            return Vec::new();
+    ) -> Result<Vec<ResumedSessionInfo>, agy_ipc::IpcError> {
+        if claims.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.shutdown.is_cancelled() {
+            return Err(agy_ipc::IpcError::Disconnected(
+                "native host shutting down before resume relay".to_owned(),
+            ));
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let req = ResumeRelayRequest {
@@ -164,14 +172,20 @@ impl<S> BrokerIngress<S> {
             reply: reply_tx,
         };
         if self.resume_tx.send(req).await.is_err() {
-            return Vec::new();
+            return Err(agy_ipc::IpcError::Disconnected(
+                "broker closed before accepting resume relay".to_owned(),
+            ));
         }
         match tokio::time::timeout(self.resume_timeout, reply_rx).await {
-            Ok(Ok(resumed)) => resumed,
-            Ok(Err(_)) => Vec::new(),
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(agy_ipc::IpcError::Disconnected(
+                "broker dropped resume relay reply channel".to_owned(),
+            )),
             Err(_elapsed) => {
-                debug!("resume_sessions_request timed out; returning empty resumedSessions");
-                Vec::new()
+                debug!("resume_sessions_request outer relay timed out");
+                Err(agy_ipc::IpcError::Timeout(
+                    "resume_sessions_request timed out waiting for broker reply".to_owned(),
+                ))
             }
         }
     }
@@ -189,6 +203,28 @@ impl<S> BrokerIngress<S> {
             client_session_id,
             reason,
         });
+    }
+
+    /// Enqueue a resume relay request without awaiting the extension reply
+    /// (available for deterministic unit/integration tests).
+    #[doc(hidden)]
+    pub fn try_enqueue_resume_for_test(
+        &self,
+        connection_id: ConnectionId,
+        client_session_id: String,
+        claims: Vec<ResumeCredentialClaim>,
+    ) -> oneshot::Receiver<Result<Vec<ResumedSessionInfo>, agy_ipc::IpcError>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let req = ResumeRelayRequest {
+            connection_id,
+            client_session_id,
+            claims,
+            reply: reply_tx,
+        };
+        self.resume_tx
+            .try_send(req)
+            .expect("test resume_rx channel has capacity");
+        reply_rx
     }
 
     /// Cancellation token signaled when the broker begins draining.
@@ -432,21 +468,50 @@ where
     let global_budgets = SharedClientBudgets::default();
     let mut clients: HashMap<ConnectionId, ClientHandle> = HashMap::new();
     let mut correlation = CorrelationTable::new();
+    let mut pending_disconnects = PendingDisconnectQueue::default();
     let mut next_event_seq: u64 = 1;
     let mut deadline_tick = tokio::time::interval(DEADLINE_SWEEP_INTERVAL);
     deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let drain_reason = loop {
         tokio::select! {
+            biased;
             _ = channels.shutdown.cancelled() => {
                 break "shutdown_requested".to_owned();
             }
+            maybe_abort = channels.handshake_abort_rx.recv() => {
+                if let Some(aborted) = maybe_abort {
+                    handle_handshake_aborted(
+                        aborted,
+                        &nmh_writer,
+                        &mut correlation,
+                        &staging,
+                        &mut pending_disconnects,
+                    );
+                }
+            }
+            maybe_disc = disconnect_rx.recv() => {
+                if let Some(disc) = maybe_disc {
+                    handle_client_disconnect(
+                        &disc.connection_id,
+                        &disc.client_session_id,
+                        &disc.reason,
+                        &nmh_writer,
+                        &mut correlation,
+                        &mut clients,
+                        &mut staging,
+                        &mut pending_disconnects,
+                    );
+                }
+            }
             _ = deadline_tick.tick() => {
+                flush_pending_disconnects(&mut pending_disconnects, &nmh_writer);
                 sweep_expired_requests(
                     &mut correlation,
                     &nmh_writer,
                     &mut clients,
                     &mut staging,
+                    &mut pending_disconnects,
                 );
             }
             maybe_profile = profile_done_rx.recv() => {
@@ -457,6 +522,7 @@ where
                         &nmh_writer,
                         &mut correlation,
                         &mut clients,
+                        &mut pending_disconnects,
                     );
                 }
             }
@@ -468,6 +534,7 @@ where
                         &nmh_writer,
                         &mut correlation,
                         &mut clients,
+                        &mut pending_disconnects,
                     );
                 }
             }
@@ -482,7 +549,9 @@ where
                             &mut clients,
                             &mut staging,
                             &mut on_profile_label,
+                            &mut pending_disconnects,
                         );
+                        flush_pending_disconnects(&mut pending_disconnects, &nmh_writer);
                     }
                     Some(NmhInbound::Eof) | None => {
                         info!("native messaging stdin EOF received; draining broker");
@@ -513,6 +582,14 @@ where
                 clients.insert(conn_id, handle);
             }
             maybe_resume = channels.resume_rx.recv() => {
+                drain_pending_handshake_aborts(
+                    &mut channels.handshake_abort_rx,
+                    &nmh_writer,
+                    &mut correlation,
+                    &staging,
+                    &mut pending_disconnects,
+                );
+                flush_pending_disconnects(&mut pending_disconnects, &nmh_writer);
                 let Some(req) = maybe_resume else {
                     continue;
                 };
@@ -522,42 +599,12 @@ where
                     &mut correlation,
                     Duration::from_millis(config.resume_timeout_ms),
                     channels.ingress.resume_cancel_tx.clone(),
+                    &pending_disconnects,
                 );
             }
             maybe_cancel_res = channels.resume_cancel_rx.recv() => {
                 if let Some(res_id) = maybe_cancel_res {
                     correlation.remove_resume(&res_id);
-                }
-            }
-            maybe_abort = channels.handshake_abort_rx.recv() => {
-                if let Some(aborted) = maybe_abort {
-                    debug!(
-                        connection_id = %aborted.connection_id,
-                        reason = %aborted.reason,
-                        "emitting client_disconnected for handshake aborted after resume"
-                    );
-                    let _ = nmh_writer.cancel_normal_by_connection_id(&aborted.connection_id);
-                    let removed = correlation.disconnect_client(&aborted.connection_id);
-                    settle_disconnected_pending(&staging.store, &removed, current_time_ms());
-                    emit_client_disconnected(
-                        &nmh_writer,
-                        &aborted.client_session_id,
-                        &aborted.connection_id,
-                        &aborted.reason,
-                    );
-                }
-            }
-            maybe_disc = disconnect_rx.recv() => {
-                if let Some(disc) = maybe_disc {
-                    handle_client_disconnect(
-                        &disc.connection_id,
-                        &disc.client_session_id,
-                        &disc.reason,
-                        &nmh_writer,
-                        &mut correlation,
-                        &mut clients,
-                        &mut staging,
-                    );
                 }
             }
             maybe_msg = inbound_rx.recv() => {
@@ -571,6 +618,7 @@ where
                     &mut correlation,
                     &mut clients,
                     &mut staging,
+                    &mut pending_disconnects,
                 );
             }
         }
@@ -590,6 +638,7 @@ where
         &mut clients,
         &nmh_writer,
         stage_done_rx,
+        &mut pending_disconnects,
     )
     .await;
 
@@ -607,6 +656,7 @@ async fn drain_broker(
     clients: &mut HashMap<ConnectionId, ClientHandle>,
     nmh_writer: &NmhWriter,
     stage_done_rx: mpsc::Receiver<StageCompletion>,
+    pending_disconnects: &mut PendingDisconnectQueue,
 ) {
     // Cancel all queued/active staging workers immediately.
     // We notify/drain IPC clients within `shutdown_budget`, and then unconditionally wait
@@ -710,6 +760,7 @@ async fn drain_broker(
     let remaining_budget = shutdown_deadline.saturating_duration_since(Instant::now());
     let _ = tokio::time::timeout(remaining_budget, futures_join_all(drain_futs)).await;
 
+    flush_pending_disconnects(pending_disconnects, nmh_writer);
     nmh_writer.close();
     nmh_writer.wait_empty_timeout(Duration::from_millis(100));
 
@@ -743,15 +794,82 @@ async fn drain_broker(
     staging.quiescence.wait_idle().await;
 }
 
+fn handle_handshake_aborted(
+    aborted: HandshakeAbortedNotice,
+    nmh_writer: &NmhWriter,
+    correlation: &mut CorrelationTable,
+    staging: &StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
+) {
+    debug!(
+        connection_id = %aborted.connection_id,
+        reason = %aborted.reason,
+        "emitting client_disconnected for handshake aborted after resume"
+    );
+    let _ = nmh_writer.cancel_normal_by_connection_id(&aborted.connection_id);
+    let removed = correlation.disconnect_client(&aborted.connection_id);
+    settle_disconnected_pending(&staging.store, &removed, current_time_ms());
+    queue_or_emit_client_disconnected(
+        pending_disconnects,
+        nmh_writer,
+        PendingDisconnectNotice {
+            client_session_id: aborted.client_session_id,
+            connection_id: aborted.connection_id,
+            reason: aborted.reason,
+        },
+    );
+}
+
+fn drain_pending_handshake_aborts(
+    handshake_abort_rx: &mut mpsc::UnboundedReceiver<HandshakeAbortedNotice>,
+    nmh_writer: &NmhWriter,
+    correlation: &mut CorrelationTable,
+    staging: &StagingBrokerState,
+    pending_disconnects: &mut PendingDisconnectQueue,
+) {
+    while let Ok(aborted) = handshake_abort_rx.try_recv() {
+        handle_handshake_aborted(
+            aborted,
+            nmh_writer,
+            correlation,
+            staging,
+            pending_disconnects,
+        );
+    }
+}
+
 fn handle_resume_relay(
     req: ResumeRelayRequest,
     nmh_writer: &NmhWriter,
     correlation: &mut CorrelationTable,
     resume_timeout: Duration,
     resume_cancel_tx: mpsc::Sender<String>,
+    pending_disconnects: &PendingDisconnectQueue,
 ) {
     if req.claims.is_empty() {
-        let _ = req.reply.send(Vec::new());
+        let _ = req.reply.send(Ok(Vec::new()));
+        return;
+    }
+    if req.reply.is_closed() {
+        return;
+    }
+    if pending_disconnects.blocks_resume() {
+        let msg = if pending_disconnects.is_overflowed() {
+            warn!(
+                connection_id = %req.connection_id,
+                "rejecting resume_sessions_request due to overflowed client_disconnected queue"
+            );
+            "control queue backpressure: pending client_disconnected queue overflowed; resume blocked until host reconnects"
+        } else {
+            warn!(
+                connection_id = %req.connection_id,
+                "rejecting resume_sessions_request due to undelivered client_disconnected backlog"
+            );
+            "control queue backpressure: pending client_disconnected not yet delivered"
+        };
+        let _ = req
+            .reply
+            .send(Err(agy_ipc::IpcError::Disconnected(msg.to_owned())));
         return;
     }
     let (res_id, rx) = correlation.register_resume(req.connection_id.clone());
@@ -765,23 +883,43 @@ fn handle_resume_relay(
     if let Err(err) = nmh_writer.send_control(envelope) {
         warn!(error = %err, "failed to send resume_sessions_request to extension");
         correlation.remove_resume(&res_id);
-        let _ = req.reply.send(Vec::new());
+        let _ = req.reply.send(Err(agy_ipc::IpcError::Disconnected(format!(
+            "failed to send resume_sessions_request: {err}"
+        ))));
         return;
     }
-    tokio::spawn(async move {
-        match tokio::time::timeout(resume_timeout, rx).await {
-            Ok(Ok(resumed)) => {
-                let _ = req.reply.send(resumed);
-            }
-            Ok(Err(_)) => {
-                let _ = req.reply.send(Vec::new());
-            }
-            Err(_elapsed) => {
-                let _ = resume_cancel_tx.try_send(res_id);
-                let _ = req.reply.send(Vec::new());
-            }
+    tokio::spawn(await_resume_reply(
+        res_id,
+        rx,
+        req.reply,
+        resume_timeout,
+        resume_cancel_tx,
+    ));
+}
+
+async fn await_resume_reply(
+    res_id: String,
+    rx: oneshot::Receiver<Vec<ResumedSessionInfo>>,
+    reply: oneshot::Sender<Result<Vec<ResumedSessionInfo>, agy_ipc::IpcError>>,
+    resume_timeout: Duration,
+    resume_cancel_tx: mpsc::Sender<String>,
+) {
+    let outcome = match tokio::time::timeout(resume_timeout, rx).await {
+        Ok(Ok(resumed)) => Ok(resumed),
+        Ok(Err(_)) => {
+            let _ = resume_cancel_tx.try_send(res_id);
+            Err(agy_ipc::IpcError::Disconnected(
+                "resume correlation channel closed before response".to_owned(),
+            ))
         }
-    });
+        Err(_elapsed) => {
+            let _ = resume_cancel_tx.try_send(res_id);
+            Err(agy_ipc::IpcError::Timeout(
+                "extension resume_sessions_request timed out".to_owned(),
+            ))
+        }
+    };
+    let _ = reply.send(outcome);
 }
 
 async fn futures_join_all<I, F>(iter: I)

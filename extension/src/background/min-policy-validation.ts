@@ -19,11 +19,7 @@ export interface RetiredConnectionState {
 export function defaultRandomHex(byteLength = 32): string {
   const bytes = new Uint8Array(byteLength);
   globalThis.crypto.getRandomValues(bytes);
-  let out = "";
-  for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i]!.toString(16).padStart(2, "0");
-  }
-  return out;
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 export function constantTimeHexEqual(a: string, b: string): boolean {
@@ -47,6 +43,9 @@ export function cloneLease(record: LeaseRecord): LeaseRecord {
   };
   if (record.attachmentGeneration !== undefined) {
     copy.attachmentGeneration = record.attachmentGeneration;
+  }
+  if (record.previousResumeCredential !== undefined) {
+    copy.previousResumeCredential = record.previousResumeCredential;
   }
   if (record.frozenAtMs !== undefined) {
     copy.frozenAtMs = record.frozenAtMs;
@@ -89,8 +88,13 @@ function hasValidOptionalLeaseFields(r: Record<string, unknown>): boolean {
     r.attachmentGeneration === undefined ||
     (typeof r.attachmentGeneration === "string" &&
       U64_DECIMAL_PATTERN.test(r.attachmentGeneration));
+  const validPrevCredential =
+    r.previousResumeCredential === undefined ||
+    (typeof r.previousResumeCredential === "string" &&
+      RESUME_CREDENTIAL_PATTERN.test(r.previousResumeCredential));
   return (
     validAttachment &&
+    validPrevCredential &&
     isOptionalFiniteNumber(r.frozenAtMs) &&
     isOptionalFiniteNumber(r.graceExpiresAtMs)
   );

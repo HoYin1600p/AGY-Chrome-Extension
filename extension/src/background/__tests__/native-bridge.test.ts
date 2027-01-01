@@ -596,4 +596,138 @@ describe("NativeBridge", () => {
     expect(bridge.getState()).toBe("READY");
     expect(bridge.getHostConnectionId()).toBe("conn_2");
   });
+
+  it("defers resume_sessions_request until RECONCILING finishes while keeping ping unblocked", async () => {
+    const port = createFakePort();
+    let releaseReconcile!: () => void;
+    let reconcileEntered!: () => void;
+    const enteredPromise = new Promise<void>((r) => {
+      reconcileEntered = r;
+    });
+    const observed: Array<{ kind: string; state: string }> = [];
+
+    const bridge = new NativeBridge({
+      runtime: { connectNative: () => port },
+      localStorage: createMemoryStorage(),
+      sessionStorage: createMemoryStorage(),
+      onReconcile: async () => {
+        reconcileEntered();
+        await new Promise<void>((r) => {
+          releaseReconcile = r;
+        });
+      },
+      onEnvelope: (env) => {
+        observed.push({ kind: env.kind, state: bridge.getState() });
+        if (env.kind === "ping") {
+          return { v: 1, kind: "pong", id: env.id, timestampMs: Date.now() };
+        }
+        return null;
+      },
+    });
+
+    await bridge.connect();
+    const hello = port.sent[0] as { clientVersion: string };
+    expect(hello.clientVersion).toBe("0.1.8");
+
+    const id = bridge.getIdentity()!;
+    port.emitMessage({
+      v: 1,
+      kind: "hello_ack",
+      connectionId: "conn_1",
+      negotiatedVersion: 1,
+      profileId: id.profileId,
+      browserSessionId: id.browserSessionId,
+      hostGeneration: "1",
+      instanceId: "inst_host",
+      capabilities: [],
+      resumedSessions: [],
+    });
+    await enteredPromise;
+    expect(bridge.getState()).toBe("RECONCILING");
+
+    // Queue resume_sessions_request AND ping while RECONCILING.
+    port.emitMessage({
+      v: 1,
+      kind: "resume_sessions_request",
+      id: "res_1",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      claims: [{ session: "sess_1", resumeCredential: "a".repeat(64) }],
+    });
+    port.emitMessage({
+      v: 1,
+      kind: "ping",
+      id: "ping_mid",
+      timestampMs: Date.now(),
+    });
+    await flush();
+
+    // ping MUST have run immediately during RECONCILING; resume_sessions_request MUST wait.
+    expect(observed).toEqual([{ kind: "ping", state: "RECONCILING" }]);
+
+    // Now finish reconcile -> resume_sessions_request runs in READY.
+    releaseReconcile();
+    await flush();
+    expect(observed).toEqual([
+      { kind: "ping", state: "RECONCILING" },
+      { kind: "resume_sessions_request", state: "READY" },
+    ]);
+  });
+
+  it("drops queued resume_sessions_request if onReconcile fails mid-barrier", async () => {
+    const port = createFakePort();
+    let rejectReconcile!: (err: Error) => void;
+    let reconcileEntered!: () => void;
+    const enteredPromise = new Promise<void>((r) => {
+      reconcileEntered = r;
+    });
+    const observed: string[] = [];
+
+    const bridge = new NativeBridge({
+      runtime: { connectNative: () => port },
+      localStorage: createMemoryStorage(),
+      sessionStorage: createMemoryStorage(),
+      onReconcile: async () => {
+        reconcileEntered();
+        await new Promise<void>((_r, reject) => {
+          rejectReconcile = reject;
+        });
+      },
+      onEnvelope: (env) => {
+        observed.push(env.kind);
+        return null;
+      },
+    });
+
+    await bridge.connect();
+    const id = bridge.getIdentity()!;
+    port.emitMessage({
+      v: 1,
+      kind: "hello_ack",
+      connectionId: "conn_1",
+      negotiatedVersion: 1,
+      profileId: id.profileId,
+      browserSessionId: id.browserSessionId,
+      hostGeneration: "1",
+      instanceId: "inst_host",
+      capabilities: [],
+      resumedSessions: [],
+    });
+    await enteredPromise;
+
+    port.emitMessage({
+      v: 1,
+      kind: "resume_sessions_request",
+      id: "res_fail",
+      clientSessionId: "cs_1",
+      connectionId: "conn_1",
+      claims: [{ session: "sess_1", resumeCredential: "b".repeat(64) }],
+    });
+    await flush();
+
+    rejectReconcile(new Error("reconcile boom"));
+    await flush();
+    expect(observed).toEqual([]);
+    expect(bridge.getState()).toBe("DISCONNECTED");
+  });
 });

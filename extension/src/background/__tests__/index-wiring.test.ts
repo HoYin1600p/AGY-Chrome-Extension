@@ -5143,87 +5143,75 @@ describe("index.ts real MV3 service-worker wiring (M4 R2)", () => {
 
   it("(ar) M4-R13: pause+resume during drainTab before createLinkedApproval + failed invalidation write + SW restart invalidates grant via initialGlobalEpoch", async () => {
     const tabId = 104;
-    const harness1 = installFakeChrome({
-      initialTabs: [makeTab(tabId, "https://allowed.example/")],
+    let releaseDrain!: () => void;
+    let drainStarted = false;
+    const drainGate = new Promise<void>((resolve) => {
+      releaseDrain = resolve;
     });
-    let releaseIncumbent!: () => void;
-    let incumbentInFlight = false;
-    const incumbentGate = new Promise<void>((resolve) => {
-      releaseIncumbent = resolve;
-    });
-    const origSendCmd = harness1.debuggerSendCommand.getMockImplementation()! as (
-      target: unknown,
-      method: string,
-      params?: unknown,
-    ) => Promise<unknown>;
-    harness1.debuggerSendCommand.mockImplementation(async (target: unknown, method: string, params?: unknown) => {
-      if (method === "Accessibility.getFullAXTree") {
-        incumbentInFlight = true;
-        await incumbentGate;
-      }
-      return origSendCmd(target, method, params);
-    });
-
-    await import("../index.js");
-    await harness1.readyPromise();
-
-    const claim = await harness1.sendNativeAndWaitResponse({
-      v: 1,
-      kind: "request",
-      id: `claim_${tabId}`,
-      clientSessionId: "client_a",
-      connectionId: "conn_1",
-      session: "sess_1",
-      deadlineMs: 5_000,
-      command: { tool: "browser_tab_claim", params: { tabId } },
-    });
-    expect(claim.body.status).toBe("ok");
-
-    // Start an incumbent snapshot so drainTab blocks until we release it.
-    const snapPromise = harness1.sendNativeAndWaitResponse({
-      v: 1,
-      kind: "request",
-      id: `snap_${tabId}`,
-      clientSessionId: "client_a",
-      connectionId: "conn_1",
-      session: "sess_1",
-      deadlineMs: 10_000,
-      command: { tool: "browser_snapshot", params: { tabId } },
-    });
-    await vi.waitFor(() => expect(incumbentInFlight).toBe(true));
-
-    // Start handoff while epoch is 0; requestHuman captures initialGlobalEpoch = 0 before drainTab.
-    const hoPromise = harness1.sendNativeAndWaitResponse({
-      v: 1,
-      kind: "request",
-      id: `ho_${tabId}`,
-      clientSessionId: "client_a",
-      connectionId: "conn_1",
-      session: "sess_1",
-      deadlineMs: 10_000,
-      command: {
-        tool: "browser_request_human",
-        params: {
-          tabId,
-          reason: "Drain epoch race",
-          prompt: "Approve?",
-          requireApproval: true,
-          timeoutMs: 250,
-        },
+    const realSchedulerMod = await vi.importActual<typeof import("../tab-scheduler.js")>(
+      "../tab-scheduler.js",
+    );
+    vi.doMock("../tab-scheduler.js", () => ({
+      ...realSchedulerMod,
+      TabScheduler: class extends realSchedulerMod.TabScheduler {
+        override waitUntilHandoffDrained(): Promise<void> {
+          drainStarted = true;
+          return drainGate;
+        }
       },
-    });
-    await vi.waitFor(async () => {
-      const st = await harness1.sendUiMessage({ type: "ui.get_state" });
-      expect(st.state?.openHandoffs.some((h) => h.tabId === tabId && h.state === "handoff_pending")).toBe(true);
-    });
-
-    // Fail invalidation writes on APPROVALS_STORAGE_KEY once pause+resume happens during drainTab,
-    // while still allowing createGrant's initial write to persist the stale grant on disk.
-    const origSet = harness1.sessionStorage.set.getMockImplementation()!;
-    let capturedGrantId = "";
-    let createdSeen = false;
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    }));
+    let warnSpy: ReturnType<typeof vi.spyOn> | undefined;
     try {
+      const harness1 = installFakeChrome({
+        initialTabs: [makeTab(tabId, "https://allowed.example/")],
+      });
+      await import("../index.js");
+      await harness1.readyPromise();
+
+      const claim = await harness1.sendNativeAndWaitResponse({
+        v: 1,
+        kind: "request",
+        id: `claim_${tabId}`,
+        clientSessionId: "client_a",
+        connectionId: "conn_1",
+        session: "sess_1",
+        deadlineMs: 5_000,
+        command: { tool: "browser_tab_claim", params: { tabId } },
+      });
+      expect(claim.body.status).toBe("ok");
+
+      // Start handoff while epoch is 0; requestHuman captures initialGlobalEpoch = 0 before drainTab.
+      const hoPromise = harness1.sendNativeAndWaitResponse({
+        v: 1,
+        kind: "request",
+        id: `ho_${tabId}`,
+        clientSessionId: "client_a",
+        connectionId: "conn_1",
+        session: "sess_1",
+        deadlineMs: 10_000,
+        command: {
+          tool: "browser_request_human",
+          params: {
+            tabId,
+            reason: "Drain epoch race",
+            prompt: "Approve?",
+            requireApproval: true,
+            timeoutMs: 250,
+          },
+        },
+      });
+      await vi.waitFor(async () => {
+        expect(drainStarted).toBe(true);
+        const st = await harness1.sendUiMessage({ type: "ui.get_state" });
+        expect(st.state?.openHandoffs.some((h) => h.tabId === tabId && h.state === "handoff_pending")).toBe(true);
+      });
+
+      // Fail invalidation writes on APPROVALS_STORAGE_KEY once pause+resume happens during drainTab,
+      // while still allowing createGrant's initial write to persist the stale grant on disk.
+      const origSet = harness1.sessionStorage.set.getMockImplementation()!;
+      let capturedGrantId = "";
+      let createdSeen = false;
+      warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
       harness1.sessionStorage.set.mockImplementation(async (items: Record<string, unknown>) => {
         if (APPROVALS_STORAGE_KEY in items) {
           const payload = items[APPROVALS_STORAGE_KEY] as {
@@ -5247,9 +5235,8 @@ describe("index.ts real MV3 service-worker wiring (M4 R2)", () => {
       const resumeRes = await harness1.sendUiMessage({ type: "ui.resume" });
       expect(resumeRes.ok).toBe(true);
 
-      // Release incumbent so drainTab finishes and createLinkedApproval runs.
-      releaseIncumbent();
-      await snapPromise;
+      // Release drain gate so createLinkedApproval runs after pause+resume.
+      releaseDrain();
       await hoPromise;
 
       expect(capturedGrantId).not.toBe("");
@@ -5261,6 +5248,7 @@ describe("index.ts real MV3 service-worker wiring (M4 R2)", () => {
       // Restart SW and confirm grant is invalidated via persisted authority epoch.
       const savedLocal = Object.fromEntries(harness1.localStorage.data.entries());
       const savedSession = Object.fromEntries(harness1.sessionStorage.data.entries());
+      vi.doUnmock("../tab-scheduler.js");
       vi.resetModules();
       const harness2 = installFakeChrome({
         initialLocal: savedLocal,
@@ -5280,8 +5268,9 @@ describe("index.ts real MV3 service-worker wiring (M4 R2)", () => {
         statusReason: "superseded_authority_epoch",
       });
     } finally {
-      releaseIncumbent();
-      warnSpy.mockRestore();
+      releaseDrain();
+      vi.doUnmock("../tab-scheduler.js");
+      warnSpy?.mockRestore();
     }
   });
 

@@ -13,6 +13,7 @@ use rand::TryRngCore;
 use rand::rngs::OsRng;
 use sha2::Sha256;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -214,6 +215,37 @@ pub async fn perform_client_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    perform_client_handshake_with_progress(
+        stream,
+        auth_secret,
+        client_name,
+        client_version,
+        client_session_id,
+        resume_claims,
+        None,
+    )
+    .await
+}
+
+/// Execute the client side of the mutually authenticated IPC handshake, setting
+/// `credentials_sent` to record **attempted** credential presentation immediately
+/// before writing an `auth_response` carrying non-empty `resume_credentials` (so
+/// an uncertain partial write counts conservatively as presented).
+///
+/// Verifies `serverProof` **before** setting `credentials_sent` or sending
+/// `auth_response` so `resume_claims` are never disclosed to an unauthenticated peer.
+pub async fn perform_client_handshake_with_progress<S>(
+    stream: &mut S,
+    auth_secret: &str,
+    client_name: &str,
+    client_version: &str,
+    client_session_id: &str,
+    resume_claims: Vec<ResumeCredentialClaim>,
+    credentials_sent: Option<&AtomicBool>,
+) -> Result<ClientHandshakeResult, IpcError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     if client_session_id.trim().is_empty() {
         return Err(IpcError::InvalidParams(
             "client_session_id must not be empty".to_owned(),
@@ -290,6 +322,7 @@ where
     } else {
         Some(resume_claims)
     };
+    let has_resume_credentials = resume_credentials.is_some();
 
     let auth_response = Envelope::AuthResponse(AuthResponseEnvelope {
         v: PROTOCOL_VERSION_MAX,
@@ -301,6 +334,9 @@ where
     auth_response
         .validate_for_transport(TransportDirection::IpcClientToHost)
         .map_err(|e| IpcError::InvalidParams(e.message))?;
+    if has_resume_credentials && let Some(flag) = credentials_sent {
+        flag.store(true, Ordering::Release);
+    }
     write_frame_async(stream, &auth_response, MAX_IPC_FRAME_BYTES).await?;
 
     let ack_env: Envelope = read_frame_async(stream, MAX_IPC_FRAME_BYTES)
@@ -354,6 +390,34 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(ConnectionId, String, Vec<ResumeCredentialClaim>) -> Fut,
     Fut: Future<Output = Vec<ResumedSessionInfo>>,
+{
+    perform_server_handshake_fallible(
+        stream,
+        auth_secret,
+        identity,
+        |conn_id, client_session_id, claims| async move {
+            Ok(on_resume(conn_id, client_session_id, claims).await)
+        },
+    )
+    .await
+}
+
+/// Execute the server side of the mutually authenticated IPC handshake with a fallible
+/// resume callback.
+///
+/// When `on_resume` returns `Err(err)`, the handshake is aborted before writing `hello_ack`
+/// and `Err(err)` is returned so transport or timeout failures are never disguised as an
+/// empty `resumedSessions` list.
+pub async fn perform_server_handshake_fallible<S, F, Fut>(
+    stream: &mut S,
+    auth_secret: &str,
+    identity: &ServerIdentity,
+    on_resume: F,
+) -> Result<ServerHandshakeResult, IpcError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(ConnectionId, String, Vec<ResumeCredentialClaim>) -> Fut,
+    Fut: Future<Output = Result<Vec<ResumedSessionInfo>, IpcError>>,
 {
     let _ = decode_secret_bytes(auth_secret)?;
 
@@ -462,7 +526,7 @@ where
                 resp.client_session_id.clone(),
                 claims,
             )
-            .await
+            .await?
         }
         _ => Vec::new(),
     };

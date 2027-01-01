@@ -16,6 +16,23 @@ export const MODAL_ROLES = new Set<string>([
   "alert",
 ]);
 
+export const STATUS_BAR_NAME_RE = /\bstatus\s*(?:bar|strip|line|panel|footer)\b/i;
+export const STATUS_PRIORITY_MAX_NODES = 8;
+export const STATUS_PRIORITY_MAX_TEXT_LINES = 4;
+export const STATUS_PRIORITY_MAX_BYTES = 600;
+
+export const NAMED_STATUS_LANDMARK_ROLES = new Set<string>([
+  "region",
+  "toolbar",
+  "contentinfo",
+  "group",
+]);
+
+export function isStatusLandmark(lowerRole: string, accessibleName: string): boolean {
+  if (lowerRole === "status") return true;
+  return NAMED_STATUS_LANDMARK_ROLES.has(lowerRole) && STATUS_BAR_NAME_RE.test(accessibleName);
+}
+
 export const MODAL_CONTEXT_MAX_CHARS_PER_LINE = 200;
 export const MODAL_CONTEXT_MAX_LINES = 12;
 export const MODAL_CONTEXT_MAX_BYTES = 1_200;
@@ -78,7 +95,12 @@ function normalizeWs(text: string): string {
 }
 
 function readAxStr(value: { value?: unknown } | undefined): string {
-  return String(value?.value ?? "");
+  const raw = value?.value;
+  return typeof raw === "string"
+    ? raw
+    : typeof raw === "number" || typeof raw === "boolean"
+      ? String(raw)
+      : "";
 }
 
 function isAxPropTruthy(node: AxPruneNodeLike, propName: string): boolean {

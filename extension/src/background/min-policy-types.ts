@@ -31,6 +31,8 @@ export interface LeaseRecord {
   attachmentGeneration?: AttachmentGeneration;
   documentGeneration: DocumentGeneration;
   resumeCredential: string;
+  /** Internal-only prior credential for lost-HelloAck recovery while frozen; never emit on wire. */
+  previousResumeCredential?: string;
   frozenAtMs?: number;
   graceExpiresAtMs?: number;
 }

@@ -8,6 +8,10 @@ import {
   MODAL_CONTEXT_MAX_LINES,
   MODAL_ROLES,
   PRIORITY_FALLBACK_ROLES,
+  STATUS_BAR_NAME_RE,
+  STATUS_PRIORITY_MAX_BYTES,
+  STATUS_PRIORITY_MAX_NODES,
+  STATUS_PRIORITY_MAX_TEXT_LINES,
   type PruneSubtreeContext,
   capTextPreservingMasks,
   createModalContextBudget,
@@ -15,6 +19,7 @@ import {
   isDecorativeBulletSubtree,
   isFocusedFallbackNode,
   isPriorityFallbackNode,
+  isStatusLandmark,
   shouldPruneRedundantTextSubtree,
 } from "../snapshot-ax-prune.js";
 import {
@@ -836,5 +841,29 @@ describe("doubleEscapedInnerBytes & computeLineExtraBytes", () => {
     expect(plan.fits).toBe(true);
     const fullText = [...joined, plan.headerLine!, '[@e3] link "Next"'].join("\n");
     expect(runningBytes + plan.totalExtraBytes).toBe(wrapMcpBytes(fullText) - emptyMcpBytes);
+  });
+});
+
+describe("status landmark helpers", () => {
+  it("exports status priority constants and matches only status role or status-named landmarks", () => {
+    expect(STATUS_PRIORITY_MAX_NODES).toBe(8);
+    expect(STATUS_PRIORITY_MAX_TEXT_LINES).toBe(4);
+    expect(STATUS_PRIORITY_MAX_BYTES).toBe(600);
+    expect(STATUS_BAR_NAME_RE.test("Runtime status bar")).toBe(true);
+    expect(STATUS_BAR_NAME_RE.test("Status strip")).toBe(true);
+    expect(STATUS_BAR_NAME_RE.test("Connection status line")).toBe(true);
+    expect(STATUS_BAR_NAME_RE.test("Build status panel")).toBe(true);
+    expect(STATUS_BAR_NAME_RE.test("Status footer")).toBe(true);
+    expect(STATUS_BAR_NAME_RE.test("Sidebar")).toBe(false);
+
+    expect(isStatusLandmark("status", "")).toBe(true);
+    expect(isStatusLandmark("region", "Runtime status bar")).toBe(true);
+    expect(isStatusLandmark("toolbar", "Editor status strip")).toBe(true);
+    expect(isStatusLandmark("contentinfo", "Status footer")).toBe(true);
+    expect(isStatusLandmark("group", "GPU status panel")).toBe(true);
+    expect(isStatusLandmark("region", "")).toBe(false);
+    expect(isStatusLandmark("region", "Main content")).toBe(false);
+    expect(isStatusLandmark("navigation", "Status bar")).toBe(false);
+    expect(isStatusLandmark("button", "Status bar")).toBe(false);
   });
 });

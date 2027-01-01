@@ -8,12 +8,12 @@ Control your real, logged-in Google Chrome (and Chromium-family) profiles from A
 - **Native Messaging Bridge:** Chrome spawns `agy-chrome` directly (no wrapper scripts) and owns its lifecycle per profile, enabling clean multi-profile discovery and zero orphaned daemons.
 - **Hybrid On-Demand CDP Engine:** Lightweight content scripts for passive reads and the closed Shadow-DOM takeover HUD; on-demand `chrome.debugger` (CDP 1.3) for `isTrusted: true` input, flattened OOPIF iframes, Shadow DOM piercing, stable `@eN` accessibility snapshots, `OffscreenCanvas` Set-of-Mark annotations, file uploads, dialogs, and console/network/download telemetry.
 - **Human-Only Authority & Safety Guardrails:** Non-configurable hard-block on the extension's own origin and browser internal pages, single-use approvals bound to document/origin/params, closed Shadow-DOM Pause/Stop pill (can only downgrade authority), and Popup/Side Panel UI for Resume, Approve, and settings.
-- **Cross-Platform:** CI release archives cover **Windows, macOS, and Linux (`x64` & `arm64`)**; live Chrome for Testing 154 E2E (**44/44**) is verified on **Windows x64** (Checks 45–48 syntax-verified pending live CfT run; macOS/Linux live runtime testing is follow-up/community verification).
+- **Cross-Platform:** CI release archives cover **Windows, macOS, and Linux (`x64` & `arm64`)**; live Chrome for Testing 154 E2E (**44/44**) is verified on **Windows x64** (Checks 45–49 syntax-verified pending live CfT run; macOS/Linux live runtime testing is follow-up/community verification).
 - **23 Orthogonal MCP Tools:** Official `rmcp` stdio MCP server packaged as an Antigravity plugin (`agy-chrome-control`).
 
 ## Quickstart
 
-1. **Load the unpacked extension & register its pinned ID:** Extract `agy-chrome-extension-0.1.7-unpacked.zip` (or `extension/dist/`), open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and confirm the pinned v0.1.7 unpacked Extension ID **`pjblccmdlblnnnffhjndmfibbllafhel`** (local unpinned dev builds via `--allow-unpinned` produce a folder-dependent ID instead).
+1. **Load the unpacked extension & register its pinned ID:** Extract `agy-chrome-extension-0.1.8-unpacked.zip` (or `extension/dist/`), open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and confirm the pinned v0.1.8 unpacked Extension ID **`pjblccmdlblnnnffhjndmfibbllafhel`** (local unpinned dev builds via `--allow-unpinned` produce a folder-dependent ID instead).
 2. **Install the binary & register the native host:** Extract the `agy-chrome` binary into its versioned directory (see [INSTALL.md](docs/INSTALL.md)), then run:
    ```sh
    agy-chrome install --extension-id <32-char-id>
@@ -44,7 +44,7 @@ See [Architecture](docs/ARCHITECTURE.md#5-mcp-tool-surface-23-orthogonal-tools) 
 
 ## Status
 
-**v0.1.7 — Feature Complete:** Release binaries are CI-built for **Windows, macOS, and Linux (`x64` & `arm64`)** alongside the Manifest V3 TypeScript extension (pinned unpacked ID `pjblccmdlblnnnffhjndmfibbllafhel`), the `agy-chrome-control` Antigravity plugin bundle, and 23 MCP tools over OS-private authenticated IPC. Live Chrome for Testing 154 E2E (**44/44**) is verified on **Windows x64** (Checks 45–48 syntax-verified pending live CfT run); macOS and Linux live runtime testing is follow-up/community verification.
+**v0.1.8 — Feature Complete:** Release binaries are CI-built for **Windows, macOS, and Linux (`x64` & `arm64`)** alongside the Manifest V3 TypeScript extension (pinned unpacked ID `pjblccmdlblnnnffhjndmfibbllafhel`), the `agy-chrome-control` Antigravity plugin bundle, and 23 MCP tools over OS-private authenticated IPC. Live Chrome for Testing 154 E2E (**44/44**) is verified on **Windows x64** (Checks 45–49 syntax-verified pending live CfT run); macOS and Linux live runtime testing is follow-up/community verification.
 
 ## Feedback, Issue Reports & Pull Requests
 
